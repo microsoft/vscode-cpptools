@@ -211,6 +211,28 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "USER_DIR", "C:\\Users\\${env:USERNAME}\\project");
     });
 
+    test("Keep the separator before a reference in a relative Windows path", () => {
+        // Without a drive letter the value is still a path: .\ is a separator, and so is the one
+        // before bin, so the backslash in front of the reference must survive.
+        const reference: string = "${env:USERNAME}";
+        const content: string = "BIN=.\\" + reference + "\\bin";
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "BIN", ".\\" + reference + "\\bin");
+    });
+
+    test("Keep the separator before a reference further down a relative path", () => {
+        // No drive letter and no .\ opener either: the separator before bin is what shows this
+        // is a path, so the one before the reference separates segments as well.
+        const reference: string = "${env:USERNAME}";
+        const content: string = "BIN=tools\\" + reference + "\\bin";
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "BIN", "tools\\" + reference + "\\bin");
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the

@@ -127,9 +127,12 @@ export class ParsedEnvironmentFile {
      */
     private static resolveReferences(value: string, known: (name: string) => string | undefined): string {
         // A backslash in front of a reference escapes it, except inside a Windows path, where it
-        // separates segments instead. Only a drive letter or a UNC prefix makes the value a path:
-        // in ordinary text \${ is an escape, on any platform.
-        const windowsPath: boolean = /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value);
+        // separates segments instead. A drive letter, a UNC prefix or a relative opener makes the
+        // value a path, and so does any other backslash in it: in .\${env:USERNAME}\bin the one
+        // before bin is a separator, so the one before the reference is too. In ordinary text
+        // \${ is an escape, on any platform.
+        const windowsPath: boolean = /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value)
+            || /^\.{1,2}[\\/]/.test(value) || /\\($|[^$])/.test(value);
         let result: string = "";
         let i: number = 0;
         while (i < value.length) {
