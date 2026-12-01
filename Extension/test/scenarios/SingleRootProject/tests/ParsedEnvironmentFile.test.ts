@@ -233,6 +233,28 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "BIN", "tools\\" + reference + "\\bin");
     });
 
+    test("Protect an escaped reference when the value carries another backslash", () => {
+        // The regex\w has nothing to do with the reference: this is prose, not a path.
+        const reference: string = "${USER}";
+        const content: string = "USER=admin\nMESSAGE=prefix\\" + reference + " regex\\w";
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "MESSAGE", "prefix${dollar}{USER} regex\\w");
+    });
+
+    test("Keep the separator where a path is built out of references", () => {
+        // No drive letter and no separator after the reference: the one in front of it follows a
+        // closed reference, so it separates, and both references stay for the launch expansion.
+        const folder: string = "${workspaceFolder}";
+        const user: string = "${env:USERNAME}";
+        const content: string = "DIR=" + folder + "\\" + user;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "DIR", folder + "\\" + user);
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the

@@ -126,13 +126,11 @@ export class ParsedEnvironmentFile {
      * the launch expansion still sees them.
      */
     private static resolveReferences(value: string, known: (name: string) => string | undefined): string {
-        // A backslash in front of a reference escapes it, except inside a Windows path, where it
-        // separates segments instead. A drive letter, a UNC prefix or a relative opener makes the
-        // value a path, and so does any other backslash in it: in .\${env:USERNAME}\bin the one
-        // before bin is a separator, so the one before the reference is too. In ordinary text
-        // \${ is an escape, on any platform.
-        const windowsPath: boolean = /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value)
-            || /^\.{1,2}[\\/]/.test(value) || /\\($|[^$])/.test(value);
+        // A backslash in front of a reference escapes it, unless it separates path segments. The
+        // value as a whole cannot decide: prose can carry another backslash (\${USER} regex\w) and
+        // a path can be built out of references (${workspaceFolder}\${env:USERNAME}). Each
+        // occurrence is judged by its neighbours, and a drive or UNC value keeps them all.
+        const pathValue: boolean = /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value);
         let result: string = "";
         let i: number = 0;
         while (i < value.length) {
@@ -142,9 +140,9 @@ export class ParsedEnvironmentFile {
             // alone and collapses back to a plain $ once it is done, so the debuggee is the only
             // place that sees the literal. The whole opener has to be there: \$USER} is not a
             // reference and must not be rewritten.
-            if (char === "\\" && value.charAt(i + 1) === "$" && value.charAt(i + 2) === "{" && !windowsPath) {
+            if (char === "\\" && value.charAt(i + 1) === "$" && value.charAt(i + 2) === "{") {
                 const end: number = value.indexOf("}", i + 3);
-                if (end !== -1) {
+                if (end !== -1 && !pathValue && !ParsedEnvironmentFile.separatesSegments(value, i, end)) {
                     result += `\${dollar}{${value.substring(i + 3, end)}}`;
                     i = end + 1;
                     continue;
@@ -167,6 +165,18 @@ export class ParsedEnvironmentFile {
         }
 
         return result;
+    }
+
+    /**
+     * Whether the backslash at index separates path segments instead of escaping the reference that
+     * ends at end. It continues a path when it follows a reference, a dot or a separator, and it
+     * starts one when the value goes on with a separator: tools\${env:USERNAME}\bin. In prose
+     * neither holds, so the backslash escapes.
+     */
+    private static separatesSegments(value: string, index: number, end: number): boolean {
+        const before: string = index > 0 ? value.charAt(index - 1) : "";
+        const after: string = value.charAt(end + 1);
+        return (before !== "" && "}.\\/:".includes(before)) || after === "\\" || after === "/";
     }
 
     /**
