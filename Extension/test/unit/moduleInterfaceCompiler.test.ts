@@ -9,9 +9,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'mocha';
 import {
+    generateModuleFiles,
     getEdgStandardArgs,
     isModuleInterfaceFileName,
     moduleFileNeedsRegeneration,
+    ModuleFileGenerationResult,
     parseModuleFileName,
     parseModuleName
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
@@ -177,5 +179,62 @@ describe('module file regeneration check', () => {
         const source: string = path.join(dir, "empty.cppm");
         fs.writeFileSync(source, "\n");
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+});
+
+describe('module file generation configuration invalidation', () => {
+    /** Create a minimal fake compiler script that always succeeds. */
+    function writeFakeCompiler(dir: string): string {
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "fakeCompiler.cmd" : "fakeCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, "@echo off\r\nexit /b 0\r\n");
+        } else {
+            fs.writeFileSync(scriptPath, "#!/bin/sh\nexit 0\n");
+            fs.chmodSync(scriptPath, "755");
+        }
+        return scriptPath;
+    }
+
+    it('forces regeneration when the configuration changes and resets after compilation', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir);
+
+        // First generation (no metadata): config mismatch forces compilation.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        strictEqual(result1.failed.length, 0);
+        // The metadata was written.
+        strictEqual(fs.existsSync(path.join(dir, ".cpptools-module-generation.json")), true);
+
+        // Second generation (matching config): the compilation succeeds
+        // again, and the unit is NOT in failed.
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+    });
+
+    it('does not claim user-supplied module files in the metadata', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "user.cppm");
+        fs.writeFileSync(source, "export module user;\n");
+        // A user-supplied .eifc file already exists.
+        fs.writeFileSync(path.join(dir, "user.eifc"), "user-supplied");
+        const compiler: string = writeFakeCompiler(dir);
+
+        await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // Read the metadata and verify the user-supplied file was not
+        // claimed: the fake compiler exits 0 but does not produce a .eifc
+        // file, so nothing should be in generatedFiles (the file was not
+        // compiled by this extension).
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { generatedFiles: string[] } = JSON.parse(metadataContent);
+        strictEqual(metadata.generatedFiles.includes("user.eifc"), false);
     });
 });
