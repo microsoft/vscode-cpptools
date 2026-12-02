@@ -37,4 +37,15 @@ describe('Debug adapter environment', () => {
     it('keeps a value the user already set', () => {
         strictEqual(getDebugAdapterEnvironment('linux', { DOTNET_EnableWriteXorExecute: '1' }, limits('25769803776')), undefined);
     });
+
+    it('keeps the legacy COMPlus_ alias when the user set it', () => {
+        strictEqual(getDebugAdapterEnvironment('linux', { COMPlus_EnableWriteXorExecute: '1' }, limits('25769803776')), undefined);
+        strictEqual(getDebugAdapterEnvironment('linux', { COMPlus_EnableWriteXorExecute: '0' }, limits('25769803776')), undefined);
+    });
+
+    it('treats an empty alias as unset, as CoreCLR does', () => {
+        deepStrictEqual(getDebugAdapterEnvironment('linux', { DOTNET_EnableWriteXorExecute: '' }, limits('25769803776')), { DOTNET_EnableWriteXorExecute: '0' });
+        deepStrictEqual(getDebugAdapterEnvironment('linux', { COMPlus_EnableWriteXorExecute: '' }, limits('25769803776')), { DOTNET_EnableWriteXorExecute: '0' });
+        strictEqual(getDebugAdapterEnvironment('linux', { DOTNET_EnableWriteXorExecute: '', COMPlus_EnableWriteXorExecute: '1' }, limits('25769803776')), undefined);
+    });
 });

@@ -24,12 +24,16 @@ export function isFileSizeLimitBelowDotnetMemfd(procLimits: string): boolean {
     return BigInt(match[1]) < dotnetMemfdSize;
 }
 
+// CoreCLR reads DOTNET_ first and falls back to the older COMPlus_ alias when the DOTNET_ value is empty.
+// An empty value counts as unset. Either alias set by the user means the user chose W^X, so it is kept.
+const writeXorExecuteVariables: readonly string[] = ['DOTNET_EnableWriteXorExecute', 'COMPlus_EnableWriteXorExecute'];
+
 /**
  * Environment overrides for the OpenDebugAD7 process, or undefined when none are needed.
- * An existing DOTNET_EnableWriteXorExecute value set by the user is never overridden.
+ * A non-empty DOTNET_EnableWriteXorExecute or COMPlus_EnableWriteXorExecute set by the user is never overridden.
  */
 export function getDebugAdapterEnvironment(platform: string, processEnv: NodeJS.ProcessEnv, procLimits: string | undefined): { [key: string]: string } | undefined {
-    if (platform !== 'linux' || processEnv.DOTNET_EnableWriteXorExecute !== undefined || procLimits === undefined) {
+    if (platform !== 'linux' || procLimits === undefined || writeXorExecuteVariables.some(name => !!processEnv[name])) {
         return undefined;
     }
     return isFileSizeLimitBelowDotnetMemfd(procLimits) ? { DOTNET_EnableWriteXorExecute: '0' } : undefined;
