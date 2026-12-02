@@ -7,6 +7,7 @@
 
 ### Enhancement
 * Reduce unnecessary browse database rescans when unrelated files are created.
+* Show a message when the language server has been initializing the workspace for more than 2 minutes.
 
 ### Bug Fixes
 * Fix function hovers showing a macro's documentation instead of the function's documentation. [#14744](https://github.com/microsoft/vscode-cpptools/issues/14744)

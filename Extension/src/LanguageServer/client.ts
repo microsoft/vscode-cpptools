@@ -64,6 +64,7 @@ import { RequestCancelled, ServerCancelled, createProtocolFilter } from './proto
 import * as refs from './references';
 import { CppSettings, OtherSettings, SettingsParams, WorkspaceFolderSettingsParams } from './settings';
 import { SettingsTracker } from './settingsTracker';
+import { StuckInitializationNotice } from './stuckInitializationNotice';
 import { ConfigurationType, LanguageStatusUI, getUI } from './ui';
 import { handleChangedFromCppToC, makeLspRange, makeVscodeLocation, makeVscodeRange, withCancellation } from './utils';
 import { CrashAction, maxConsecutiveInitializationCrashes, stuckInitializingNoticeDelayMs, WorkspaceInitializationMonitor } from './workspaceInitializationMonitor';
@@ -91,10 +92,22 @@ const languageClient: LanguageClient = new LanguageClient();
 let firstClientStarted: Promise<{ wasShutdown: boolean }>;
 let languageClientHasCrashed: boolean = false;
 let languageClientCrashedNeedsRestart: boolean = false;
+// The key is not shared with the excessive files warning: dismissing one message says nothing about the other.
+const showStuckInitializationNoticeKey: string = 'CPP.showStuckInitializationNotice';
+const stuckInitializationNotice: StuckInitializationNotice = new StuckInitializationNotice({
+    appendLine: (message: string) => getOutputChannelLogger().appendLine(message),
+    showInformationMessage: (message: string, ...items: string[]) => vscode.window.showInformationMessage(message, ...items),
+    openLearnMore: () => void vscode.commands.executeCommand('vscode.open', vscode.Uri.parse('https://go.microsoft.com/fwlink/?linkid=2333292')),
+    isSuppressed: () => !new PersistentWorkspaceState<boolean>(showStuckInitializationNoticeKey, true).Value,
+    suppress: () => { new PersistentWorkspaceState<boolean>(showStuckInitializationNoticeKey, true).Value = false; }
+});
 const workspaceInitializationMonitor: WorkspaceInitializationMonitor = new WorkspaceInitializationMonitor(() => {
-    getOutputChannelLogger().appendLine(localize('workspace.initialization.stuck',
-        'The C/C++ extension has been initializing this workspace for more than {0} minutes. If the workspace is very large or contains symbolic links that lead back into it, excluding folders with the "C_Cpp.files.exclude" setting may help.',
-        stuckInitializingNoticeDelayMs / 60000));
+    void stuckInitializationNotice.notify(
+        localize('workspace.initialization.stuck',
+            'The C/C++ extension has been initializing this workspace for more than {0} minutes. If the workspace is very large or contains symbolic links that lead back into it, excluding folders with the "C_Cpp.files.exclude" setting may help.',
+            stuckInitializingNoticeDelayMs / 60000),
+        localize('learn.more', 'Learn More'),
+        localize('dont.show.again', 'Don\'t Show Again')).catch(logAndReturn.undefined);
 });
 let compilerDefaults: configs.CompilerDefaults | undefined;
 let diagnosticsCollectionIntelliSense: vscode.DiagnosticCollection;
