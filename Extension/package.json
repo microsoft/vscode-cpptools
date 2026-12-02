@@ -993,6 +993,12 @@
                         "minimum": 500,
                         "maximum": 3000
                     },
+                    "C_Cpp.intelliSenseModuleSearchPath": {
+                        "type": "string",
+                        "description": "%c_cpp.configuration.intelliSenseModuleSearchPath.description%",
+                        "scope": "resource",
+                        "markdownDescription": "%c_cpp.configuration.intelliSenseModuleSearchPath.markdownDescription%"
+                    },
                     "C_Cpp.codeFolding": {
                         "type": "string",
                         "enum": [

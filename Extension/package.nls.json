@@ -623,6 +623,8 @@
         ]
     },
     "c_cpp.configuration.intelliSenseUpdateDelay.description": "Controls the delay in milliseconds before IntelliSense starts updating after a modification.",
+    "c_cpp.configuration.intelliSenseModuleSearchPath.description": "Directory searched for compiled module interface files when IntelliSense resolves import directives.",
+    "c_cpp.configuration.intelliSenseModuleSearchPath.markdownDescription": "Directory searched by IntelliSense for compiled module interface files when resolving `import` directives. Module files in this directory are found in every IntelliSense mode, including gcc and clang modes whose module files cannot be produced by the project's own toolchain. The `${workspaceFolder}` variable is supported. The value is passed to the IntelliSense engine at startup, so changing it requires reloading the window. See issue [#6302](https://github.com/microsoft/vscode-cpptools/issues/6302) for the module IntelliSense status.",
     "c_cpp.configuration.default.includePath.markdownDescription": {
         "message": "The value to use in a configuration if `includePath` is not specified in `c_cpp_properties.json`. If `includePath` is specified, add `${default}` to the array to insert the values from this setting. Usually, this should not include system includes; instead, set `#C_Cpp.default.compilerPath#`.",
         "comment": [

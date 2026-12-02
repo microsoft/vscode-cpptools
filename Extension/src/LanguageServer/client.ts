@@ -58,6 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
+import { getModuleSearchPathServerEnv } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
 import { RequestCancelled, ServerCancelled, createProtocolFilter } from './protocolFilter';
@@ -1654,9 +1655,19 @@ export class DefaultClient implements Client {
         // from a sanitizer build to files in that directory (see getSanitizerServerEnv). This is
         // undefined -- i.e. the environment is inherited unchanged -- for normal builds.
         const sanitizerServerEnv: NodeJS.ProcessEnv | undefined = getSanitizerServerEnv();
+        // Set the module interface file search directory for the IntelliSense engine from the
+        // "C_Cpp.intelliSenseModuleSearchPath" setting (see moduleSearchPath.ts). Also inherited
+        // when unset. The value is only read at language server startup, so setting changes
+        // require reloading the window.
+        const moduleSearchPathEnv: NodeJS.ProcessEnv | undefined =
+            getModuleSearchPathServerEnv(new CppSettings(this.RootUri).intelliSenseModuleSearchPath, this.RootPath);
+        let serverEnv: NodeJS.ProcessEnv | undefined;
+        if (sanitizerServerEnv || moduleSearchPathEnv) {
+            serverEnv = { ...process.env, ...sanitizerServerEnv, ...moduleSearchPathEnv };
+        }
         const serverOptions: rpc.ServerOptions = {
-            run: { command: serverModule, options: { detached: false, cwd: util.getExtensionFilePath("bin"), env: sanitizerServerEnv } },
-            debug: { command: serverModule, args: [serverName], options: { detached: true, cwd: util.getExtensionFilePath("bin"), env: sanitizerServerEnv } }
+            run: { command: serverModule, options: { detached: false, cwd: util.getExtensionFilePath("bin"), env: serverEnv } },
+            debug: { command: serverModule, args: [serverName], options: { detached: true, cwd: util.getExtensionFilePath("bin"), env: serverEnv } }
         };
 
         // The IntelliSense process should automatically detect when AutoPCH is
