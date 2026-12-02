@@ -316,7 +316,7 @@
     "yalnızca static olmayan üye işlevler sanal olabilir",
     "nesnenin, üye işlevi ile uyumlu olmayan tür niteleyicileri var",
     "Program, derlemek için çok büyük (çok sayıda sanal işlev var)",
-    "dönüş türü, geçersiz kılınmış %no2 sanal işlevinin dönüş türü %t1 ile özdeş veya eşdeğişken değil",
+    "dönüş türü, geçersiz kılınmış %no sanal işlevinin dönüş türü %t1 ile özdeş veya eşdeğişken değil",
     "sanal %n öğesinin geçersiz kılınma işlemi belirsiz",
     "saf tanımlayıcı ('=0') yalnızca sanal işlevler için kullanılabilir",
     "saf tanımlayıcı hatalı oluşturulmuş (yalnızca '0 =' kullanılır)",

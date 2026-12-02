@@ -444,7 +444,7 @@
     "příliš málo argumentů pro %nf",
     "příliš mnoho argumentů pro %nf",
     null,
-    "%n1se nepoužívá v deklaraci typů parametrů %n2.",
+    "%n1 se nepoužívá v deklaraci typů parametrů %n2.",
     "Dva vnořené typy mají stejný název: %no1 a %nod2 (kompatibilita s cfront).",
     "Globální %no1 se deklaroval po vnořeném %nod2 (kompatibilita s cfront).",
     null,

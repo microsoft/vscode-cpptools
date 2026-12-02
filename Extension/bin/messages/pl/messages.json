@@ -3465,7 +3465,7 @@
     "z powodu atrybutu „unavailable”",
     "zduplikowany kwalifikator „asm”",
     "pole bitowe z niekompletnym typem wyliczeniowym lub nieprzezroczyste wyliczenie z nieprawidłowym typem podstawowym",
-    "próbowano skonstruować element z partycji IFC %sq przy użyciu indeksu do partycji IFC %sq",
+    "próbowano skonstruować element z partycji IFC %sq przy użyciu indeksu do partycji IFC %sq2",
     "partycja %sq określiła swój rozmiar wpisu jako %u1, gdy oczekiwano wartości %u2",
     "napotkano nieoczekiwane wymaganie IFC podczas przetwarzania %m",
     "warunek nie powiódł się w wierszu %d w %s1: %sq2",
