@@ -2925,7 +2925,7 @@ export class DefaultClient implements Client {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
             const result: ModuleFileGenerationResult = await generateModuleFiles(generationSettings, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
-            return result.generated.length;
+            return result.generated.length + result.removed.length;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
             return 0;
@@ -2933,18 +2933,19 @@ export class DefaultClient implements Client {
     }
 
     /**
-     * After new module interface files were generated, ask the language
-     * server to re-evaluate the configurations of the open documents so that
-     * importers pick up the new module files.
+     * After new module interface files were generated (or orphaned files
+     * were removed), ask the language server to re-evaluate the
+     * configurations of the open documents so that importers pick up the
+     * changes.
      */
     private async refreshIntelliSenseAfterModuleFileGeneration(generationSettings: ModuleFileGenerationSettings | undefined,
-        generatedCount: number): Promise<void> {
-        if (!generationSettings || generatedCount === 0) {
+        changedCount: number): Promise<void> {
+        if (!generationSettings || changedCount === 0) {
             return;
         }
         // Re-send the configurations: the language server re-evaluates the
         // translation unit set-ups of the open documents, which picks up the
-        // new module interface files.
+        // new (or removed) module interface files.
         await this.onConfigurationsChanged(this.configuration);
     }
 

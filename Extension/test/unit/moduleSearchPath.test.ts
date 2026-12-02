@@ -50,8 +50,11 @@ describe('module search path env', () => {
         const resolved: string | undefined = resolveModuleSearchPath("build/ifc", "/project");
         strictEqual(path.isAbsolute(resolved ?? ""), true);
         strictEqual((resolved ?? "").replace(/\\/g, "/").endsWith("project/build/ifc"), true);
-        const windowsStyle: string | undefined = resolveModuleSearchPath(".\\ifc", "C:\\project");
-        strictEqual((windowsStyle ?? "").replace(/\\/g, "/"), "C:/project/ifc");
+        if (process.platform === "win32") {
+            // The Windows path separator resolution only applies on Windows.
+            const windowsStyle: string | undefined = resolveModuleSearchPath(".\\ifc", "C:\\project");
+            strictEqual((windowsStyle ?? "").replace(/\\/g, "/"), "C:/project/ifc");
+        }
     });
 
     it('relative path without a workspace folder stays relative', () => {
