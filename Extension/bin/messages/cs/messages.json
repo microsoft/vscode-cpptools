@@ -978,7 +978,7 @@
     "Složený literál není povolený ve výrazu integrální konstanty.",
     "Složený literál typu %t není povolený.",
     "Deklarace typu friend šablony se nedá deklarovat v místní třídě.",
-    "Dvojznačná operace ?: druhý operand typu %t1 se dá převést na třetí typ operandu %t2 a naopak.",
+    "Dvojznačná operace ?: druhý operand typu %t1 se dá převést na typ třetího operandu %t2 a naopak.",
     "volání objektu typu třídy bez odpovídajícího operátoru() nebo funkce pro převod na typ ukazatel na funkci",
     "nahradit funkci z převodu %np",
     "Existuje víc způsobů, jak se může u objektu typu %t volat seznam argumentů:",

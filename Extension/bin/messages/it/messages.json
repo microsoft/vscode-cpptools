@@ -3422,7 +3422,7 @@
     null,
     null,
     "%m posizione file %u1 (posizione relativa %u2) richiesta per la partizione %sq, che causa l'overflow della fine della partizione",
-    "%m posizione file %u1 (posizione relativa %u2) richiesta per la partizione %sq, che non è allineata agli elementi delle partizioni",
+    "%m posizione file %u1 (posizione relativa %u2) richiesta per la partizione %sq; la posizione non è allineata agli elementi di quella partizione",
     "dal sottocampo %sq (posizione relativa al nodo %u)",
     "dalla partizione %sq elemento %u1 (posizione file %u2, posizione relativa %u3)",
     "gli attributi nelle espressioni lambda sono una funzionalità di C++23",
