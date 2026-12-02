@@ -58,8 +58,8 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { generateModuleFiles, moduleInterfaceGlob } from './moduleInterfaceCompiler';
-import { getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
+import { generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
 import { RequestCancelled, ServerCancelled, createProtocolFilter } from './protocolFilter';
@@ -904,6 +904,14 @@ export class DefaultClient implements Client {
     private hoverProvider: HoverProvider | undefined;
     private copilotHoverProvider: CopilotHoverProvider | undefined;
     private copilotCompletionProvider?: CopilotCompletionContextProvider;
+    // Module interface file generation (see moduleInterfaceCompiler.ts):
+    // the generation configuration (set when a module interface compiler is
+    // configured) and the watcher that triggers regeneration when a module
+    // interface unit or a header changes.
+    private moduleFileGeneration?: ModuleFileGenerationSettings;
+    private moduleFileWatcher?: vscode.FileSystemWatcher;
+    private moduleFileRegenerationTimer?: NodeJS.Timeout;
+    private moduleFileGenerationChain: Promise<void> = Promise.resolve();
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
     public lastCustomBrowseConfigurationProviderId: PersistentFolderState<string | undefined> | undefined;
@@ -1661,20 +1669,24 @@ export class DefaultClient implements Client {
         // EDG_MODULES_PATH. When a module interface compiler is configured, module interface files
         // are (re)generated into that directory first. The engine reads the variable when each
         // translation unit is compiled, but the language server process environment is only set
-        // here, at startup, so setting changes require reloading the window.
+        // here, at startup, so setting changes require reloading the window. In a multi-root
+        // workspace the language server is shared: the settings of the folder that starts it apply,
+        // and only that folder's module interface units are generated.
         const settings: CppSettings = new CppSettings(this.RootUri);
+        const moduleCompilerPath: string | undefined = expandWorkspaceFolder(settings.intelliSenseModuleCompilerPath, this.RootPath);
         let moduleSearchPathEnv: NodeJS.ProcessEnv | undefined;
-        if (settings.intelliSenseModuleCompilerPath) {
+        if (moduleCompilerPath) {
             const targetDir: string | undefined = getModuleFilesTargetDir(settings.intelliSenseModuleSearchPath, this.RootPath);
             if (targetDir) {
-                const out: Logger = getOutputChannelLogger();
-                try {
-                    const interfaceFiles: string[] = await findModuleInterfaceFiles();
-                    await generateModuleFiles(settings.intelliSenseModuleCompilerPath, interfaceFiles, targetDir,
-                        settings.defaultCppStandard, (message: string) => out.appendLine(message));
-                } catch (error) {
-                    out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
-                }
+                const compilerArgs: string[] = (settings.intelliSenseModuleCompilerArgs ?? []).map(
+                    (arg: string) => expandWorkspaceFolder(arg, this.RootPath));
+                this.moduleFileGeneration = {
+                    compilerPath: moduleCompilerPath,
+                    extraArgs: compilerArgs,
+                    cppStandard: settings.defaultCppStandard,
+                    targetDir
+                };
+                await this.generateModuleInterfaceFiles();
                 moduleSearchPathEnv = { [moduleSearchPathEnvVar]: targetDir };
             }
         } else {
@@ -2849,6 +2861,91 @@ export class DefaultClient implements Client {
         } else {
             this.rootPathFileWatcher = undefined;
         }
+        this.registerModuleFileWatcher();
+    }
+
+    /**
+     * Watch the module interface units and the headers of this workspace
+     * folder: when one of them changes, (re)generate the affected module
+     * interface files (see scheduleModuleFileRegeneration). The watcher is
+     * created even when no module interface compiler is configured yet: the
+     * setting is read asynchronously during language server creation, which
+     * may still be in progress when the watcher is registered.
+     */
+    private registerModuleFileWatcher(): void {
+        if (!this.rootFolder) {
+            this.moduleFileWatcher = undefined;
+            return;
+        }
+        // A single flat brace pattern (nested braces like {a{b},c{d}} are not
+        // supported by the glob matcher): the module interface extensions
+        // and the header extensions are combined into one alternation.
+        const watchedGlob: string = `**/*{${[...moduleInterfaceExtensions, ...headerFileExtensions].map(ext => ext.substring(1)).join(",")}}`;
+        const relativePattern: vscode.RelativePattern = new vscode.RelativePattern(this.rootFolder, watchedGlob);
+        this.moduleFileWatcher = vscode.workspace.createFileSystemWatcher(
+            relativePattern,
+            false /* ignoreCreateEvents */,
+            false /* ignoreChangeEvents */,
+            true /* ignoreDeleteEvents */);
+        const scheduleRegeneration: () => void = () => this.scheduleModuleFileRegeneration();
+        this.moduleFileWatcher.onDidCreate(scheduleRegeneration);
+        this.moduleFileWatcher.onDidChange(scheduleRegeneration);
+        this.disposables.push(this.moduleFileWatcher);
+    }
+
+    /**
+     * Debounce module interface file regeneration: changes arrive in bursts
+     * (a save rewrites several files), so wait a moment before regenerating.
+     */
+    private scheduleModuleFileRegeneration(): void {
+        if (!this.moduleFileGeneration) {
+            return;
+        }
+        if (this.moduleFileRegenerationTimer) {
+            clearTimeout(this.moduleFileRegenerationTimer);
+        }
+        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
+        this.moduleFileRegenerationTimer = setTimeout(() => {
+            // Serialize the regeneration runs: the watcher can fire again
+            // while a run is in progress.
+            this.moduleFileGenerationChain = this.moduleFileGenerationChain
+                .then(() => this.generateModuleInterfaceFiles())
+                .then((generatedCount: number) => this.refreshIntelliSenseAfterModuleFileGeneration(generationSettings, generatedCount))
+                .catch(logAndReturn.undefined);
+        }, 2000);
+    }
+
+    private async generateModuleInterfaceFiles(): Promise<number> {
+        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
+        if (!generationSettings) {
+            return 0;
+        }
+        const out: Logger = getOutputChannelLogger();
+        try {
+            const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
+            const result: ModuleFileGenerationResult = await generateModuleFiles(generationSettings, interfaceFiles,
+                generationSettings.targetDir, (message: string) => out.appendLine(message));
+            return result.generated.length;
+        } catch (error) {
+            out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
+            return 0;
+        }
+    }
+
+    /**
+     * After new module interface files were generated, ask the language
+     * server to re-evaluate the configurations of the open documents so that
+     * importers pick up the new module files.
+     */
+    private async refreshIntelliSenseAfterModuleFileGeneration(generationSettings: ModuleFileGenerationSettings | undefined,
+        generatedCount: number): Promise<void> {
+        if (!generationSettings || generatedCount === 0) {
+            return;
+        }
+        // Re-send the configurations: the language server re-evaluates the
+        // translation unit set-ups of the open documents, which picks up the
+        // new module interface files.
+        await this.onConfigurationsChanged(this.configuration);
     }
 
     /**
@@ -4400,6 +4497,13 @@ export class DefaultClient implements Client {
 
     public dispose(): void {
         this.editorConfigWatcher?.dispose();
+        if (this.moduleFileRegenerationTimer) {
+            clearTimeout(this.moduleFileRegenerationTimer);
+            this.moduleFileRegenerationTimer = undefined;
+        }
+        this.moduleFileWatcher?.dispose();
+        this.moduleFileWatcher = undefined;
+        this.moduleFileGeneration = undefined;
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());
         this.inactiveRegionsDecorations.clear();
         this.pendingTagParsingCalls.forEach(pendingCall => {
@@ -4520,10 +4624,17 @@ function getLanguageServerFileName(): string {
 // so this is a no-op for normal builds and safe to leave checked in. To use it, build a sanitizer
 // preset of the language server, set CPPTOOLS_SANITIZER_LOG_DIR before launching VS Code (or add it
 // to the launch config's "env"), reproduce, then read the "<dir>/<sanitizer>.<pid>" files.
-/** Find the module interface units of the workspace (by file extension). */
-async function findModuleInterfaceFiles(): Promise<string[]> {
-    const uris: vscode.Uri[] = await vscode.workspace.findFiles(moduleInterfaceGlob, undefined, 1000);
+/** Find the module interface units of the given workspace folder (by file extension). */
+async function findModuleInterfaceFiles(rootPath: string): Promise<string[]> {
+    const relativePattern: vscode.RelativePattern = new vscode.RelativePattern(vscode.Uri.file(rootPath), moduleInterfaceGlob);
+    const uris: vscode.Uri[] = await vscode.workspace.findFiles(relativePattern, undefined, 1000);
     return uris.map(uri => uri.fsPath);
+}
+
+/** The module interface file generation settings of a workspace folder. */
+interface ModuleFileGenerationSettings extends ModuleCompilerOptions {
+    /** The directory the .eifc module interface files are generated into. */
+    targetDir: string;
 }
 
 function getSanitizerServerEnv(): NodeJS.ProcessEnv | undefined {

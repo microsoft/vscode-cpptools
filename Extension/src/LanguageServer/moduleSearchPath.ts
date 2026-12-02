@@ -34,20 +34,36 @@ import * as path from 'path';
 export const moduleSearchPathEnvVar: string = "EDG_MODULES_PATH";
 
 /**
- * Resolve the value of the "C_Cpp.intelliSenseModuleSearchPath" setting. The
- * ${workspaceFolder} variable is replaced with workspaceFolderPath. Returns
- * undefined for a missing, empty, or blank value.
+ * Replace the ${workspaceFolder} variable in the given setting value with the
+ * path of the workspace folder.
+ */
+export function expandWorkspaceFolder(value: string | undefined, workspaceFolderPath: string | undefined): string {
+    if (!value) {
+        return "";
+    }
+    return workspaceFolderPath ? value.replace(/\$\{workspaceFolder\}/g, workspaceFolderPath) : value;
+}
+
+/**
+ * Resolve the value of the "C_Cpp.intelliSenseModuleSearchPath" setting to an
+ * absolute path: the ${workspaceFolder} variable is replaced with
+ * workspaceFolderPath and a relative path is resolved against that folder (so
+ * that the same directory is used for generation and by the language server,
+ * which starts in a different working directory). Returns undefined for a
+ * missing, empty, or blank value.
  */
 export function resolveModuleSearchPath(moduleSearchPath: string | undefined, workspaceFolderPath: string | undefined): string | undefined {
     if (!moduleSearchPath) {
         return undefined;
     }
-    let resolved: string = moduleSearchPath;
-    if (workspaceFolderPath) {
-        resolved = resolved.replace(/\$\{workspaceFolder\}/g, workspaceFolderPath);
+    let resolved: string = expandWorkspaceFolder(moduleSearchPath, workspaceFolderPath).trim();
+    if (!resolved) {
+        return undefined;
     }
-    resolved = resolved.trim();
-    return resolved ? resolved : undefined;
+    if (!path.isAbsolute(resolved) && workspaceFolderPath) {
+        resolved = path.resolve(workspaceFolderPath, resolved);
+    }
+    return resolved;
 }
 
 /**

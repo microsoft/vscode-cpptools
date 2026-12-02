@@ -4,8 +4,17 @@
  * ------------------------------------------------------------------------------------------ */
 
 import { deepStrictEqual, strictEqual } from 'node:assert';
+import * as path from 'node:path';
 import { describe, it } from 'mocha';
-import { getDefaultCacheRoot, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar, resolveModuleSearchPath, workspaceCacheSubdirName } from '../../src/LanguageServer/moduleSearchPath';
+import {
+    expandWorkspaceFolder,
+    getDefaultCacheRoot,
+    getModuleFilesTargetDir,
+    getModuleSearchPathServerEnv,
+    moduleSearchPathEnvVar,
+    resolveModuleSearchPath,
+    workspaceCacheSubdirName
+} from '../../src/LanguageServer/moduleSearchPath';
 
 describe('module search path env', () => {
     it('undefined setting yields undefined env', () => {
@@ -25,16 +34,28 @@ describe('module search path env', () => {
 
     it('workspaceFolder variable is resolved', () => {
         strictEqual(resolveModuleSearchPath("${workspaceFolder}/build/ifc", "/project"), "/project/build/ifc");
-        strictEqual(resolveModuleSearchPath("prefix ${workspaceFolder} middle ${workspaceFolder}", "/project"), "prefix /project middle /project");
+        strictEqual(expandWorkspaceFolder("prefix ${workspaceFolder} middle ${workspaceFolder}", "/project"), "prefix /project middle /project");
     });
 
     it('workspaceFolder variable is kept when no folder is given', () => {
-        strictEqual(resolveModuleSearchPath("${workspaceFolder}/build/ifc", undefined), "${workspaceFolder}/build/ifc");
+        strictEqual(expandWorkspaceFolder("${workspaceFolder}/build/ifc", undefined), "${workspaceFolder}/build/ifc");
     });
 
     it('value is trimmed before use', () => {
         const env: NodeJS.ProcessEnv | undefined = getModuleSearchPathServerEnv("  /modules/ifc  ", "/project");
         deepStrictEqual(env, { [moduleSearchPathEnvVar]: "/modules/ifc" });
+    });
+
+    it('relative paths are resolved against the workspace folder', () => {
+        const resolved: string | undefined = resolveModuleSearchPath("build/ifc", "/project");
+        strictEqual(path.isAbsolute(resolved ?? ""), true);
+        strictEqual((resolved ?? "").replace(/\\/g, "/").endsWith("project/build/ifc"), true);
+        const windowsStyle: string | undefined = resolveModuleSearchPath(".\\ifc", "C:\\project");
+        strictEqual((windowsStyle ?? "").replace(/\\/g, "/"), "C:/project/ifc");
+    });
+
+    it('relative path without a workspace folder stays relative', () => {
+        strictEqual(resolveModuleSearchPath("build/ifc", undefined), "build/ifc");
     });
 
     it('env var name is EDG_MODULES_PATH', () => {
@@ -49,6 +70,12 @@ describe('module files target directory', () => {
 
     it('the search path setting resolves the workspaceFolder variable', () => {
         strictEqual(getModuleFilesTargetDir("${workspaceFolder}/build/ifc", "/project"), "/project/build/ifc");
+    });
+
+    it('a relative search path setting resolves against the workspace folder', () => {
+        const targetDir: string | undefined = getModuleFilesTargetDir("build/ifc", "/project");
+        strictEqual(path.isAbsolute(targetDir ?? ""), true);
+        strictEqual((targetDir ?? "").replace(/\\/g, "/").endsWith("project/build/ifc"), true);
     });
 
     it('without the setting, a per-workspace cache directory is used', () => {

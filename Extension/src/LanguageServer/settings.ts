@@ -426,6 +426,7 @@ export class CppSettings extends Settings {
     public get intelliSenseCachePath(): string | undefined { return changeBlankStringToUndefined(this.getAsStringOrUndefined("intelliSenseCachePath")); }
     public get intelliSenseModuleSearchPath(): string | undefined { return changeBlankStringToUndefined(this.getAsStringOrUndefined("intelliSenseModuleSearchPath")); }
     public get intelliSenseModuleCompilerPath(): string | undefined { return changeBlankStringToUndefined(this.getAsStringOrUndefined("intelliSenseModuleCompilerPath")); }
+    public get intelliSenseModuleCompilerArgs(): string[] | undefined { return this.getAsArrayOfStringsOrUndefined("intelliSenseModuleCompilerArgs"); }
     public get intelliSenseCacheSize(): number { return this.getAsNumber("intelliSenseCacheSize"); }
     public get intelliSenseMemoryLimit(): number { return this.getAsNumber("intelliSenseMemoryLimit"); }
     public get intelliSenseUpdateDelay(): number { return this.getAsNumber("intelliSenseUpdateDelay"); }

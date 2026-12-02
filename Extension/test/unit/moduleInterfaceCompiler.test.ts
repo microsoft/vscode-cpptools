@@ -8,7 +8,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'mocha';
-import { getEdgStandardArgs, isModuleInterfaceFileName, moduleFileNeedsRegeneration, parseModuleName } from '../../src/LanguageServer/moduleInterfaceCompiler';
+import {
+    getEdgStandardArgs,
+    isModuleInterfaceFileName,
+    moduleFileNeedsRegeneration,
+    parseModuleFileName,
+    parseModuleName
+} from '../../src/LanguageServer/moduleInterfaceCompiler';
 
 // Temp directories created during the tests.
 const tempDirs: string[] = [];
@@ -46,31 +52,38 @@ describe('module interface file name detection', () => {
 describe('module name parsing', () => {
     it('parses a simple module declaration', () => {
         strictEqual(parseModuleName("export module math;\nexport int add(int a, int b);"), "math");
+        strictEqual(parseModuleFileName("export module math;\nexport int add(int a, int b);"), "math");
     });
 
     it('parses a module declaration with a partition', () => {
-        strictEqual(parseModuleName("export module math:parts;\n"), "math-parts");
+        strictEqual(parseModuleName("export module math:parts;\n"), "math:parts");
+        // Module partitions map to the "m-p" spelling the engine uses.
+        strictEqual(parseModuleFileName("export module math:parts;\n"), "math-parts");
     });
 
     it('parses a dotted module name', () => {
-        strictEqual(parseModuleName("export module std.io;\n"), "std.io");
+        strictEqual(parseModuleFileName("export module std.io;\n"), "std.io");
     });
 
     it('finds the declaration after other declarations', () => {
-        strictEqual(parseModuleName("#define X 1\n\nexport module geometry;\n"), "geometry");
+        strictEqual(parseModuleFileName("#define X 1\n\nexport module geometry;\n"), "geometry");
     });
 
     it('returns undefined without a module declaration', () => {
         strictEqual(parseModuleName("int main() { return 0; }"), undefined);
-        strictEqual(parseModuleName("module math; // implementation unit, not an interface"), undefined);
+        strictEqual(parseModuleFileName("int main() { return 0; }"), undefined);
+        strictEqual(parseModuleFileName("module math; // implementation unit, not an interface"), undefined);
     });
 });
 
 describe('module compiler standard arguments', () => {
-    it('maps the workspace C++ standard', () => {
+    it('maps the workspace C++ standard, including the GNU spellings', () => {
         strictEqual(getEdgStandardArgs("c++20").join(" "), "--c++20");
+        strictEqual(getEdgStandardArgs("gnu++20").join(" "), "--c++20");
         strictEqual(getEdgStandardArgs("c++23").join(" "), "--c++23");
+        strictEqual(getEdgStandardArgs("gnu++23").join(" "), "--c++23");
         strictEqual(getEdgStandardArgs("c++26").join(" "), "--c++26");
+        strictEqual(getEdgStandardArgs("gnu++26").join(" "), "--c++26");
     });
 
     it('defaults to C++20 (modules require C++20 or later)', () => {
@@ -105,6 +118,57 @@ describe('module file regeneration check', () => {
         fs.writeFileSync(moduleFile, "ifc");
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(source, "export module math;\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('regenerates when a locally included header is newer than the module interface file', async () => {
+        const dir: string = makeTempDir();
+        const header: string = path.join(dir, "values.h");
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include \"values.h\"\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // Write the header after the module interface file.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('regenerates when an imported module file is newer than the module interface file', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "app.cppm");
+        const dependencyModuleFile: string = path.join(dir, "math.eifc");
+        const moduleFile: string = path.join(dir, "app.eifc");
+        fs.writeFileSync(source, "export module app;\nimport math;\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // Regenerate the imported module after the importer.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(dependencyModuleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('regenerates when a transitive include is newer than the module interface file', async () => {
+        const dir: string = makeTempDir();
+        const inner: string = path.join(dir, "inner.h");
+        const outer: string = path.join(dir, "outer.h");
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include \"outer.h\"\n");
+        fs.writeFileSync(outer, "#include \"inner.h\"\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // The innermost header changes after the module file was generated.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(inner, "#define VALUE 1\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('regenerates when an included header is missing', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include \"values.h\"\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // "values.h" does not exist: the freshness cannot be established.
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 

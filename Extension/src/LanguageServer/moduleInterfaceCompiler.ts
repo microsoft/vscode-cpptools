@@ -3,7 +3,7 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -26,33 +26,56 @@ import * as path from 'path';
 /** File extensions that (by convention) hold module interface units. */
 export const moduleInterfaceExtensions: readonly string[] = ['.cppm', '.ixx', '.ccm'];
 
-/** The glob used to find module interface units in the workspace. */
+/** Header file extensions watched for changes that affect module interfaces. */
+export const headerFileExtensions: readonly string[] =
+    ['.h', '.hpp', '.hh', '.hxx', '.h++', '.hp', '.inl', '.ipp', '.tcc', '.txx', '.tpp'];
+
+/** The glob used to find module interface units in a workspace folder. */
 export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx,.ccm}';
+
+/**
+ * The glob used to find the header files watched for changes: a header
+ * included by a module interface unit affects its module interface file, so
+ * regeneration is scheduled when any of them changes.
+ */
+export const headerFileGlob: string = `**/*{${headerFileExtensions.map(ext => ext.substring(1)).join(",")}}`;
 
 /** Per-file compilation timeout in milliseconds. */
 const compileTimeoutMs: number = 30000;
+
+/** Grace period after a timed-out compilation is killed before settling. */
+const killGracePeriodMs: number = 2000;
+
+/** Maximum recursion depth when collecting the dependencies of a unit. */
+const maxDependencyDepth: number = 32;
 
 export function isModuleInterfaceFileName(filePath: string): boolean {
     return moduleInterfaceExtensions.some(ext => filePath.toLowerCase().endsWith(ext));
 }
 
 /**
- * Extract the module name from the source of a module interface unit, e.g.
- * "math" from "export module math;". Module units with partitions
- * ("export module m:p;") map to the "m-p" name the engine uses for their
- * module interface files. Returns undefined when no module declaration is
- * found.
+ * The name of the module declared by the given module interface source, e.g.
+ * "math" for "export module math;". Returns undefined when no module
+ * declaration is found.
  */
 export function parseModuleName(source: string): string | undefined {
     const match: RegExpMatchArray | null = source.match(/export\s+module\s+([A-Za-z0-9_][A-Za-z0-9_.:]*)\s*;/);
-    if (!match) {
+    return match ? match[1] : undefined;
+}
+
+/**
+ * The name under which the engine looks up the module interface file of the
+ * given module interface source. Module partitions ("export module m:p;")
+ * map to the "m-p" spelling the engine uses for their module interface
+ * files. Returns undefined when no module declaration is found.
+ */
+export function parseModuleFileName(source: string): string | undefined {
+    const fullName: string | undefined = parseModuleName(source);
+    if (!fullName) {
         return undefined;
     }
-    const fullName: string = match[1];
     const colonIndex: number = fullName.indexOf(':');
     if (colonIndex > 0) {
-        // A module partition: the engine names its module interface files
-        // "<module>-<partition>".
         return `${fullName.substring(0, colonIndex)}-${fullName.substring(colonIndex + 1)}`;
     }
     return fullName;
@@ -60,24 +83,88 @@ export function parseModuleName(source: string): string | undefined {
 
 /**
  * The "--c++NN" arguments to pass to the front end, derived from the C++
- * standard of the workspace (modules require C++20 or later).
+ * standard of the workspace. Both the "c++" and "gnu++" spellings of the
+ * setting are accepted (modules require C++20 or later).
  */
 export function getEdgStandardArgs(cppStandard: string | undefined): string[] {
     switch (cppStandard) {
         case "c++23":
+        case "gnu++23":
             return ["--c++23"];
         case "c++26":
+        case "gnu++26":
             return ["--c++26"];
         default:
+            // "c++20", "gnu++20", and anything older (modules require
+            // C++20 or later, so the floor is C++20).
             return ["--c++20"];
     }
 }
 
 /**
+ * The local (workspace-visible) dependencies of a module interface unit that
+ * affect its module interface file: the headers it includes with the quoted
+ * form (resolved relative to the including file, and scanned recursively),
+ * and the module interface files of the modules it imports. Only files that
+ * exist are reported; dependencies that cannot be read are skipped (they are
+ * conservatively handled by the staleness check).
+ */
+async function collectLocalDependencies(sourcePath: string, targetDir: string): Promise<string[]> {
+    const dependencies: string[] = [];
+    const visited: Set<string> = new Set<string>();
+    const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
+    const owningModule: string | undefined = parseModuleName(thisSource);
+    // For "import :p;" (a partition import), the owning module's primary
+    // name (before any ':' of its own partition) is used.
+    const owningModulePrimary: string | undefined = owningModule === undefined ? undefined
+        : owningModule.substring(0, owningModule.indexOf(':') < 0 ? owningModule.length : owningModule.indexOf(':'));
+
+    const scanFile: (filePath: string, depth: number) => Promise<void> = async (filePath: string, depth: number): Promise<void> => {
+        if (depth > maxDependencyDepth || visited.has(filePath)) {
+            return;
+        }
+        visited.add(filePath);
+        let source: string;
+        try {
+            source = await fs.promises.readFile(filePath, "utf8");
+        } catch {
+            return;
+        }
+        // Quoted includes are resolved relative to the including file.
+        for (const match of source.matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)) {
+            const headerPath: string = path.resolve(path.dirname(filePath), match[1]);
+            dependencies.push(headerPath);
+            await scanFile(headerPath, depth + 1);
+        }
+        // Imports of other module units ("import x;", "import :p;", and their
+        // "export import" forms).
+        for (const match of source.matchAll(/^\s*(?:export\s+)?import\s+([A-Za-z0-9_][A-Za-z0-9_.:]*|:[A-Za-z0-9_.]+)\s*;/gm)) {
+            let name: string = match[1];
+            if (name.startsWith(':')) {
+                // A partition import: relative to the module of the importing unit.
+                if (!owningModulePrimary) {
+                    continue;
+                }
+                name = `${owningModulePrimary}:${name.substring(1)}`;
+            }
+            const colonIndex: number = name.indexOf(':');
+            if (colonIndex > 0) {
+                name = `${name.substring(0, colonIndex)}-${name.substring(colonIndex + 1)}`;
+            }
+            dependencies.push(path.join(targetDir, `${name}.eifc`));
+        }
+    };
+
+    await scanFile(sourcePath, 0);
+    return dependencies;
+}
+
+/**
  * Determine whether the module interface file for the given interface source
- * is missing or older than the source and therefore needs to be (re)generated
- * into targetDir. Returns true when the module name cannot be determined from
- * the source, so the compiler gets the final say.
+ * is missing or older than the source or any of its dependencies and
+ * therefore needs to be (re)generated into targetDir. Returns true when the
+ * module name cannot be determined from the source, so the compiler gets the
+ * final say.
  */
 export async function moduleFileNeedsRegeneration(interfaceFilePath: string, targetDir: string): Promise<boolean> {
     let source: string;
@@ -86,21 +173,51 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
     } catch {
         return true;
     }
-    const moduleName: string | undefined = parseModuleName(source);
-    if (!moduleName) {
+    const moduleFileName: string | undefined = parseModuleFileName(source);
+    if (!moduleFileName) {
         return true;
     }
-    const moduleFile: string = path.join(targetDir, `${moduleName}.eifc`);
+    const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
     try {
-        const [sourceStat, moduleFileStat] = await Promise.all([
-            fs.promises.stat(interfaceFilePath),
-            fs.promises.stat(moduleFile)
-        ]);
-        return moduleFileStat.mtimeMs < sourceStat.mtimeMs;
+        const moduleFileStat: fs.Stats = await fs.promises.stat(moduleFile);
+        // The unit is stale when the source or any dependency is newer than
+        // the generated module interface file.
+        const sourceStat: fs.Stats = await fs.promises.stat(interfaceFilePath);
+        if (moduleFileStat.mtimeMs < sourceStat.mtimeMs) {
+            return true;
+        }
+        const dependencies: string[] = await collectLocalDependencies(interfaceFilePath, targetDir);
+        for (const dependency of dependencies) {
+            const dependencyStat: fs.Stats | undefined = await fs.promises.stat(dependency).catch(() => undefined);
+            if (dependencyStat === undefined) {
+                // A dependency of the source does not exist yet (e.g. an
+                // imported module that has not been generated): conservatively
+                // regenerate.
+                return true;
+            }
+            if (moduleFileStat.mtimeMs < dependencyStat.mtimeMs) {
+                return true;
+            }
+        }
+        return false;
     } catch {
         // The module file does not exist (or cannot be stat'ed).
         return true;
     }
+}
+
+/** Options controlling the compilation of module interface units. */
+export interface ModuleCompilerOptions {
+    /** Path of the front end command (an "eccp"). */
+    compilerPath: string;
+    /**
+     * Additional front-end-compatible arguments to pass to the compiler
+     * (e.g. include directories and defines, from
+     * "C_Cpp.intelliSenseModuleCompilerArgs").
+     */
+    extraArgs: string[];
+    /** The workspace C++ standard ("c++20", "gnu++23", ...). */
+    cppStandard: string | undefined;
 }
 
 export interface ModuleFileGenerationResult {
@@ -113,34 +230,81 @@ export interface ModuleFileGenerationResult {
 }
 
 /**
- * Compile the given module interface units with the front end at
- * compilerPath, writing the .eifc module interface files into targetDir (which
+ * Compile the given module interface units with the front end described by
+ * options, writing the .eifc module interface files into targetDir (which
  * must be on the module search path). Files whose module interface file is
  * already up to date are skipped. Runs the compilations sequentially; each
  * compilation is subject to a timeout.
+ *
+ * Units are compiled in multiple passes: a unit whose imported module has not
+ * been generated yet fails in an earlier pass and is retried once other units
+ * have been compiled (missing module files are fatal for the front end), so
+ * the passes continue while compilations succeed. Up-to-date units are
+ * re-checked after each pass in which something was regenerated, because a
+ * regenerated dependency makes them stale again.
  */
-export async function generateModuleFiles(compilerPath: string, interfaceFilePaths: string[], targetDir: string,
-    cppStandard: string | undefined, log: (message: string) => void): Promise<ModuleFileGenerationResult> {
+export async function generateModuleFiles(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
+    log: (message: string) => void): Promise<ModuleFileGenerationResult> {
 
     const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [] };
     await fs.promises.mkdir(targetDir, { recursive: true });
-    const compilerArgs: string[] = [...getEdgStandardArgs(cppStandard), "--modules", "--module_interface"];
+    const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", ...options.extraArgs];
+    const pending: Set<string> = new Set(interfaceFilePaths);
+    const lastError: Map<string, string> = new Map<string, string>();
+    // Each pass must compile at least one unit for another pass to run.
+    const maxPasses: number = interfaceFilePaths.length + 1;
 
-    for (const interfaceFilePath of interfaceFilePaths) {
-        if (!await moduleFileNeedsRegeneration(interfaceFilePath, targetDir)) {
-            result.skipped.push(interfaceFilePath);
-            continue;
-        }
-        const spawned: CompilerInvocationResult = await invokeCompiler(compilerPath, [...compilerArgs, interfaceFilePath], targetDir);
-        if (spawned.error === undefined) {
-            result.generated.push(interfaceFilePath);
-            if (spawned.output) {
-                log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
+    for (let pass = 0; pass < maxPasses && pending.size > 0; ++pass) {
+        let compiledThisPass = 0;
+
+        for (const interfaceFilePath of interfaceFilePaths) {
+            if (!pending.has(interfaceFilePath)) {
+                continue;
             }
-        } else {
-            result.failed.push({ file: interfaceFilePath, error: spawned.output || spawned.error.message });
-            log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
+            if (!await moduleFileNeedsRegeneration(interfaceFilePath, targetDir)) {
+                pending.delete(interfaceFilePath);
+                result.skipped.push(interfaceFilePath);
+                continue;
+            }
+            const spawned: CompilerInvocationResult = await invokeCompiler(
+                options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir);
+            if (spawned.error === undefined) {
+                pending.delete(interfaceFilePath);
+                lastError.delete(interfaceFilePath);
+                result.generated.push(interfaceFilePath);
+                if (spawned.output) {
+                    log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
+                }
+                ++compiledThisPass;
+            } else {
+                lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
+                log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
+            }
         }
+        if (compiledThisPass === 0) {
+            // No unit compiled in this pass: the remaining pending units
+            // cannot make progress (e.g. a genuinely broken unit or a
+            // missing dependency outside the workspace).
+            break;
+        }
+        // Units skipped as up to date earlier in the last pass may have
+        // become stale after a dependency was regenerated: put them back
+        // into the pending set to be re-checked in the next pass.
+        for (const interfaceFilePath of interfaceFilePaths) {
+            if (!pending.has(interfaceFilePath) && !result.failed.some(f => f.file === interfaceFilePath)
+                && !result.generated.includes(interfaceFilePath)) {
+                if (result.skipped.includes(interfaceFilePath)) {
+                    // Re-check: only units whose module file may be stale
+                    // now (their staleness is re-evaluated at the start of
+                    // the next pass).
+                    pending.add(interfaceFilePath);
+                    result.skipped.splice(result.skipped.indexOf(interfaceFilePath), 1);
+                }
+            }
+        }
+    }
+    for (const interfaceFilePath of pending) {
+        result.failed.push({ file: interfaceFilePath, error: lastError.get(interfaceFilePath) ?? "not generated" });
     }
     return result;
 }
@@ -161,6 +325,29 @@ function quoteForCmd(arg: string): string {
     return arg;
 }
 
+function killProcessTree(child: ChildProcess): void {
+    if (child.pid === undefined) {
+        return;
+    }
+    if (process.platform === "win32") {
+        // Terminate the whole process tree: compiler wrapper commands spawn
+        // descendants that do not die with the direct child.
+        const killer: ChildProcess = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+        killer.on('error', () => { /* best effort */ });
+    } else {
+        // The compiler was started in its own process group; signal the group.
+        try {
+            process.kill(-child.pid, "SIGKILL");
+        } catch {
+            try {
+                child.kill("SIGKILL");
+            } catch {
+                /* best effort */
+            }
+        }
+    }
+}
+
 async function invokeCompiler(compilerPath: string, args: string[], cwd: string): Promise<CompilerInvocationResult> {
     return new Promise<CompilerInvocationResult>((resolve) => {
         let output: string = "";
@@ -172,33 +359,51 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string)
             }
         };
 
-        let child: ReturnType<typeof spawn>;
+        let child: ChildProcess;
         const isCmdScript: boolean = process.platform === "win32" && /\.(cmd|bat)$/i.test(compilerPath);
         if (isCmdScript) {
             // cmd scripts cannot be spawned directly on Windows.
             const command: string = [compilerPath, ...args].map(quoteForCmd).join(" ");
             child = spawn(process.env.comspec ?? "cmd.exe", ["/d", "/s", "/c", command], { cwd });
         } else {
-            child = spawn(compilerPath, args, { cwd });
+            // On non-Windows platforms the compiler runs in its own process
+            // group so that a timeout can kill the whole tree.
+            child = spawn(compilerPath, args, { cwd, detached: process.platform !== "win32" });
         }
 
-        const timer: NodeJS.Timeout = setTimeout(() => {
+        let settled: boolean = false;
+        let graceTimer: NodeJS.Timeout | undefined;
+        const settle: (result: CompilerInvocationResult) => void = (result: CompilerInvocationResult) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timeoutTimer);
+                clearTimeout(graceTimer);
+                resolve(result);
+            }
+        };
+        const timeoutTimer: NodeJS.Timeout = setTimeout(() => {
             output += "\n(timeout)";
-            child.kill();
+            killProcessTree(child);
+            // Do not rely on the "close" event alone: a descendant retaining
+            // the stdout/stderr pipes would keep it from firing. Destroy the
+            // streams and settle after a grace period regardless.
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            graceTimer = setTimeout(() => {
+                settle({ error: new Error("timed out"), output });
+            }, killGracePeriodMs);
         }, compileTimeoutMs);
 
         child.stdout?.on('data', appendOutput);
         child.stderr?.on('data', appendOutput);
         child.on('error', (err: Error) => {
-            clearTimeout(timer);
-            resolve({ error: err, output });
+            settle({ error: err, output });
         });
         child.on('close', (code: number | null) => {
-            clearTimeout(timer);
             if (code === 0) {
-                resolve({ error: undefined, output });
+                settle({ error: undefined, output });
             } else {
-                resolve({ error: new Error(`exited with code ${code}`), output });
+                settle({ error: new Error(`exited with code ${code}`), output });
             }
         });
     });

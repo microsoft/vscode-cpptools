@@ -302,6 +302,34 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         await util.deleteFile(path.join(workspacePath(), '.vscode', 'settings.json'));
     });
 
+    test("module interface files are regenerated when a module interface unit changes", async function(): Promise<void> {
+        // Delete a generated module interface file, then change the interface
+        // source: the extension regenerates the file through the module file
+        // watcher (debounced) and the configured module interface compiler.
+        // The default mocha timeout is 500000ms for scenario tests, so no
+        // extended timeout is needed.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        assert.ok(util.checkFileExistsSync(mathModuleFile), `expected generated module interface file: ${mathModuleFile}`);
+        await util.deleteFile(mathModuleFile);
+        assert.ok(!util.checkFileExistsSync(mathModuleFile), `expected deleted module interface file: ${mathModuleFile}`);
+
+        // Touch the interface source (the content stays the same).
+        const interfaceSource: string = path.join(workspacePath(), "math.cppm");
+        const originalContent: string = await util.readFileText(interfaceSource);
+        await util.writeFileText(interfaceSource, originalContent);
+
+        // Poll until the module interface file is regenerated (the watcher
+        // debounces, and the generation itself is asynchronous).
+        const deadline: number = Date.now() + testHelpers.defaultTimeout;
+        while (Date.now() < deadline) {
+            if (util.checkFileExistsSync(mathModuleFile)) {
+                return;
+            }
+            await testHelpers.delay(500);
+        }
+        assert.fail(`module interface file was not regenerated after the interface source changed: ${mathModuleFile}`);
+    });
+
     test("module interface files are generated and module imports resolve (main.cpp)", async function(): Promise<void> {
         // The module interface files for the workspace's module interface
         // units (math.cppm, math.ixx) were generated into the module search
@@ -320,14 +348,22 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // Give the diagnostics time to settle after the parse.
         await testHelpers.delay(5000);
         const diagnostics: vscode.Diagnostic[] = vscode.languages.getDiagnostics(document.uri);
-        const moduleFileErrors: vscode.Diagnostic[] = diagnostics.filter(d => d.message.includes("could not find module file"));
-        if (moduleFileErrors.length > 0) {
-            // The checked-in .eifc module files could not be read by this
-            // build of the language server (module file format version churn).
-            // Skip the semantic assertions instead of failing; the
-            // settings-to-environment plumbing itself is covered by unit
-            // tests.
-            console.warn("    Dynamically skipping module semantic assertions: " + moduleFileErrors.map(d => d.message).join("; "));
+        const moduleFileNotFound: vscode.Diagnostic[] = diagnostics.filter(d => d.message.includes("could not find module file"));
+        if (moduleFileNotFound.length > 0) {
+            // The generated module interface files were verified to exist in
+            // the search directory above, so "could not find module file"
+            // indicates a regression in the settings-to-environment plumbing
+            // itself: fail rather than skip.
+            assert.fail(`module interface files exist but are not found: ${moduleFileNotFound.map(d => d.message).join("; ")}`);
+        }
+        // Skip the semantic assertions only when the language server reports
+        // that it cannot *read* the checked-in module interface files, which
+        // happens when a future language server build no longer understands
+        // their format (module file format version churn).
+        const moduleFileUnreadable: vscode.Diagnostic[] = diagnostics.filter(d =>
+            /module file.*(invalid|corrupt|unsupported|not a valid|could not (?:be )?(?:read|open))|unsupported version/i.test(d.message));
+        if (moduleFileUnreadable.length > 0) {
+            console.warn("    Dynamically skipping module semantic assertions: " + moduleFileUnreadable.map(d => d.message).join("; "));
             return;
         }
 
