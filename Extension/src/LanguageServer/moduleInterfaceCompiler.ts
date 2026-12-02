@@ -438,12 +438,18 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     }
     result.generated = Array.from(everCompiled);
     for (const interfaceFilePath of pending) {
-        if (!everCompiled.has(interfaceFilePath)) {
+        if (lastError.has(interfaceFilePath)) {
+            // The latest compilation attempt failed (even if an earlier
+            // pass succeeded before a dependency was rebuilt: the unit's
+            // most recent state is what matters).
             result.failed.push({ file: interfaceFilePath, error: lastError.get(interfaceFilePath) ?? "not generated" });
+        } else if (!everCompiled.has(interfaceFilePath)) {
+            // The unit was never successfully compiled.
+            result.failed.push({ file: interfaceFilePath, error: "not generated" });
         }
-        // Units in both everCompiled and pending were compiled successfully
-        // but were re-added for checking and the pass limit was reached:
-        // they are not failures.
+        // else: the unit was compiled successfully, was re-added for
+        // dependency re-checking, and the pass limit was reached before the
+        // re-check completed: not a failure.
     }
 
     // Write the metadata for the next run's staleness and orphan checks.

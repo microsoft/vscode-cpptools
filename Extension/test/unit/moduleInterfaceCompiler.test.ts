@@ -237,4 +237,35 @@ describe('module file generation configuration invalidation', () => {
         const metadata: { generatedFiles: string[] } = JSON.parse(metadataContent);
         strictEqual(metadata.generatedFiles.includes("user.eifc"), false);
     });
+
+    it('treats a later-pass failure as a failure even if the first pass succeeded', async () => {
+        const dir: string = makeTempDir();
+        const dependency: string = path.join(dir, "dep.cppm");
+        const importer: string = path.join(dir, "app.cppm");
+        fs.writeFileSync(dependency, "export module dep;\nexport int value();\n");
+        fs.writeFileSync(importer, "export module app;\nimport dep;\nexport int get() { return value(); }\n");
+
+        // Create a compiler that succeeds for the dependency but fails for
+        // the importer (simulating a stale dependency that is rebuilt after
+        // the importer's first successful compilation).
+        const failFor: string = path.basename(importer);
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "partialCompiler.cmd" : "partialCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nfor %%a in (%*) do (\r\n    if "%%~nxa" == "${failFor}" exit /b 1\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nfor arg in "$@"; do\n    if [ "$(basename "$arg")" = "${failFor}" ]; then exit 1; fi\ndone\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [dependency, importer], dir, () => {});
+        // The dependency compiles successfully, the importer fails: the
+        // importer must be in the failed list (the metadata must not be
+        // persisted with the new configuration).
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, importer);
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], dependency);
+    });
 });
