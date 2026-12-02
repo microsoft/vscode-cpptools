@@ -176,7 +176,13 @@ export class ParsedEnvironmentFile {
     private static separatesSegments(value: string, index: number, end: number): boolean {
         const before: string = index > 0 ? value.charAt(index - 1) : "";
         const after: string = value.charAt(end + 1);
-        return (before !== "" && "}.\\/:".includes(before)) || after === "\\" || after === "/";
+        // A path component in front - a name, a closed reference or a separator - and either the
+        // end of the value or another separator behind: tools\${env:USERNAME}\bin, and also
+        // tools\${env:USERNAME} where the reference closes the value. In prose one of the two is
+        // missing, as in Use \${USER} literally or prefix\${USER}@example.org, so it escapes.
+        const followsComponent: boolean = before !== ""
+            && (/[A-Za-z0-9_]/.test(before) || "}.\\/:".includes(before));
+        return followsComponent && (after === "" || after === "\\" || after === "/");
     }
 
     /**

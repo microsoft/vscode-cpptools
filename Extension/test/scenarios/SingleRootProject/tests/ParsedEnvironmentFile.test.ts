@@ -255,6 +255,16 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "DIR", folder + "\\" + user);
     });
 
+    test("Keep the separator in a relative path that ends at the reference", () => {
+        // Nothing follows the reference, so only the component in front can tell: this is a path.
+        const reference: string = "${env:USERNAME}";
+        const content: string = "BIN=tools\\" + reference;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "BIN", "tools\\" + reference);
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the
