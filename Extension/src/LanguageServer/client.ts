@@ -66,6 +66,7 @@ import { CppSettings, OtherSettings, SettingsParams, WorkspaceFolderSettingsPara
 import { SettingsTracker } from './settingsTracker';
 import { ConfigurationType, LanguageStatusUI, getUI } from './ui';
 import { handleChangedFromCppToC, makeLspRange, makeVscodeLocation, makeVscodeRange, withCancellation } from './utils';
+import { CrashAction, maxConsecutiveInitializationCrashes, stuckInitializingNoticeDelayMs, WorkspaceInitializationMonitor } from './workspaceInitializationMonitor';
 import minimatch = require("minimatch");
 
 function deepCopy(obj: any) {
@@ -90,7 +91,11 @@ const languageClient: LanguageClient = new LanguageClient();
 let firstClientStarted: Promise<{ wasShutdown: boolean }>;
 let languageClientHasCrashed: boolean = false;
 let languageClientCrashedNeedsRestart: boolean = false;
-const languageClientCrashTimes: number[] = [];
+const workspaceInitializationMonitor: WorkspaceInitializationMonitor = new WorkspaceInitializationMonitor(() => {
+    getOutputChannelLogger().appendLine(localize('workspace.initialization.stuck',
+        'The C/C++ extension has been initializing this workspace for more than {0} minutes. If the workspace is very large or contains symbolic links that lead back into it, excluding folders with the "C_Cpp.files.exclude" setting may help.',
+        stuckInitializingNoticeDelayMs / 60000));
+});
 let compilerDefaults: configs.CompilerDefaults | undefined;
 let diagnosticsCollectionIntelliSense: vscode.DiagnosticCollection;
 let diagnosticsCollectionRefactor: vscode.DiagnosticCollection;
@@ -1730,21 +1735,10 @@ export class DefaultClient implements Client {
                 error: (_error, _message, _count) => ({ action: ErrorAction.Continue }),
                 closed: () => {
                     languageClientHasCrashed = true;
-                    languageClientCrashTimes.push(Date.now());
                     languageClientCrashedNeedsRestart = true;
-                    let restart: boolean = true;
-                    if (languageClientCrashTimes.length < 5) {
-                        void clients.recreateClients();
-                    } else {
-                        const elapsed: number = languageClientCrashTimes[languageClientCrashTimes.length - 1] - languageClientCrashTimes[0];
-                        if (elapsed <= 3 * 60 * 1000) {
-                            void clients.recreateClients(true);
-                            restart = false;
-                        } else {
-                            languageClientCrashTimes.shift();
-                            void clients.recreateClients();
-                        }
-                    }
+                    const crashAction: CrashAction = workspaceInitializationMonitor.serverCrashed(Date.now());
+                    const restart: boolean = crashAction === CrashAction.Restart;
+                    void clients.recreateClients(!restart);
 
                     // Wait 1 second to allow time for the file watcher to signal a crash call stack write has occurred.
                     setTimeout(() => {
@@ -1767,7 +1761,10 @@ export class DefaultClient implements Client {
                     }, 1000);
 
                     const message: string = restart ? localize('server.crashed.restart', 'The language server crashed. Restarting...')
-                        : localize('server.crashed2', 'The language server crashed 5 times in the last 3 minutes. It will not be restarted.');
+                        : crashAction === CrashAction.StopCrashedTooOften ? localize('server.crashed2', 'The language server crashed 5 times in the last 3 minutes. It will not be restarted.')
+                            : localize('server.crashed3',
+                                'The language server crashed {0} times in a row while initializing the workspace. It will not be restarted. If the workspace is very large or contains symbolic links that lead back into it, excluding folders with the "C_Cpp.files.exclude" setting may help.',
+                                maxConsecutiveInitializationCrashes);
 
                     // We manually restart the language server so tell the LanguageClient not to do it automatically for us.
                     return { action: CloseAction.DoNotRestart, message };
@@ -1784,6 +1781,7 @@ export class DefaultClient implements Client {
         };
 
         // Reset all UI state to default, in case this is a restart after a crash.
+        workspaceInitializationMonitor.serverStarted();
         this.model.isIndexingWorkspace.Value = false;
         this.model.isParsingWorkspace.Value = false;
         this.model.isParsingWorkspacePaused.Value = false;
@@ -2912,6 +2910,7 @@ export class DefaultClient implements Client {
                 testHook.updateStatus(status);
             } else if (message.endsWith("Parsing")) {
                 this.model.isParsingWorkspace.Value = true;
+                workspaceInitializationMonitor.setParsingWorkspace(true);
                 this.model.isInitializingWorkspace.Value = false;
                 this.model.isIndexingWorkspace.Value = false;
                 const status: IntelliSenseStatus = { status: Status.TagParsingBegun };
@@ -2920,14 +2919,17 @@ export class DefaultClient implements Client {
                 this.model.isInitializingWorkspace.Value = true;
                 this.model.isIndexingWorkspace.Value = false;
                 this.model.isParsingWorkspace.Value = false;
+                workspaceInitializationMonitor.setParsingWorkspace(false);
             } else if (message.endsWith("Indexing")) {
                 this.model.isIndexingWorkspace.Value = true;
                 this.model.isInitializingWorkspace.Value = false;
                 this.model.isParsingWorkspace.Value = false;
+                workspaceInitializationMonitor.setParsingWorkspace(false);
             } else if (message.endsWith("Failed")) {
                 this.model.isInitializingWorkspace.Value = false;
                 this.model.isIndexingWorkspace.Value = false;
                 this.model.isParsingWorkspace.Value = false;
+                workspaceInitializationMonitor.setParsingWorkspace(false);
                 this.model.isParsingFiles.Value = false;
             } else if (message.endsWith("files")) {
                 this.model.isParsingFiles.Value = true;
@@ -2943,6 +2945,7 @@ export class DefaultClient implements Client {
                 testHook.updateStatus(status);
             } else if (message.endsWith("Parsing done")) { // Tag Parser Ready
                 this.model.isParsingWorkspace.Value = false;
+                workspaceInitializationMonitor.setParsingWorkspace(false);
                 const status: IntelliSenseStatus = { status: Status.TagParsingDone };
                 testHook.updateStatus(status);
                 util.setProgress(util.getProgressParseRootSuccess());
@@ -2970,6 +2973,7 @@ export class DefaultClient implements Client {
     }
 
     private updateTagParseStatus(tagParseStatus: TagParseStatus): void {
+        workspaceInitializationMonitor.tagParseStatusChanged(tagParseStatus.localizeStringParams.text, tagParseStatus.isPaused);
         this.model.parsingWorkspaceStatus.Value = getLocalizedString(tagParseStatus.localizeStringParams);
         this.model.isParsingWorkspacePaused.Value = tagParseStatus.isPaused;
     }
@@ -3315,10 +3319,12 @@ export class DefaultClient implements Client {
     }
 
     public async pauseParsing(): Promise<void> {
+        workspaceInitializationMonitor.pauseRequested();
         return this.languageClient.sendNotification(PauseParsingNotification);
     }
 
     public async resumeParsing(): Promise<void> {
+        workspaceInitializationMonitor.resumeRequested();
         return this.languageClient.sendNotification(ResumeParsingNotification);
     }
 
@@ -4402,6 +4408,7 @@ export class DefaultClient implements Client {
     }
 
     public static stopLanguageClient(): Thenable<void> {
+        workspaceInitializationMonitor.serverStopped();
         return languageClient ? languageClient.stop() : Promise.resolve();
     }
 
