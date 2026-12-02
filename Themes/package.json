@@ -63,12 +63,12 @@
     ]
   },
   "devDependencies": {
-    "@vscode/vsce": "4.0.0"
+    "@vscode/vsce": "4.1.1"
   },
   "overrides": {
     "fast-uri": "^3.1.6",
     "@vscode/vsce": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.9"
     }
   }
 }
