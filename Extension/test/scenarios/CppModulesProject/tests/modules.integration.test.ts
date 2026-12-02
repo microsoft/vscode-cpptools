@@ -224,22 +224,52 @@ function moduleFilesDir(): string {
     return toPosixPath(`${workspacePath()}/moduleFiles`);
 }
 
+// The directory into which the module interface compiler generates the module
+// interface files (also the directory named by
+// "C_Cpp.intelliSenseModuleSearchPath").
+function generatedModulesDir(): string {
+    return toPosixPath(`${workspacePath()}/generatedModules`);
+}
+
+// Write the fake module interface "compiler": a script that produces the
+// checked-in .eifc module interface files in its working directory (which the
+// extension sets to the module search path directory). The real feature
+// invokes an "eccp" command built from the open-source EDG front end; the
+// fake stands in for it so that the orchestration (detection, generation,
+// environment, and import resolution) is exercised end to end in CI.
+async function writeFakeModuleCompiler(): Promise<string> {
+    const fixturesDir: string = moduleFilesDir();
+    const scriptPath: string = path.join(workspacePath(), 'build', process.platform === 'win32' ? 'fakeModuleCompiler.cmd' : 'fakeModuleCompiler.sh');
+    if (process.platform === 'win32') {
+        await util.writeFileText(scriptPath, `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\n`);
+    } else {
+        await util.writeFileText(scriptPath, `#!/bin/sh\ncp "${fixturesDir}"/*.eifc "$PWD/"\n`);
+        await util.chmodAsync(scriptPath, '755');
+    }
+    return scriptPath;
+}
+
 /* **************************************************************************** */
 
 // This suite runs first, before any other suite has opened a file: the module
 // search path setting is only read when the language server is started (the
 // language server process is spawned on the first opened C++ file), so the
 // workspace settings file has to be in place before then.
-suite("module import resolution through C_Cpp.intelliSenseModuleSearchPath", function(): void {
+suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", function(): void {
     let cpptools: apit.CppToolsTestApi;
     const disposables: vscode.Disposable[] = [];
 
     suiteSetup(async function(): Promise<void> {
-        // Write the workspace setting that feeds the module interface file
-        // search directory to the IntelliSense engine, then wait for VS Code
-        // to pick up the settings file before any file is opened.
+        // Write the fake module interface compiler and the workspace settings
+        // that configure module interface file generation and the module
+        // search path, then wait for VS Code to pick up the settings file
+        // before any file is opened.
+        const compilerPath: string = await writeFakeModuleCompiler();
         await util.writeFileText(path.join(workspacePath(), '.vscode', 'settings.json'),
-            JSON.stringify({ "C_Cpp.intelliSenseModuleSearchPath": moduleFilesDir() }));
+            JSON.stringify({
+                "C_Cpp.intelliSenseModuleCompilerPath": compilerPath,
+                "C_Cpp.intelliSenseModuleSearchPath": generatedModulesDir()
+            }));
         await testHelpers.delay(4000);
 
         cpptools = await apit.getCppToolsTestApi(api.Version.v2) ?? assert.fail('Could not get CppToolsTestApi');
@@ -272,7 +302,15 @@ suite("module import resolution through C_Cpp.intelliSenseModuleSearchPath", fun
         await util.deleteFile(path.join(workspacePath(), '.vscode', 'settings.json'));
     });
 
-    test("module imports resolve through the module search path (main.cpp)", async function(): Promise<void> {
+    test("module interface files are generated and module imports resolve (main.cpp)", async function(): Promise<void> {
+        // The module interface files for the workspace's module interface
+        // units (math.cppm, math.ixx) were generated into the module search
+        // path directory when the language server was started.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const geometryModuleFile: string = path.join(generatedModulesDir(), "geometry.eifc");
+        assert.ok(util.checkFileExistsSync(mathModuleFile), `expected generated module interface file: ${mathModuleFile}`);
+        assert.ok(util.checkFileExistsSync(geometryModuleFile), `expected generated module interface file: ${geometryModuleFile}`);
+
         const document: vscode.TextDocument = await openAndAwaitIntelliSenseReady(cpptools, disposables, "main.cpp");
 
         // Verify that the compile_commands.json entry for this file was
@@ -294,8 +332,12 @@ suite("module import resolution through C_Cpp.intelliSenseModuleSearchPath", fun
         }
 
         // The module interface files were found and imported: the entities
-        // exported by the imported modules are visible to IntelliSense.
+        // exported by the imported modules are visible to IntelliSense,
+        // including variables exported from inside a namespace (which
+        // requires the variable support of the module interface file
+        // format; see edgcpp/compiler#58 and edgcpp/compiler#631).
         await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
+        await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "k_answer");
     });
 });
 

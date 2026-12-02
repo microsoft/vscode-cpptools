@@ -5,7 +5,7 @@
 
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { describe, it } from 'mocha';
-import { getModuleSearchPathServerEnv, moduleSearchPathEnvVar, resolveModuleSearchPath } from '../../src/LanguageServer/moduleSearchPath';
+import { getDefaultCacheRoot, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar, resolveModuleSearchPath, workspaceCacheSubdirName } from '../../src/LanguageServer/moduleSearchPath';
 
 describe('module search path env', () => {
     it('undefined setting yields undefined env', () => {
@@ -39,5 +39,44 @@ describe('module search path env', () => {
 
     it('env var name is EDG_MODULES_PATH', () => {
         strictEqual(moduleSearchPathEnvVar, "EDG_MODULES_PATH");
+    });
+});
+
+describe('module files target directory', () => {
+    it('the search path setting takes precedence', () => {
+        strictEqual(getModuleFilesTargetDir("/modules/ifc", "/project"), "/modules/ifc");
+    });
+
+    it('the search path setting resolves the workspaceFolder variable', () => {
+        strictEqual(getModuleFilesTargetDir("${workspaceFolder}/build/ifc", "/project"), "/project/build/ifc");
+    });
+
+    it('without the setting, a per-workspace cache directory is used', () => {
+        const targetDir: string | undefined = getModuleFilesTargetDir(undefined, "/project");
+        if (targetDir) { // undefined only without a workspace folder
+            strictEqual(targetDir.includes("moduleFiles"), true);
+            strictEqual(targetDir.includes(workspaceCacheSubdirName("/project")), true);
+            strictEqual(targetDir.startsWith(getDefaultCacheRoot()), true);
+        } else {
+            throw new Error("expected a target directory");
+        }
+    });
+
+    it('without a setting and without a workspace folder there is no target directory', () => {
+        strictEqual(getModuleFilesTargetDir(undefined, undefined), undefined);
+    });
+
+    it('workspace cache subdirectory names are stable and distinct', () => {
+        strictEqual(workspaceCacheSubdirName("/project"), workspaceCacheSubdirName("/project/"));
+        if (workspaceCacheSubdirName("/project") !== workspaceCacheSubdirName("/other")) {
+            // Distinct folders must map to distinct directories.
+        } else {
+            throw new Error("expected distinct cache subdirectory names");
+        }
+    });
+
+    it('the default cache root ends with the extension cache directory', () => {
+        const root: string = getDefaultCacheRoot();
+        strictEqual(root.endsWith("vscode-cpptools"), true);
     });
 });

@@ -3,6 +3,10 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
+import * as crypto from 'crypto';
+import * as os from 'os';
+import * as path from 'path';
+
 /**
  * Module interface file search path support.
  *
@@ -17,6 +21,11 @@
  * import resolution in every IntelliSense mode, including the gcc and clang
  * modes whose module file formats cannot be produced by the project's own
  * toolchain.
+ *
+ * The module interface files themselves can be produced with the open-source
+ * EDG front end (https://github.com/edgcpp/compiler) using
+ * "--module_interface"; see moduleInterfaceCompiler.ts for the extension-side
+ * orchestration of that.
  *
  * See https://github.com/microsoft/vscode-cpptools/issues/6302.
  */
@@ -52,4 +61,50 @@ export function getModuleSearchPathServerEnv(moduleSearchPath: string | undefine
         return undefined;
     }
     return { [moduleSearchPathEnvVar]: resolved };
+}
+
+/**
+ * The default root directory of the extension's caches, mirroring the default
+ * used by the language server for the IntelliSense cache:
+ * Windows: %LocalAppData%/Microsoft/vscode-cpptools/, otherwise ~/.vscode-cpptools/.
+ */
+export function getDefaultCacheRoot(): string {
+    if (os.platform() === "win32") {
+        const localAppData: string | undefined = process.env.LOCALAPPDATA;
+        if (localAppData) {
+            return path.join(localAppData, "Microsoft", "vscode-cpptools");
+        }
+    }
+    return path.join(os.homedir(), ".vscode-cpptools");
+}
+
+/**
+ * A stable per-workspace directory name, so that module interface files
+ * generated for different workspaces never collide (module interface files
+ * are named after the module, not after the source file).
+ */
+export function workspaceCacheSubdirName(workspaceFolderPath: string | undefined): string {
+    if (!workspaceFolderPath) {
+        return "workspace";
+    }
+    const normalized: string = workspaceFolderPath.replace(/[\\/]+$/, "");
+    return crypto.createHash("md5").update(normalized).digest("hex").substring(0, 16);
+}
+
+/**
+ * The directory in which module interface files for the given workspace are
+ * searched (and, when a module interface compiler is configured, generated):
+ * the "C_Cpp.intelliSenseModuleSearchPath" setting when set, otherwise a
+ * managed subdirectory of the extension's default cache root. Returns
+ * undefined when neither is available (no workspace folder and no setting).
+ */
+export function getModuleFilesTargetDir(moduleSearchPath: string | undefined, workspaceFolderPath: string | undefined): string | undefined {
+    const resolved: string | undefined = resolveModuleSearchPath(moduleSearchPath, workspaceFolderPath);
+    if (resolved) {
+        return resolved;
+    }
+    if (!workspaceFolderPath) {
+        return undefined;
+    }
+    return path.join(getDefaultCacheRoot(), "moduleFiles", workspaceCacheSubdirName(workspaceFolderPath));
 }

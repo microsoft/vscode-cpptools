@@ -999,6 +999,12 @@
                         "scope": "resource",
                         "markdownDescription": "%c_cpp.configuration.intelliSenseModuleSearchPath.markdownDescription%"
                     },
+                    "C_Cpp.intelliSenseModuleCompilerPath": {
+                        "type": "string",
+                        "description": "%c_cpp.configuration.intelliSenseModuleCompilerPath.description%",
+                        "scope": "resource",
+                        "markdownDescription": "%c_cpp.configuration.intelliSenseModuleCompilerPath.markdownDescription%"
+                    },
                     "C_Cpp.codeFolding": {
                         "type": "string",
                         "enum": [

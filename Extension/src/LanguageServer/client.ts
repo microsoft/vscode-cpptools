@@ -58,7 +58,8 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { getModuleSearchPathServerEnv } from './moduleSearchPath';
+import { generateModuleFiles, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
 import { RequestCancelled, ServerCancelled, createProtocolFilter } from './protocolFilter';
@@ -1655,12 +1656,30 @@ export class DefaultClient implements Client {
         // from a sanitizer build to files in that directory (see getSanitizerServerEnv). This is
         // undefined -- i.e. the environment is inherited unchanged -- for normal builds.
         const sanitizerServerEnv: NodeJS.ProcessEnv | undefined = getSanitizerServerEnv();
-        // Set the module interface file search directory for the IntelliSense engine from the
-        // "C_Cpp.intelliSenseModuleSearchPath" setting (see moduleSearchPath.ts). Also inherited
-        // when unset. The value is only read at language server startup, so setting changes
-        // require reloading the window.
-        const moduleSearchPathEnv: NodeJS.ProcessEnv | undefined =
-            getModuleSearchPathServerEnv(new CppSettings(this.RootUri).intelliSenseModuleSearchPath, this.RootPath);
+        // Module import resolution (see moduleSearchPath.ts and moduleInterfaceCompiler.ts): pass
+        // the module interface file search directory to the IntelliSense engine through
+        // EDG_MODULES_PATH. When a module interface compiler is configured, module interface files
+        // are (re)generated into that directory first. The engine reads the variable when each
+        // translation unit is compiled, but the language server process environment is only set
+        // here, at startup, so setting changes require reloading the window.
+        const settings: CppSettings = new CppSettings(this.RootUri);
+        let moduleSearchPathEnv: NodeJS.ProcessEnv | undefined;
+        if (settings.intelliSenseModuleCompilerPath) {
+            const targetDir: string | undefined = getModuleFilesTargetDir(settings.intelliSenseModuleSearchPath, this.RootPath);
+            if (targetDir) {
+                const out: Logger = getOutputChannelLogger();
+                try {
+                    const interfaceFiles: string[] = await findModuleInterfaceFiles();
+                    await generateModuleFiles(settings.intelliSenseModuleCompilerPath, interfaceFiles, targetDir,
+                        settings.defaultCppStandard, (message: string) => out.appendLine(message));
+                } catch (error) {
+                    out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+                moduleSearchPathEnv = { [moduleSearchPathEnvVar]: targetDir };
+            }
+        } else {
+            moduleSearchPathEnv = getModuleSearchPathServerEnv(settings.intelliSenseModuleSearchPath, this.RootPath);
+        }
         let serverEnv: NodeJS.ProcessEnv | undefined;
         if (sanitizerServerEnv || moduleSearchPathEnv) {
             serverEnv = { ...process.env, ...sanitizerServerEnv, ...moduleSearchPathEnv };
@@ -4501,6 +4520,12 @@ function getLanguageServerFileName(): string {
 // so this is a no-op for normal builds and safe to leave checked in. To use it, build a sanitizer
 // preset of the language server, set CPPTOOLS_SANITIZER_LOG_DIR before launching VS Code (or add it
 // to the launch config's "env"), reproduce, then read the "<dir>/<sanitizer>.<pid>" files.
+/** Find the module interface units of the workspace (by file extension). */
+async function findModuleInterfaceFiles(): Promise<string[]> {
+    const uris: vscode.Uri[] = await vscode.workspace.findFiles(moduleInterfaceGlob, undefined, 1000);
+    return uris.map(uri => uri.fsPath);
+}
+
 function getSanitizerServerEnv(): NodeJS.ProcessEnv | undefined {
     const logDirectoryEnv: string | undefined = process.env.CPPTOOLS_SANITIZER_LOG_DIR;
     if (!logDirectoryEnv) {
