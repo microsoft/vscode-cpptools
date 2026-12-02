@@ -3676,7 +3676,7 @@
     "%n não satisfeito para %T",
     "a expansão #embed é muito longa para inicializar uma entidade do tipo %t",
     "o operador \"defined\" não é permitido aqui",
-    "%to é um membro de %n",
+    "%n não é membro de %t",
     "conversão de restrição em caractere assinado em dados #embed",
     "operador não é permitido para tipos \"vector of bool\"",
     "objeto muito grande para avaliação constante",
