@@ -7,7 +7,6 @@
 
 ### Enhancement
 * Reduce unnecessary browse database rescans when unrelated files are created.
-* Show a message when the language server has been initializing the workspace for more than 2 minutes.
 
 ### Bug Fixes
 * Fix function hovers showing a macro's documentation instead of the function's documentation. [#14744](https://github.com/microsoft/vscode-cpptools/issues/14744)
@@ -20,7 +19,6 @@
 * Fix false unused-include diagnostics for `<stdlib.h>` and `<cstdlib>`. [#14861](https://github.com/microsoft/vscode-cpptools/issues/14861)
 * Fix 'Go to Definition' on `#include` directives resolved through recursive include paths. [#14868](https://github.com/microsoft/vscode-cpptools/issues/14868)
 * Fix `clang-cl` compiler detection when compile-only options and warnings-as-errors are used. [#14875](https://github.com/microsoft/vscode-cpptools/issues/14875)
-* Stop restarting the language server after it crashes 3 times in a row while initializing the workspace.
 * Fix IntelliSense crashes when hovering macro arguments, parsing macro definitions, or analyzing deduction guides with `noexcept`.
 * Fix IntelliSense handling of C11 and later character types when using MSVC 19.44 or later.
 * Fix unused-include attribution for dependent function calls with mismatched arguments.
