@@ -130,8 +130,10 @@ const runawayMultiRoot: RecordedEvent[] = [
 function reportStatus(monitor: WorkspaceInitializationMonitor, message: string): void {
     if (message.endsWith('Parsing')) {
         monitor.setParsingWorkspace(true);
-    } else if (message.endsWith('Initializing') || message.endsWith('Indexing') || message.endsWith('Failed') || message.endsWith('Parsing done')) {
+    } else if (message.endsWith('Initializing') || message.endsWith('Indexing') || message.endsWith('Failed')) {
         monitor.setParsingWorkspace(false);
+    } else if (message.endsWith('Parsing done')) {
+        monitor.workspaceParsingDone();
     }
 }
 
@@ -685,7 +687,9 @@ describe('workspace initialization monitor', () => {
             if (duringInitialization) {
                 enterInitialization();
             } else {
-                replay(healthySingleRoot);
+                // Past the initialization phase and parsing files, but not done.
+                replay(slowButFinite);
+                clock.tick(initializationStatusGraceMs);
             }
             clock.tick(Math.max(0, at - clock.now));
             return monitor.serverCrashed(at);
@@ -732,6 +736,73 @@ describe('workspace initialization monitor', () => {
             ];
             deepStrictEqual(actions, [CrashAction.Restart, CrashAction.Restart, CrashAction.Restart,
                 CrashAction.Restart, CrashAction.Restart, CrashAction.StopInitializationCrashLoop]);
+        });
+
+        it('starts counting again after a server has parsed the workspace completely', () => {
+            // An initialization crash, a replacement that parses the workspace, and much later another initialization crash.
+            const actions: CrashAction[] = [];
+            for (let i: number = 0; i < 2 * maxConsecutiveInitializationCrashes; i++) {
+                actions.push(crash(i * 60 * minute, true));
+                monitor.serverStarted();
+                replay(healthySingleRoot);
+            }
+            deepStrictEqual(actions, new Array<CrashAction>(2 * maxConsecutiveInitializationCrashes).fill(CrashAction.Restart));
+        });
+
+        it('counts from one for a crash in a later initialization of a server that had parsed the workspace', () => {
+            crash(0, true);
+            crash(10 * minute, true);
+            monitor.serverStarted();
+            replay(healthySingleRoot);
+            // Constructed, not recorded: the same server reports the initialization statuses again and crashes.
+            enterInitialization();
+            const actions: CrashAction[] = [monitor.serverCrashed(20 * minute), crash(30 * minute, true), crash(40 * minute, true)];
+            deepStrictEqual(actions, [CrashAction.Restart, CrashAction.Restart, CrashAction.StopInitializationCrashLoop]);
+        });
+
+        it('keeps counting when a server only gets past the initialization phase without finishing', () => {
+            crash(0, true);
+            crash(10 * minute, true);
+            monitor.serverStarted();
+            replay(slowButFinite);
+            clock.tick(initializationStatusGraceMs);
+            strictEqual(monitor.isInitializingWorkspace, false);
+            // Constructed, not recorded: without 'Parsing done', the server reports an initialization status again and crashes.
+            monitor.tagParseStatusChanged(initializingNofM, false);
+            strictEqual(monitor.serverCrashed(20 * minute), CrashAction.StopInitializationCrashLoop);
+        });
+
+        it('still stops after five crashes in three minutes when the workspace was parsed in between', () => {
+            const actions: CrashAction[] = [];
+            for (let i: number = 0; i < 5; i++) {
+                monitor.serverStarted();
+                replay(healthySingleRoot);
+                actions.push(monitor.serverCrashed(i * 30000));
+            }
+            deepStrictEqual(actions, [CrashAction.Restart, CrashAction.Restart, CrashAction.Restart, CrashAction.Restart, CrashAction.StopCrashedTooOften]);
+        });
+
+        it('ignores "Parsing done" from a server that was stopped or has crashed', () => {
+            crash(0, true);
+            crash(10 * minute, true);
+            // Between the crash and the start of the replacement.
+            monitor.workspaceParsingDone();
+            strictEqual(crash(20 * minute, true), CrashAction.StopInitializationCrashLoop);
+
+            const other: WorkspaceInitializationMonitor = new WorkspaceInitializationMonitor(() => { stuckCount++; });
+            for (const at of [0, 10 * minute]) {
+                other.serverStarted();
+                other.setParsingWorkspace(true);
+                other.tagParseStatusChanged(initializingNofM, false);
+                strictEqual(other.serverCrashed(at), CrashAction.Restart);
+            }
+            other.serverStarted();
+            other.serverStopped();
+            other.workspaceParsingDone();
+            other.serverStarted();
+            other.setParsingWorkspace(true);
+            other.tagParseStatusChanged(initializingNofM, false);
+            strictEqual(other.serverCrashed(20 * minute), CrashAction.StopInitializationCrashLoop);
         });
 
         it('reports the existing reason when both rules apply to the same crash', () => {

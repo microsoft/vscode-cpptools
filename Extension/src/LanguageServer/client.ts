@@ -2958,7 +2958,7 @@ export class DefaultClient implements Client {
                 testHook.updateStatus(status);
             } else if (message.endsWith("Parsing done")) { // Tag Parser Ready
                 this.model.isParsingWorkspace.Value = false;
-                workspaceInitializationMonitor.setParsingWorkspace(false);
+                workspaceInitializationMonitor.workspaceParsingDone();
                 const status: IntelliSenseStatus = { status: Status.TagParsingDone };
                 testHook.updateStatus(status);
                 util.setProgress(util.getProgressParseRootSuccess());

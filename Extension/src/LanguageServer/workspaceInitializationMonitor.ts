@@ -10,7 +10,10 @@
  */
 export const stuckInitializingNoticeDelayMs: number = 2 * 60 * 1000;
 
-/** How many crashes in a row in the workspace initialization phase stop the language server from being restarted. */
+/**
+ * How many crashes in a row in the workspace initialization phase stop the language server from being restarted.
+ * A crash outside the phase, or a server that finishes parsing the workspace, starts the count again.
+ */
 export const maxConsecutiveInitializationCrashes: number = 3;
 
 /** How long another tag parser status has to last before the workspace initialization phase is considered left. */
@@ -28,9 +31,11 @@ export enum CrashAction {
     StopInitializationCrashLoop
 }
 
-// The unformatted English text of the tag parser statuses that the language server reports while it enumerates the
-// files of the workspace (see "status_initializing*" in nativeStrings.json). The "Initializing projects" statuses
-// belong to a later phase and are deliberately not listed.
+// The unformatted English text of the tag parser statuses that a language server reports while it enumerates the
+// files of the workspace after it started (see "status_initializing*" in nativeStrings.json).
+// The "Initializing projects" statuses are deliberately not listed. After a start they are reported for a short time
+// once the enumeration is over. A running server also reports them when it enumerates the workspace again, for
+// example after a setting changed; that case is not covered here.
 const workspaceInitializationStatuses: ReadonlySet<string> = new Set<string>([
     'Initializing',
     'Initializing ({0} of {1})',
@@ -111,6 +116,17 @@ export class WorkspaceInitializationMonitor {
             this.forgetInitializationStatus();
         }
         this.update();
+    }
+
+    /**
+     * The language server reported that it finished parsing the workspace. A crash during a later initialization
+     * does not continue the series of crashes from before: the server got through in between.
+     */
+    public workspaceParsingDone(): void {
+        if (this.serverRunning) {
+            this.consecutiveInitializationCrashes = 0;
+        }
+        this.setParsingWorkspace(false);
     }
 
     /**
