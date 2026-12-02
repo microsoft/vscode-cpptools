@@ -9,6 +9,7 @@
 import * as assert from 'assert';
 import { suite } from 'mocha';
 import * as path from 'path';
+import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import * as api from 'vscode-cpptools';
 import * as apit from 'vscode-cpptools/out/testApi';
@@ -47,18 +48,56 @@ suite("Inactive region folding", function (): void {
         }
     });
 
+    test("preserves other tabs when IntelliSense setup fails", async () => {
+        const sentinel: vscode.TextDocument = await vscode.workspace.openTextDocument({ language: "plaintext" });
+        const target: vscode.TextDocument = await vscode.workspace.openTextDocument(
+            vscode.Uri.file(path.join(workspaceFolder.uri.fsPath, "code_folding.cpp")));
+        await vscode.window.showTextDocument(sentinel, { preview: false });
+        const failure = new Error("IntelliSense restart failed");
+        let restart: sinon.SinonStub | undefined;
+        try {
+            restart = sinon.stub(extension.clients.getClientFor(target.uri), 'restartIntelliSenseForFile').rejects(failure);
+            await assert.rejects(withIntelliSenseEditor(async () => {
+                assert.fail("The test body must not run when setup fails.");
+            }), error => error === failure);
+            assert.strictEqual(restart.callCount, 1);
+            assert.strictEqual(tabsFor(target.uri).length, 0, "The failed setup must close its test tab.");
+            assert.strictEqual(tabsFor(sentinel.uri).length, 1, "The unrelated tab must remain open.");
+        } finally {
+            restart?.restore();
+            await vscode.window.tabGroups.close([...tabsFor(target.uri), ...tabsFor(sentinel.uri)]);
+        }
+    });
+
+    test("closes the test tab when another tab is active after a test failure", async () => {
+        const sentinel: vscode.TextDocument = await vscode.workspace.openTextDocument({ language: "plaintext" });
+        const target: vscode.Uri = vscode.Uri.file(path.join(workspaceFolder.uri.fsPath, "code_folding.cpp"));
+        const failure = new Error("Test body failed");
+        try {
+            await assert.rejects(withIntelliSenseEditor(async editor => {
+                assert.strictEqual(editor.document.uri.toString(), target.toString());
+                await vscode.window.showTextDocument(sentinel, { preview: false });
+                throw failure;
+            }), error => error === failure);
+            assert.strictEqual(tabsFor(target).length, 0, "The test tab must be closed.");
+            assert.strictEqual(tabsFor(sentinel.uri).length, 1, "The unrelated tab must remain open.");
+        } finally {
+            await vscode.window.tabGroups.close([...tabsFor(target), ...tabsFor(sentinel.uri)]);
+        }
+    });
+
     test("folds an inactive preprocessor branch instead of its nested function", async () => {
         const configuration: vscode.WorkspaceConfiguration = vscode.workspace.getConfiguration("C_Cpp", workspaceFolder.uri);
         const previousValue: boolean | undefined = configuration.inspect<boolean>("dimInactiveRegions")?.globalValue;
         await configuration.update("dimInactiveRegions", false, vscode.ConfigurationTarget.Global);
         try {
-            const editor: vscode.TextEditor = await openFileAndWaitForIntelliSense();
-            await vscode.commands.executeCommand("editor.unfoldAll");
-            await vscode.commands.executeCommand("C_Cpp.FoldAllInactiveRegions");
+            await withIntelliSenseEditor(async editor => {
+                await vscode.commands.executeCommand("editor.unfoldAll");
+                await vscode.commands.executeCommand("C_Cpp.FoldAllInactiveRegions");
 
-            await assertInactiveBranchIsFolded(editor);
+                await assertInactiveBranchIsFolded(editor);
+            });
         } finally {
-            await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
             await configuration.update("dimInactiveRegions", previousValue, vscode.ConfigurationTarget.Global);
         }
     });
@@ -68,12 +107,12 @@ suite("Inactive region folding", function (): void {
         const previousValue: boolean | undefined = configuration.inspect<boolean>("autoFoldInactiveRegions")?.globalValue;
         await configuration.update("autoFoldInactiveRegions", true, vscode.ConfigurationTarget.Global);
         try {
-            const editor: vscode.TextEditor = await openFileAndWaitForIntelliSense();
-            await testHelpers.delay(100);
+            await withIntelliSenseEditor(async editor => {
+                await testHelpers.delay(100);
 
-            await assertInactiveBranchIsFolded(editor);
+                await assertInactiveBranchIsFolded(editor);
+            });
         } finally {
-            await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
             await configuration.update("autoFoldInactiveRegions", previousValue, vscode.ConfigurationTarget.Global);
         }
     });
@@ -85,18 +124,18 @@ suite("Inactive region folding", function (): void {
         await configuration.update("autoFoldInactiveRegions", false, vscode.ConfigurationTarget.Global);
         await configuration.update("codeFolding", "enabled", vscode.ConfigurationTarget.Global);
         try {
-            const editor: vscode.TextEditor = await openFileAndWaitForIntelliSense();
-            await vscode.commands.executeCommand("editor.unfoldAll");
-            await vscode.commands.executeCommand("C_Cpp.FoldAllInactiveRegions");
-            await assertInactiveBranchIsFolded(editor);
+            await withIntelliSenseEditor(async editor => {
+                await vscode.commands.executeCommand("editor.unfoldAll");
+                await vscode.commands.executeCommand("C_Cpp.FoldAllInactiveRegions");
+                await assertInactiveBranchIsFolded(editor);
 
-            await vscode.commands.executeCommand("editor.unfoldAll");
-            await assertInactiveBranchIsUnfolded(editor);
-            await configuration.update("autoFoldInactiveRegions", true, vscode.ConfigurationTarget.Global);
+                await vscode.commands.executeCommand("editor.unfoldAll");
+                await assertInactiveBranchIsUnfolded(editor);
+                await configuration.update("autoFoldInactiveRegions", true, vscode.ConfigurationTarget.Global);
 
-            await assertInactiveBranchIsFolded(editor);
+                await assertInactiveBranchIsFolded(editor);
+            });
         } finally {
-            await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
             await configuration.update("autoFoldInactiveRegions", previousAutoFoldValue, vscode.ConfigurationTarget.Global);
             await configuration.update("codeFolding", previousCodeFoldingValue, vscode.ConfigurationTarget.Global);
         }
@@ -324,15 +363,15 @@ suite("Inactive region folding", function (): void {
         await configuration.update("autoFoldInactiveRegions", true, vscode.ConfigurationTarget.Global);
         await configuration.update("codeFolding", "disabled", vscode.ConfigurationTarget.Global);
         try {
-            const editor: vscode.TextEditor = await openFileAndWaitForIntelliSense();
-            await vscode.commands.executeCommand("editor.unfoldAll");
-            await testHelpers.delay(100);
+            await withIntelliSenseEditor(async editor => {
+                await vscode.commands.executeCommand("editor.unfoldAll");
+                await testHelpers.delay(100);
 
-            await assertInactiveBranchIsUnfolded(editor);
-            await configuration.update("codeFolding", "enabled", vscode.ConfigurationTarget.Global);
-            await assertInactiveBranchIsFolded(editor);
+                await assertInactiveBranchIsUnfolded(editor);
+                await configuration.update("codeFolding", "enabled", vscode.ConfigurationTarget.Global);
+                await assertInactiveBranchIsFolded(editor);
+            });
         } finally {
-            await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
             await testHelpers.delay(150);
             await configuration.update("autoFoldInactiveRegions", previousAutoFoldValue, vscode.ConfigurationTarget.Global);
             await configuration.update("codeFolding", previousCodeFoldingValue, vscode.ConfigurationTarget.Global);
@@ -388,6 +427,23 @@ suite("Inactive region folding", function (): void {
     async function closeEditor(editor: vscode.TextEditor): Promise<void> {
         await vscode.window.showTextDocument(editor.document, editor.viewColumn, false);
         await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    }
+
+    function tabsFor(uri: vscode.Uri): vscode.Tab[] {
+        return vscode.window.tabGroups.all.flatMap(group => group.tabs)
+            .filter(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri.toString());
+    }
+
+    async function withIntelliSenseEditor(action: (editor: vscode.TextEditor) => Promise<void>): Promise<void> {
+        let editor: vscode.TextEditor | undefined;
+        try {
+            editor = await openFileAndWaitForIntelliSense();
+            await action(editor);
+        } finally {
+            if (editor) {
+                await closeEditor(editor);
+            }
+        }
     }
 
     async function waitForInactiveRegions(document: vscode.TextDocument): Promise<readonly InactiveRegion[]> {
