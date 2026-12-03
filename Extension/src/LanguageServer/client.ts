@@ -907,11 +907,13 @@ export class DefaultClient implements Client {
     // Module interface file generation (see moduleInterfaceCompiler.ts):
     // the generation configuration (set when a module interface compiler is
     // configured) and the watcher that triggers regeneration when a module
-    // interface unit or a header changes.
+    // interface unit or a header changes. The generation chain is static
+    // (shared across all client instances) so that generation runs from a
+    // restarting client cannot overlap with runs from the previous client.
     private moduleFileGeneration?: ModuleFileGenerationSettings;
     private moduleFileWatcher?: vscode.FileSystemWatcher;
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
-    private moduleFileGenerationChain: Promise<void> = Promise.resolve();
+    private static moduleFileGenerationChain: Promise<void> = Promise.resolve();
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
     public lastCustomBrowseConfigurationProviderId: PersistentFolderState<string | undefined> | undefined;
@@ -2886,10 +2888,11 @@ export class DefaultClient implements Client {
             relativePattern,
             false /* ignoreCreateEvents */,
             false /* ignoreChangeEvents */,
-            true /* ignoreDeleteEvents */);
+            false /* ignoreDeleteEvents */);
         const scheduleRegeneration: () => void = () => this.scheduleModuleFileRegeneration();
         this.moduleFileWatcher.onDidCreate(scheduleRegeneration);
         this.moduleFileWatcher.onDidChange(scheduleRegeneration);
+        this.moduleFileWatcher.onDidDelete(scheduleRegeneration);
         this.disposables.push(this.moduleFileWatcher);
     }
 
@@ -2907,8 +2910,9 @@ export class DefaultClient implements Client {
         const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
         this.moduleFileRegenerationTimer = setTimeout(() => {
             // Serialize the regeneration runs: the watcher can fire again
-            // while a run is in progress.
-            this.moduleFileGenerationChain = this.moduleFileGenerationChain
+            // while a run is in progress, and runs from restarting clients
+            // must not overlap (the chain is static/shared).
+            DefaultClient.moduleFileGenerationChain = DefaultClient.moduleFileGenerationChain
                 .then(() => this.generateModuleInterfaceFiles())
                 .then((generatedCount: number) => this.refreshIntelliSenseAfterModuleFileGeneration(generationSettings, generatedCount))
                 .catch(logAndReturn.undefined);
@@ -2920,16 +2924,34 @@ export class DefaultClient implements Client {
         if (!generationSettings) {
             return 0;
         }
+        // Use the active configuration's C++ standard when available (the
+        // default setting is only a fallback for configurations without
+        // their own standard).
+        const effectiveStandard: string | undefined = this.getEffectiveCppStandard() ?? generationSettings.cppStandard;
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
-            const result: ModuleFileGenerationResult = await generateModuleFiles(generationSettings, interfaceFiles,
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
             return result.generated.length + result.removed.length;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
             return 0;
         }
+    }
+
+    /**
+     * The C++ standard of the active c_cpp_properties.json configuration,
+     * falling back to the C_Cpp.default.cppStandard setting. Returns
+     * undefined when neither is set.
+     */
+    private getEffectiveCppStandard(): string | undefined {
+        const currentConfig: configs.Configuration | undefined = this.innerConfiguration?.CurrentConfiguration;
+        if (currentConfig?.cppStandard && currentConfig.cppStandard !== "${default}") {
+            return currentConfig.cppStandard;
+        }
+        return new CppSettings(this.RootUri).defaultCppStandard;
     }
 
     /**
@@ -4628,7 +4650,7 @@ function getLanguageServerFileName(): string {
 /** Find the module interface units of the given workspace folder (by file extension). */
 async function findModuleInterfaceFiles(rootPath: string): Promise<string[]> {
     const relativePattern: vscode.RelativePattern = new vscode.RelativePattern(vscode.Uri.file(rootPath), moduleInterfaceGlob);
-    const uris: vscode.Uri[] = await vscode.workspace.findFiles(relativePattern, undefined, 1000);
+    const uris: vscode.Uri[] = await vscode.workspace.findFiles(relativePattern);
     return uris.map(uri => uri.fsPath);
 }
 
