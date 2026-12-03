@@ -146,11 +146,13 @@ suite("EditorConfig in a multi-root workspace", () => {
     });
 
     test("restores ancestor watches when a visible document's workspace folder is removed", async () => {
-        const document = await createDocument(secondFolder);
-        const editor = await vscode.window.showTextDocument(document, { preview: false });
-        await extension.clients.getDefaultClient().onDidChangeVisibleTextEditors([editor]);
         const workspaceFile = vscode.workspace.workspaceFile ?? assert.fail("Workspace file is unavailable");
         const workspaceContents = await readFile(workspaceFile.fsPath);
+        const originalFolders = vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()) ?? [];
+        const originalClients = vscode.workspace.workspaceFolders?.map(folder => extension.clients.getClientForFolder(folder)) ?? [];
+        const isolatedRoot = await mkdtemp(path.join(path.dirname(secondFolder.uri.fsPath), 'editorconfig-root-'));
+        directories.push(isolatedRoot);
+        const isolatedUri = vscode.Uri.file(isolatedRoot);
         const sandbox = sinon.createSandbox();
         const creations = sandbox.spy(vscode.workspace, "createFileSystemWatcher");
 
@@ -158,14 +160,17 @@ suite("EditorConfig in a multi-root workspace", () => {
             let subscription: vscode.Disposable | undefined;
             const changed = new Promise<void>(resolve => {
                 subscription = vscode.workspace.onDidChangeWorkspaceFolders(event => {
-                    if ((remove ? event.removed : event.added).some(folder => folder.uri.toString() === secondFolder.uri.toString())) {
+                    if ((remove ? event.removed : event.added).some(folder => folder.uri.toString() === isolatedUri.toString())) {
                         resolve();
                     }
                 });
             });
             try {
-                assert.ok(vscode.workspace.updateWorkspaceFolders(secondFolder.index, remove ? 1 : 0,
-                    ...remove ? [] : [{ uri: secondFolder.uri }]), "Workspace folder update should be accepted");
+                const folders = vscode.workspace.workspaceFolders ?? [];
+                const index = remove ? folders.findIndex(folder => folder.uri.toString() === isolatedUri.toString()) : folders.length;
+                assert.ok(index >= 0, "Temporary workspace folder should exist before removal");
+                assert.ok(vscode.workspace.updateWorkspaceFolders(index, remove ? 1 : 0,
+                    ...remove ? [] : [{ uri: isolatedUri }]), "Workspace folder update should be accepted");
                 await timeout(10000, changed);
             } finally {
                 subscription?.dispose();
@@ -173,6 +178,14 @@ suite("EditorConfig in a multi-root workspace", () => {
         }
 
         try {
+            // Keep the feature-test workspace folders and their clients intact.
+            await changeFolder(false);
+            const isolatedFolder = vscode.workspace.workspaceFolders?.find(folder => folder.uri.toString() === isolatedUri.toString())
+                ?? assert.fail("Temporary workspace folder is unavailable");
+            const document = await createDocument(isolatedFolder);
+            const editor = await vscode.window.showTextDocument(document, { preview: false });
+            await extension.clients.getDefaultClient().onDidChangeVisibleTextEditors([editor]);
+            creations.resetHistory();
             await changeFolder(true);
             assert.ok(vscode.window.visibleTextEditors.some(visible => visible.document === document),
                 "The document should remain visible after its workspace folder is removed");
@@ -182,13 +195,24 @@ suite("EditorConfig in a multi-root workspace", () => {
                     && pattern.baseUri.fsPath === path.dirname(document.uri.fsPath);
             }), "The visible document's newly external EditorConfig should be watched");
         } finally {
-            await closeDocuments();
-            sandbox.restore();
-            if (!vscode.workspace.getWorkspaceFolder(document.uri)) {
-                await changeFolder(false);
+            try {
+                await closeDocuments();
+            } finally {
+                sandbox.restore();
+                try {
+                    if (vscode.workspace.workspaceFolders?.some(folder => folder.uri.toString() === isolatedUri.toString())) {
+                        await changeFolder(true);
+                    }
+                } finally {
+                    await writeFile(workspaceFile.fsPath, workspaceContents);
+                }
             }
-            await writeFile(workspaceFile.fsPath, workspaceContents);
         }
+        assert.deepStrictEqual(vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()) ?? [], originalFolders);
+        vscode.workspace.workspaceFolders?.forEach((folder, index) => {
+            assert.strictEqual(extension.clients.getClientForFolder(folder), originalClients[index],
+                "Existing workspace clients should survive the temporary folder test");
+        });
     });
 
 });
