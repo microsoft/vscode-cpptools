@@ -334,7 +334,7 @@ export class CppSettings extends Settings {
                 let bundledVersion: string;
                 let clangVersion: string | undefined;
                 try {
-                    const bundledPath: string = getExtensionFilePath(`./LLVM/bin/${clangName}`);
+                    const bundledPath: string = getExtensionFilePath(`./bin/${clangName}`);
                     const output: string = execFileSync(bundledPath, ['--version']).toString();
                     bundledVersion = output.match(/(\d+\.\d+\.\d+)/)?.[1] ?? "";
                     if (!semver.valid(bundledVersion)) {
