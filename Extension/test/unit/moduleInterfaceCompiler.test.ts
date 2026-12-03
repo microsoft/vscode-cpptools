@@ -332,4 +332,67 @@ describe('module file generation configuration invalidation', () => {
         const invocations: number = parseInt(fs.readFileSync(stateFile, "utf8").trim(), 10);
         strictEqual(invocations, 3);
     });
+
+    it('deletes the partial output of a failed compilation and records the failure', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A compiler that writes a module interface file but exits with an
+        // error (a partial or corrupt output).
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "partialCompiler.cmd" : "partialCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\necho partial > math.eifc\r\nexit /b 1\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\necho partial > math.eifc\nexit 1\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The unit is recorded as failed, not skipped: the fresh timestamp
+        // of the partial output must not drop the recorded failure.
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, source);
+        strictEqual(result.skipped.includes(source), false);
+        // The partial module interface file written by the failed
+        // compilation was removed.
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+        // The metadata records the failure so the next run retries the unit.
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
+        strictEqual(metadata.failedSources.includes(source), true);
+    });
+
+    it('retries a unit that failed in a previous run even when the configuration matches', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A module interface file that looks up to date (newer than the
+        // source) but is the partial output of a previous failed
+        // compilation, and a metadata recording that failure with the same
+        // configuration.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(path.join(dir, "math.eifc"), "partial");
+        fs.writeFileSync(path.join(dir, ".cpptools-module-generation.json"), JSON.stringify({
+            compilerPath: compiler,
+            extraArgs: [],
+            cppStandard: undefined,
+            generatedFiles: [],
+            failedSources: [source]
+        }));
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The unit is recompiled despite the fresh-looking module interface
+        // file and the matching configuration.
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.failed.length, 0);
+        // The failure record is cleared after the successful compilation.
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
+        strictEqual(metadata.failedSources.length, 0);
+    });
 });

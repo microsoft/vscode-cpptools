@@ -345,6 +345,14 @@ interface ModuleGenerationMetadata {
     cppStandard: string | undefined;
     /** The module interface files that were generated. */
     generatedFiles: string[];
+    /**
+     * The interface sources whose compilation failed in the last
+     * generation (empty or absent when the last generation fully
+     * succeeded). The next run retries them even when the configuration
+     * matches and their module interface file looks fresh: a failed
+     * compilation can leave a partial file behind.
+     */
+    failedSources?: string[];
 }
 
 /**
@@ -418,8 +426,11 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
  * changes, all module interface files are regenerated. The forced staleness
  * applies only until each unit is first compiled with the new configuration;
  * normal dependency-based freshness checks resume for subsequently compiled
- * units. The generation configuration is only persisted when all units were
- * processed successfully, so a partial failure is retried on the next run.
+ * units. Units whose compilation failed are retried on the next run (tracked
+ * in the metadata) even when the configuration matches, because a failed
+ * compilation can leave a partial module interface file whose fresh
+ * timestamp would otherwise make the unit look up to date; partial outputs
+ * written by a failed compilation are removed.
  *
  * Units are compiled in multiple passes: a unit whose imported module has not
  * been generated yet fails in an earlier pass and is retried once other units
@@ -447,6 +458,12 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     await fs.promises.mkdir(targetDir, { recursive: true });
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     const configValid: boolean = configurationMatches(metadata, options);
+    // Units whose compilation failed in the last generation: they are
+    // invalid until they compile successfully, because a failed
+    // compilation can leave a newly written or partial module interface
+    // file whose fresh timestamp would otherwise make the unit look up
+    // to date.
+    const failedPreviously: Set<string> = new Set<string>(metadata?.failedSources ?? []);
 
     // Collect the module names of the current interface units (used for
     // orphan cleanup).
@@ -504,9 +521,17 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
             // than its module interface file). This keeps a pass from
             // recompiling units whose freshness cannot be established (e.g.
             // an include inside `#if 0`) over and over again.
+            //
+            // A unit whose most recent compilation attempt failed (in this
+            // run or in the previous one) always needs compilation: the
+            // failed compiler may have left a partial module interface file
+            // whose fresh timestamp must not make the unit look up to date
+            // (which would drop the recorded failure and skip the retry).
             const everCompiledThisRun: boolean = everCompiled.has(interfaceFilePath);
             const needsCompilation: boolean =
-                (configChanged && !everCompiledThisRun)
+                lastError.has(interfaceFilePath)
+                || (configChanged && !everCompiledThisRun)
+                || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, includeDirs, !everCompiledThisRun);
             if (!needsCompilation) {
                 pending.delete(interfaceFilePath);
@@ -536,6 +561,23 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
                     ++compiledThisPass;
                 }
             } else {
+                // The compilation failed: the compiler may have left a newly
+                // written or partial module interface file behind (e.g. it
+                // crashed mid-write or was killed by a timeout). Remove it
+                // so the engine never sees a partial output and the unit
+                // cannot look up to date. Only files written during this
+                // run are removed: older files are either previously
+                // generated (retried via the failedSources metadata) or
+                // user-supplied.
+                const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+                if (moduleFileName) {
+                    const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
+                    const moduleFileStat: fs.Stats | undefined = await fs.promises.stat(moduleFile).catch(() => undefined);
+                    if (moduleFileStat !== undefined && moduleFileStat.mtimeMs >= compilationStartTime) {
+                        await fs.promises.unlink(moduleFile).catch(() => undefined);
+                        log(`removed the partial module interface file of the failed compilation: ${moduleFileName}.eifc`);
+                    }
+                }
                 lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
                 log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
             }
@@ -577,14 +619,11 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
         // re-check completed: not a failure.
     }
 
-    // Write the metadata for the next run's staleness and orphan checks.
-    // Only write the *new* configuration when all units were processed
-    // successfully: if any unit failed, the outputs do not fully reflect the
-    // new configuration, and the next run must still detect the mismatch.
-    // The generatedFiles list contains only files that were either
-    // successfully compiled in this run or were previously owned (from the
-    // last metadata) and are still current -- user-supplied files that were
-    // never generated by this extension are not claimed.
+    // Determine the module interface files this extension owns, for the next
+    // run's orphan cleanup. The generatedFiles list contains only files that
+    // were either successfully compiled in this run or were previously owned
+    // (from the last metadata) and are still current -- user-supplied files
+    // that were never generated by this extension are not claimed.
     const ownedFiles: Set<string> = new Set<string>();
     // Files from this run's successful compilations: only files that were
     // actually written by the compiler (mtime updated during this run) are
@@ -618,37 +657,24 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
             }
         }
     }
-    // When any unit failed, do NOT write the new configuration: if previous
-    // metadata exists, retain it entirely; if there is no previous metadata
-    // (first run), write a metadata that will never match any real
-    // configuration so the next run forces regeneration.
-    let metadataToWrite: ModuleGenerationMetadata;
-    if (result.failed.length === 0) {
-        metadataToWrite = {
-            compilerPath: options.compilerPath,
-            extraArgs: options.extraArgs,
-            cppStandard: options.cppStandard,
-            generatedFiles: Array.from(ownedFiles)
-        };
-    } else if (metadata) {
-        // Retain the previous configuration so the next run detects the
-        // mismatch and retries.
-        metadataToWrite = {
-            compilerPath: metadata.compilerPath,
-            extraArgs: metadata.extraArgs,
-            cppStandard: metadata.cppStandard,
-            generatedFiles: Array.from(ownedFiles)
-        };
-    } else {
-        // First run with failures: write a sentinel configuration that will
-        // never match, forcing regeneration on the next run.
-        metadataToWrite = {
-            compilerPath: "\0incomplete-generation",
-            extraArgs: [],
-            cppStandard: undefined,
-            generatedFiles: Array.from(ownedFiles)
-        };
-    }
+    // Write the metadata for the next run's staleness, failure retry, and
+    // orphan checks. The current configuration is always written: units
+    // that failed are tracked in failedSources, so the next run retries
+    // exactly those units even when the configuration matches (a failed
+    // compilation can leave a partial module interface file whose fresh
+    // timestamp would otherwise make the unit look up to date), and the
+    // units that did compile successfully reflect the current
+    // configuration. The generatedFiles list contains only files that were
+    // either successfully compiled in this run or were previously owned
+    // (from the last metadata) and are still current -- user-supplied files
+    // that were never generated by this extension are not claimed.
+    const metadataToWrite: ModuleGenerationMetadata = {
+        compilerPath: options.compilerPath,
+        extraArgs: options.extraArgs,
+        cppStandard: options.cppStandard,
+        generatedFiles: Array.from(ownedFiles),
+        failedSources: result.failed.map(failure => failure.file)
+    };
     await writeGenerationMetadata(targetDir, metadataToWrite);
     return result;
 }
