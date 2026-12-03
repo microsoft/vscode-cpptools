@@ -21,7 +21,6 @@
 * Fix `clang-cl` compiler detection when compile-only options and warnings-as-errors are used. [#14875](https://github.com/microsoft/vscode-cpptools/issues/14875)
 * Fix IntelliSense crashes when hovering macro arguments, parsing macro definitions, or analyzing deduction guides with `noexcept`.
 * Fix IntelliSense handling of C11 and later character types when using MSVC 19.44 or later.
-* Fix `${VAR}` references in `envFile` values not resolving against variables defined earlier in the same file. A single-quoted value is now taken literally, and `${dollar}{VAR}` writes a literal reference. [#13781](https://github.com/microsoft/vscode-cpptools/issues/13781)
 * Fix unused-include attribution for dependent function calls with mismatched arguments.
 * Fix IntelliSense substitution of indirectly read constant template arguments.
 * Fix IntelliSense decay of cv- and ref-qualified function types in Clang mode.
