@@ -181,6 +181,22 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 
+    it('does not invalidate an already compiled unit for unresolved dependencies', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        // The include inside `#if 0` is scanned (not preprocessed) and cannot
+        // be resolved; the imported module's interface file does not exist.
+        fs.writeFileSync(source, "export module math;\n#if 0\n#include \"values.h\"\n#endif\nimport other;\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // The conservative unresolved-dependency regeneration applies once per
+        // run: for a unit already compiled in the run, only actual dependency
+        // changes (files newer than the module interface file) invalidate.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, false), false);
+        // With the conservative default, unresolved dependencies regenerate.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, true), true);
+    });
+
     it('regenerates when the module name cannot be determined', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "empty.cppm");
@@ -280,5 +296,40 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.failed.length, 1);
         strictEqual(result.failed[0].file, importer);
         strictEqual(result.generated.includes(dependency), true);
+    });
+
+    it('compiles units with unresolvable includes only once per run', async () => {
+        const dir: string = makeTempDir();
+        // Three independent units, each with an include inside `#if 0` that
+        // cannot be resolved (the scanner does not preprocess). The
+        // conservative unresolved-dependency invalidation must apply once per
+        // run: without it, every pass would requeue and recompile all three
+        // units (N(N+1) invocations per run).
+        const sources: string[] = ["alpha", "beta", "gamma"].map(name =>
+            path.join(dir, `${name}.cppm`));
+        for (const source of sources) {
+            fs.writeFileSync(source, `#if 0\n#include "missing.h"\n#endif\nexport module ${path.basename(source, ".cppm")};\n`);
+        }
+
+        // A counting fake compiler: records each invocation and produces the
+        // .eifc file for each compiled unit.
+        const stateFile: string = path.join(dir, ".compiler-state");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "countingCompiler.cmd" : "countingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nset COUNTFILE=${stateFile}\r\nset COUNT=0\r\nif exist "%COUNTFILE%" set /p COUNT=<"%COUNTFILE%"\r\nset /a COUNT+=1\r\necho %COUNT% > "%COUNTFILE%"\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo fake > "%%~na.eifc"\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nCOUNTFILE="${stateFile}"\nCOUNT=0\n[ -f "$COUNTFILE" ] && COUNT=$(cat "$COUNTFILE")\nCOUNT=$((COUNT + 1))\necho "$COUNT" > "$COUNTFILE"\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo fake > "$name.eifc" ;;\n    esac\ndone\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            sources, dir, () => {});
+        strictEqual(result.failed.length, 0);
+        strictEqual(result.generated.length, 3);
+        // Each unit was compiled exactly once: the pass re-checks did not
+        // recompile the units for their unresolvable includes.
+        const invocations: number = parseInt(fs.readFileSync(stateFile, "utf8").trim(), 10);
+        strictEqual(invocations, 3);
     });
 });
