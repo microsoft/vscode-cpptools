@@ -908,8 +908,11 @@ export class DefaultClient implements Client {
     // the generation configuration (set when a module interface compiler is
     // configured) and the watcher that triggers regeneration when a module
     // interface unit or a header changes. The generation chain is static
-    // (shared across all client instances) so that generation runs from a
-    // restarting client cannot overlap with runs from the previous client.
+    // (shared across all client instances) and serializes BOTH the startup
+    // generation and the watcher-triggered regenerations, so that generation
+    // runs from a restarting client cannot overlap with runs of the previous
+    // client (two generators must never write to the same directory
+    // concurrently).
     private moduleFileGeneration?: ModuleFileGenerationSettings;
     private moduleFileWatcher?: vscode.FileSystemWatcher;
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
@@ -1688,7 +1691,12 @@ export class DefaultClient implements Client {
                     cppStandard: settings.defaultCppStandard,
                     targetDir
                 };
-                await this.generateModuleInterfaceFiles();
+                // The startup generation is serialized with the
+                // watcher-triggered regenerations (also of restarting
+                // clients) through the shared generation chain: two
+                // generators must never write to the same directory
+                // concurrently.
+                await this.generateModuleInterfaceFilesOnChain();
                 moduleSearchPathEnv = { [moduleSearchPathEnvVar]: targetDir };
             }
         } else {
@@ -2907,16 +2915,34 @@ export class DefaultClient implements Client {
         if (this.moduleFileRegenerationTimer) {
             clearTimeout(this.moduleFileRegenerationTimer);
         }
-        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
         this.moduleFileRegenerationTimer = setTimeout(() => {
-            // Serialize the regeneration runs: the watcher can fire again
-            // while a run is in progress, and runs from restarting clients
-            // must not overlap (the chain is static/shared).
-            DefaultClient.moduleFileGenerationChain = DefaultClient.moduleFileGenerationChain
-                .then(() => this.generateModuleInterfaceFiles())
-                .then((generatedCount: number) => this.refreshIntelliSenseAfterModuleFileGeneration(generationSettings, generatedCount))
+            // The generation itself runs on the shared generation chain (see
+            // generateModuleInterfaceFilesOnChain): it is serialized with the
+            // startup generation and the runs of restarting clients. The
+            // IntelliSense refresh afterwards depends on the language server,
+            // which may be restarting, so it stays OUTSIDE the chain: it does
+            // not block the next queued generation.
+            this.generateModuleInterfaceFilesOnChain()
+                .then((generatedCount: number) => this.refreshIntelliSenseAfterModuleFileGeneration(this.moduleFileGeneration, generatedCount))
                 .catch(logAndReturn.undefined);
         }, 2000);
+    }
+
+    /**
+     * Run a module interface file generation on the shared generation chain
+     * (static, so it spans client instances): the startup generation and the
+     * watcher-triggered regenerations are all queued on it, so a restarting
+     * client's startup generation waits for an in-flight generation of the
+     * previous client instead of running a second generator against the same
+     * directory (which could overwrite outputs and metadata or delete files
+     * the other run just wrote). The chain is never rejected, so a failed
+     * run cannot block the queued ones.
+     */
+    private generateModuleInterfaceFilesOnChain(): Promise<number> {
+        const run: Promise<number> = DefaultClient.moduleFileGenerationChain
+            .then(() => this.generateModuleInterfaceFiles());
+        DefaultClient.moduleFileGenerationChain = run.then(() => undefined, () => undefined);
+        return run;
     }
 
     private async generateModuleInterfaceFiles(): Promise<number> {
