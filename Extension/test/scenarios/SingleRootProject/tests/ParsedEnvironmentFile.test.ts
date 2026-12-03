@@ -4,6 +4,7 @@
  * ------------------------------------------------------------------------------------------ */
 import * as assert from 'assert';
 import { Environment, ParsedEnvironmentFile } from '../../../../src/Debugger/ParsedEnvironmentFile';
+import { expandString } from '../../../../src/expand';
 
 // Because the environment variable is set as an array, the index does not matter.
 function assertEnvironmentEqual(env: Environment[], name: string, value: string): void {
@@ -157,12 +158,14 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "EMAIL", "${dollar}{USER}@example.org");
     });
 
-    test("Protect an escaped reference the same way, without the backslash", () => {
+    test("Treat a backslash in front of a reference as an ordinary character", () => {
+        // A backslash separates path segments, it does not escape a reference. A value that has
+        // to stay literal is written ${dollar}{...} or single-quoted instead.
         const content: string = `USER=admin\nEMAIL=\\\${USER}@example.org`;
         const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
 
         assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
-        assertEnvironmentEqual(result.Env, "EMAIL", "${dollar}{USER}@example.org");
+        assertEnvironmentEqual(result.Env, "EMAIL", "\\admin@example.org");
     });
 
     test("Protect a launch reference inside a single-quoted value", () => {
@@ -177,12 +180,12 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "CMD", "${dollar}{command:workbench.action.files.newUntitledFile}");
     });
 
-    test("Protect an escaped launch reference, without the backslash", () => {
+    test("Leave the backslash in front of a launch reference where it is", () => {
         const content: string = `HOME_DIR=\\\${env:HOME}`;
         const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
 
         assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
-        assertEnvironmentEqual(result.Env, "HOME_DIR", "${dollar}{env:HOME}");
+        assertEnvironmentEqual(result.Env, "HOME_DIR", "\\${env:HOME}");
     });
 
     test("Leave an unescaped launch reference bare for the expansion", () => {
@@ -233,14 +236,15 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "BIN", "tools\\" + reference + "\\bin");
     });
 
-    test("Protect an escaped reference when the value carries another backslash", () => {
-        // The regex\w has nothing to do with the reference: this is prose, not a path.
+    test("Expand a reference that follows a backslash in the middle of a value", () => {
+        // The regex\w has nothing to do with the reference, and the backslash in front of ${USER}
+        // is a plain character, so the reference resolves and both backslashes stay.
         const reference: string = "${USER}";
         const content: string = "USER=admin\nMESSAGE=prefix\\" + reference + " regex\\w";
         const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
 
         assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
-        assertEnvironmentEqual(result.Env, "MESSAGE", "prefix${dollar}{USER} regex\\w");
+        assertEnvironmentEqual(result.Env, "MESSAGE", "prefix\\admin regex\\w");
     });
 
     test("Keep the separator where a path is built out of references", () => {
@@ -278,13 +282,14 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "COPY", expected);
     });
 
-    test("Keep an escaped reference inside ordinary text literal", () => {
-        // The backslash is only a path separator inside a Windows path. In prose it escapes.
+    test("Expand a reference inside ordinary text, backslash or not", () => {
+        // The backslash no longer escapes in prose: the reference resolves and the character
+        // stays where it was written.
         const content: string = `USER=admin\nEMAIL=prefix\\\${USER}@example.org`;
         const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
 
         assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
-        assertEnvironmentEqual(result.Env, "EMAIL", "prefix${dollar}{USER}@example.org");
+        assertEnvironmentEqual(result.Env, "EMAIL", "prefix\\admin@example.org");
     });
 
     test("Leave a lone escaped dollar alone", () => {
@@ -302,5 +307,85 @@ EMAIL=\${USER}@example.org`;
 
         assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
         assertEnvironmentEqual(result.Env, "EMAIL", "${dollar}{USER}@example.org");
+    });
+
+    test("Expand a reference that a relative path ends with", () => {
+        // Nothing follows the reference here, and the dot before the separator used to be read
+        // as prose, which dropped the separator and stopped the expansion.
+        const content: string = `USERNAME=Alice\nLOG=.\\\${USERNAME}.log\nDIR=\${workspaceFolder}\\\${USERNAME}`;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "LOG", ".\\Alice.log");
+        assertEnvironmentEqual(result.Env, "DIR", "${workspaceFolder}\\Alice");
+    });
+
+    test("Expand a reference in a path whose component ends in punctuation or non-ASCII", () => {
+        const content: string = `USERNAME=Alice\nBIN=tools-\\\${USERNAME}\\bin\nTOOLS=工具\\\${USERNAME}\\bin`;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "BIN", "tools-\\Alice\\bin");
+        assertEnvironmentEqual(result.Env, "TOOLS", "工具\\Alice\\bin");
+    });
+
+    test("Reserve ${dollar} for the launch expansion, whatever the file defines", () => {
+        // dollar is how a literal reference is written here, so a variable that happens to have
+        // that name must not swallow it -- the debuggee would receive USD{env:HOME} instead.
+        const content: string = `dollar=USD\nLITERAL=\${dollar}{env:HOME}`;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "LITERAL", "${dollar}{env:HOME}");
+    });
+
+    test("Leave an inline ${dollar} literal as it is", () => {
+        const content: string = `USER=admin\nLITERAL=\${dollar}{USER}`;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "LITERAL", "${dollar}{USER}");
+    });
+
+    test("Carry paths and both literal forms through the launch expansion", async () => {
+        // The parser's output is not the end of the trip: configurationProvider runs
+        // expandAllStrings over it before the debuggee sees anything. This walks the same pair of
+        // steps, so a value that only looks right in the parser fails here.
+        const name: string = "CPPTOOLS_ENVFILE_EXPAND_TEST";
+        const previous: string | undefined = process.env[name];
+        process.env[name] = "Alice";
+        try {
+            const content: string = [
+                `BIN=tools\\\${env:${name}}\\bin`,
+                `LOG=".\\\${env:${name}}.log"`,
+                `SUFFIX=tools-\\\${env:${name}}\\bin`,
+                `UNICODE=工具\\\${env:${name}}\\bin`,
+                `LIT='\${env:${name}}'`,
+                `INLINE=\${dollar}{env:${name}}`
+            ].join("\n");
+            const parsed: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+            assert(!parsed.Warning, `Failed to assert that Warning was empty: ${parsed.Warning}`);
+
+            const expanded: { [key: string]: string } = {};
+            for (const e of parsed.Env) {
+                expanded[e.name] = await expandString(e.value, { vars: { workspaceFolder: "C:\\ws", workspaceFolderBasename: "ws" } });
+            }
+
+            assert.strictEqual(expanded["BIN"], "tools\\Alice\\bin");
+            assert.strictEqual(expanded["LOG"], ".\\Alice.log");
+            assert.strictEqual(expanded["SUFFIX"], "tools-\\Alice\\bin");
+            assert.strictEqual(expanded["UNICODE"], "工具\\Alice\\bin");
+
+            // Both literal forms come out of the expansion as the raw reference.
+            const literal: string = "${env:" + name + "}";
+            assert.strictEqual(expanded["LIT"], literal);
+            assert.strictEqual(expanded["INLINE"], literal);
+        } finally {
+            if (previous === undefined) {
+                delete process.env[name];
+            } else {
+                process.env[name] = previous;
+            }
+        }
     });
 });
