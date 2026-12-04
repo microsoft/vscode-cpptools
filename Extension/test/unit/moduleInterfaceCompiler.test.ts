@@ -60,8 +60,10 @@ describe('module interface file name detection', () => {
     it('recognizes module interface extensions', () => {
         strictEqual(isModuleInterfaceFileName("math.cppm"), true);
         strictEqual(isModuleInterfaceFileName("math.ixx"), true);
-        strictEqual(isModuleInterfaceFileName("math.ccm"), true);
         strictEqual(isModuleInterfaceFileName("math.CPPM"), true);
+        // ".ccm" is not advertised: the "eccp" driver's module-suffix
+        // handling accepts .ixx/.cppm and rejects other source arguments.
+        strictEqual(isModuleInterfaceFileName("math.ccm"), false);
     });
 
     it('rejects non-interface files', () => {
@@ -116,6 +118,16 @@ describe('module name parsing', () => {
         strictEqual(parseModuleName("#if UNDEFINED_MACRO\nexport module maybe;\n#endif\nexport module real;\n"), "maybe");
         // Nested inactive regions.
         strictEqual(parseModuleName("#if 0\n#if 1\nexport module inner;\n#endif\nexport module outer;\n#endif\nexport module real;\n"), "real");
+    });
+
+    it('ignores module declarations inside preprocessor directive bodies', () => {
+        // An unused macro definition whose body contains a declaration must
+        // not shadow the real declaration.
+        strictEqual(parseModuleName("#define EXAMPLE export module decoy;\nexport module math;\n"), "math");
+        // ... including continued (multi-line) macro definitions.
+        strictEqual(parseModuleName("#define EXAMPLE \\\n  export module decoy;\nexport module math;\n"), "math");
+        // Non-directive lines are unaffected.
+        strictEqual(parseModuleName("constexpr int x = 1;\nexport module math;\n"), "math");
     });
 
     it('evaluates #elif chains: a branch is active only when no earlier branch was taken', () => {
@@ -722,6 +734,30 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
         strictEqual(metadata.failedSources.includes(source), true);
+    });
+
+    it('does not delete a pre-existing module file when the compiler fails to run', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // A pre-existing module interface file with a FUTURE modification
+        // time (e.g. from a clock-skewed filesystem): the timestamp check
+        // alone would mistake it for this run's output.
+        fs.writeFileSync(moduleFile, "user-supplied");
+        const futureTime: Date = new Date(Date.now() + 60000);
+        fs.utimesSync(moduleFile, futureTime, futureTime);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        // A compiler path that cannot be spawned at all.
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: path.join(dir, "doesNotExist.cmd"), extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The compilation failed, but the pre-existing file -- which this
+        // invocation never wrote -- was not deleted.
+        strictEqual(result.failed.length, 1);
+        strictEqual(fs.existsSync(moduleFile), true);
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), "user-supplied");
     });
 
     it('retries a unit that failed in a previous run even when the configuration matches', async () => {

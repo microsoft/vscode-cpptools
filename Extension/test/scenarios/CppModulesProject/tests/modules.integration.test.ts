@@ -369,6 +369,71 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         assert.fail(`module interface file was not regenerated after the interface source changed: ${mathModuleFile}`);
     });
 
+    test("generation restores a missing module file and refreshes the already-open importer", async function(): Promise<void> {
+        // Open an importer whose first parse happens while its module
+        // interface file is ABSENT (deleted here): the import fails to
+        // resolve. A watched module edit triggers the generation that
+        // restores the file, and the IntelliSense refresh updates the
+        // ALREADY-OPEN document -- no reopening, no configuration change.
+        // This test runs before any importer has been opened: the
+        // IntelliSense engine keeps parsed module interface files open, so
+        // deleting one only works before it was read.
+        const geometryModuleFile: string = path.join(generatedModulesDir(), "geometry.eifc");
+        await util.deleteFile(geometryModuleFile);
+        assert.ok(!util.checkFileExistsSync(geometryModuleFile), `expected deleted module interface file: ${geometryModuleFile}`);
+
+        // main5.cpp has no compile_commands.json entry (it is parsed with
+        // the default configuration) and has never been opened in this
+        // session, so its first parse reads the module files from disk.
+        const document: vscode.TextDocument = await openAndAwaitIntelliSenseReady(cpptools, disposables, "main5.cpp");
+
+        // The geometry import cannot resolve: the diagnostics report the
+        // missing module file, and the hover on the geometry symbol is
+        // empty.
+        const missingModuleDiagnostic: () => boolean = (): boolean =>
+            vscode.languages.getDiagnostics(document.uri).some(d => d.message.includes("could not find module file"));
+        const negativeDeadline: number = Date.now() + 15000;
+        while (Date.now() < negativeDeadline && !missingModuleDiagnostic()) {
+            await testHelpers.delay(500);
+        }
+        assert.ok(missingModuleDiagnostic(),
+            "expected a 'could not find module file' diagnostic while the module interface file is absent");
+        {
+            const text: string = document.getText();
+            const useIndex: number = text.indexOf("square_area(3)");
+            assert.ok(useIndex >= 0, "use statement not found in document");
+            const hovers: vscode.Hover[] = <vscode.Hover[]> await vscode.commands.executeCommand(
+                'vscode.executeHoverProvider', document.uri, document.positionAt(useIndex + 1));
+            assert.strictEqual(hovers.length, 0, "expected no hover on the geometry symbol while its module interface file is absent");
+        }
+
+        // A watched module edit (the geometry module's interface unit)
+        // triggers the regeneration: the module interface file is restored
+        // and the IntelliSense refresh re-evaluates the open documents.
+        const geometrySource: string = path.join(workspacePath(), "math.ixx");
+        const originalContent: string = await util.readFileText(geometrySource);
+        await util.writeFileText(geometrySource, originalContent + "\n// watched module edit\n");
+
+        const restoredDeadline: number = Date.now() + testHelpers.defaultTimeout;
+        while (Date.now() < restoredDeadline && !util.checkFileExistsSync(geometryModuleFile)) {
+            await testHelpers.delay(500);
+        }
+        assert.ok(util.checkFileExistsSync(geometryModuleFile), `expected restored module interface file: ${geometryModuleFile}`);
+
+        // The already-open document recovered without being reopened: the
+        // hover on the geometry symbol resolves...
+        await assertHoverResolves(document, "return square_area(3);", "square_area");
+        // ...and the missing-module diagnostic cleared.
+        const clearedDeadline: number = Date.now() + testHelpers.defaultTimeout;
+        while (Date.now() < clearedDeadline && missingModuleDiagnostic()) {
+            await testHelpers.delay(500);
+        }
+        assert.ok(!missingModuleDiagnostic(), "expected the 'could not find module file' diagnostic to clear after the regeneration");
+
+        // Restore the source content for the remaining tests.
+        await util.writeFileText(geometrySource, originalContent);
+    });
+
     test("module interface files are generated and module imports resolve (main.cpp)", async function(): Promise<void> {
         // The module interface files for the workspace's module interface
         // units (math.cppm, math.ixx) were generated into the module search

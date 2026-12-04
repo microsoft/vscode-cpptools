@@ -918,6 +918,10 @@ export class DefaultClient implements Client {
     private moduleFileGeneration?: ModuleFileGenerationSettings;
     private moduleFileWatcher?: vscode.FileSystemWatcher;
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
+    /** Whether a module file generation of this client is currently in flight. */
+    private moduleFileGenerationInFlight: boolean = false;
+    /** Whether inputs changed while a generation was in flight (requests one follow-up run). */
+    private moduleFileGenerationDirty: boolean = false;
     /** The effective C++ standard used by the last module file generation. */
     private moduleFileGenerationStandard?: string;
     /** Whether a module file generation has been started by this client. */
@@ -2946,6 +2950,16 @@ export class DefaultClient implements Client {
             clearTimeout(this.moduleFileRegenerationTimer);
         }
         this.moduleFileRegenerationTimer = setTimeout(() => {
+            this.moduleFileRegenerationTimer = undefined;
+            if (this.moduleFileGenerationInFlight) {
+                // A generation is already running: coalesce this request
+                // into a single follow-up run when it completes (every
+                // queued run would process the latest state redundantly,
+                // and unresolved dependencies would recompile in each).
+                this.moduleFileGenerationDirty = true;
+                return;
+            }
+            this.moduleFileGenerationInFlight = true;
             // The generation itself runs on the shared generation chain (see
             // generateModuleInterfaceFilesOnChain): it is serialized with the
             // startup generation and the runs of restarting clients. The
@@ -2962,9 +2976,23 @@ export class DefaultClient implements Client {
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
                     return this.refreshIntelliSenseAfterModuleFileGeneration(
-                        this.moduleFileGeneration, generationResult.generated.length + generationResult.removed.length);
+                        this.moduleFileGeneration,
+                        // Failures also change what the open documents see
+                        // (a failed rebuild can delete a previously loaded
+                        // module interface file), so they trigger the
+                        // refresh too.
+                        generationResult.generated.length + generationResult.removed.length + generationResult.failed.length);
                 })
-                .catch(logAndReturn.undefined);
+                .catch(logAndReturn.undefined)
+                .finally(() => {
+                    this.moduleFileGenerationInFlight = false;
+                    if (this.moduleFileGenerationDirty && this.moduleFileGeneration) {
+                        // Something changed while a generation was running:
+                        // run exactly one follow-up generation.
+                        this.moduleFileGenerationDirty = false;
+                        this.scheduleModuleFileRegeneration();
+                    }
+                });
         }, 2000);
     }
 
@@ -4718,6 +4746,8 @@ export class DefaultClient implements Client {
         this.moduleFileGeneration = undefined;
         this.moduleFileGenerationStandard = undefined;
         this.moduleFileGenerationStarted = false;
+        this.moduleFileGenerationInFlight = false;
+        this.moduleFileGenerationDirty = false;
         this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
         this.moduleFileDependencyWatchers.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());

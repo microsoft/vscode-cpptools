@@ -23,15 +23,22 @@ import * as path from 'path';
  * See https://github.com/microsoft/vscode-cpptools/issues/6302.
  */
 
-/** File extensions that (by convention) hold module interface units. */
-export const moduleInterfaceExtensions: readonly string[] = ['.cppm', '.ixx', '.ccm'];
+/**
+ * File extensions that (by convention) hold module interface units. Only
+ * the extensions the "eccp" driver accepts for module interface units are
+ * listed (its suffix handling accepts .ixx/.cppm and rejects other source
+ * file arguments): advertising .ccm here would make those units fail
+ * generation instead of resolving. ".ccm" can be added when the driver
+ * accepts it.
+ */
+export const moduleInterfaceExtensions: readonly string[] = ['.cppm', '.ixx'];
 
 /** Header file extensions watched for changes that affect module interfaces. */
 export const headerFileExtensions: readonly string[] =
     ['.h', '.hpp', '.hh', '.hxx', '.h++', '.hp', '.inl', '.ipp', '.tcc', '.txx', '.tpp'];
 
 /** The glob used to find module interface units in a workspace folder. */
-export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx,.ccm}';
+export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx}';
 
 /**
  * The glob used to find the header files watched for changes: a header
@@ -241,17 +248,39 @@ function normalizeModuleName(name: string): string {
 }
 
 /**
+ * Blank out preprocessor logical lines: a directive line and its
+ * line-continued continuations (e.g. a multi-line macro definition). Their
+ * bodies can contain arbitrary tokens -- an unused
+ * "#define EXAMPLE export module decoy;" would otherwise shadow the real
+ * module declaration. Line breaks are preserved.
+ */
+function stripPreprocessorLogicalLines(source: string): string {
+    const lines: string[] = source.split("\n");
+    let inDirective: boolean = false;
+    return lines.map((line: string): string => {
+        const isDirective: boolean = inDirective || /^\s*#/.test(line);
+        // A directive continues onto the next line when it ends with a
+        // backslash.
+        inDirective = isDirective && /\\\s*$/.test(line);
+        return isDirective ? "" : line;
+    }).join("\n");
+}
+
+/**
  * The name of the module declared by the given module interface source, e.g.
- * "math" for "export module math;". Comments, string literals, and inactive
- * preprocessor regions are excluded so that decoy declarations inside them
- * do not shadow the real declaration (a decoy would make the output
- * verification expect the decoy's module file and reject a successful
- * compilation of the actual module). Whitespace around the name's "."
- * and ":" separators is allowed ("export module math : parts;") and
- * removed. Returns undefined when no module declaration is found.
+ * "math" for "export module math;". Comments, string literals, inactive
+ * preprocessor regions, and preprocessor directive bodies (including
+ * continued macro definitions) are excluded so that decoy declarations
+ * inside them do not shadow the real declaration (a decoy would make the
+ * output verification expect the decoy's module file and reject a
+ * successful compilation of the actual module). Whitespace around the
+ * name's "." and ":" separators is allowed ("export module math :
+ * parts;") and removed. Returns undefined when no module declaration is
+ * found.
  */
 export function parseModuleName(source: string): string | undefined {
-    const code: string = stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source)));
+    const code: string = stripPreprocessorLogicalLines(
+        stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source))));
     const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`));
     return match ? normalizeModuleName(match[1]) : undefined;
 }
@@ -765,13 +794,13 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // their "export import" forms). Imports are scanned at token
         // boundaries, independent of the line layout ("export module app;
         // import dep;" and "import a; import b;" are valid), over the
-        // literal-stripped text (an import inside a string literal must
-        // not match). The terminating semicolon is matched with a
-        // lookahead instead of being consumed, so it remains available as
-        // the boundary of the next import on the same line. Whitespace
-        // between the name's tokens (around "." and ":") is allowed and
-        // normalized.
-        const literalFree: string = stripStringLiterals(commentFree);
+        // literal-stripped and directive-stripped text (an import inside a
+        // string literal or a macro body must not match). The terminating
+        // semicolon is matched with a lookahead instead of being consumed,
+        // so it remains available as the boundary of the next import on
+        // the same line. Whitespace between the name's tokens (around "."
+        // and ":") is allowed and normalized.
+        const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
         for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gm"))) {
             let name: string = normalizeModuleName(match[1]);
             if (name.startsWith(':')) {
@@ -1324,6 +1353,16 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // check compares mtimes). The unit is retried in that case.
             const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
             inputsChanged.delete(interfaceFilePath);
+            // The state of the expected output file BEFORE the invocation:
+            // comparing it with the state afterwards shows whether THIS
+            // invocation wrote the file (a pre-existing file with a future
+            // mtime -- e.g. from a clock-skewed filesystem -- must never be
+            // mistaken for an output of this compilation, not even when
+            // spawning the compiler fails).
+            const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+            const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
+            const outputStatBefore: fs.Stats | undefined = expectedOutput
+                ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
             const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
                 options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir);
@@ -1333,13 +1372,16 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // that exits successfully without writing must not pass on a
                 // pre-existing file -- especially after a configuration
                 // change, the stale file must not be recorded as the new
-                // configuration's output.
-                const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
-                const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
+                // configuration's output. The file counts as written when
+                // the invocation created it, changed its timestamp, or
+                // wrote it at or after the invocation start (the latter
+                // covers same-timestamp rewrites on coarse filesystems).
                 const outputStat: fs.Stats | undefined = expectedOutput
                     ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
                 const producedByThisInvocation: boolean = outputStat !== undefined
-                    && outputStat.mtimeMs >= invocationStartTime;
+                    && (outputStatBefore === undefined
+                        || outputStat.mtimeMs !== outputStatBefore.mtimeMs
+                        || outputStat.mtimeMs >= invocationStartTime);
                 if (expectedOutput && !producedByThisInvocation) {
                     lastError.set(interfaceFilePath, "compiler exited successfully but did not produce the expected module interface file");
                     log(`module interface file generation failed for ${interfaceFilePath}: compiler exited successfully but did not produce ${path.basename(expectedOutput)}`);
@@ -1361,16 +1403,20 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // written or partial module interface file behind (e.g. it
                 // crashed mid-write or was killed by a timeout). Remove it
                 // so the engine never sees a partial output and the unit
-                // cannot look up to date. Only files written during this
-                // run are removed: older files are either previously
-                // generated (retried via the failedSources metadata) or
-                // user-supplied.
-                const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+                // cannot look up to date. Only files this invocation
+                // CHANGED are removed (created, or timestamp-modified): a
+                // pre-existing file -- even one with a future mtime from a
+                // clock-skewed filesystem -- was not written by this
+                // compilation and is left alone (older files are either
+                // previously generated, retried via the failedSources
+                // metadata, or user-supplied).
                 if (moduleFileName) {
-                    const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
-                    const moduleFileStat: fs.Stats | undefined = await fs.promises.stat(moduleFile).catch(() => undefined);
-                    if (moduleFileStat !== undefined && moduleFileStat.mtimeMs >= compilationStartTime) {
-                        await fs.promises.unlink(moduleFile).catch(() => undefined);
+                    const moduleFileStat: fs.Stats | undefined = expectedOutput
+                        ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
+                    const writtenByThisInvocation: boolean = moduleFileStat !== undefined
+                        && (outputStatBefore === undefined || moduleFileStat.mtimeMs !== outputStatBefore.mtimeMs);
+                    if (writtenByThisInvocation) {
+                        await fs.promises.unlink(expectedOutput).catch(() => undefined);
                         log(`removed the partial module interface file of the failed compilation: ${moduleFileName}.eifc`);
                     }
                 }
