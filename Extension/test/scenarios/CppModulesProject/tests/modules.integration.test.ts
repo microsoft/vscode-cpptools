@@ -446,39 +446,10 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             return;
         }
 
-        // The already-open document recovers without being reopened: the
-        // hover on the geometry symbol resolves... The refresh re-sends the
-        // configurations, which re-evaluates open documents, but the
-        // engine does not reliably re-parse a document whose configuration
-        // is unchanged: a whitespace edit of the document (not a reopen,
-        // not a configuration change) forces the re-parse in that case.
-        // The edit is reverted immediately, so neither the buffer nor the
-        // file ends up modified.
-        const hoverPosition: () => vscode.Position = (): vscode.Position => {
-            const useIndex: number = document.getText().indexOf("square_area(3)");
-            assert.ok(useIndex >= 0, "use statement not found in document");
-            return document.positionAt(useIndex + 1);
-        };
-        let hoverResolved: boolean = false;
-        const refreshDeadline: number = Date.now() + 15000;
-        while (Date.now() < refreshDeadline) {
-            const hovers: vscode.Hover[] = <vscode.Hover[]> await vscode.commands.executeCommand(
-                'vscode.executeHoverProvider', document.uri, hoverPosition());
-            if (hovers.length > 0) {
-                hoverResolved = true;
-                break;
-            }
-            await testHelpers.delay(500);
-        }
-        if (!hoverResolved) {
-            const documentEnd: vscode.Position = document.lineAt(document.lineCount - 1).range.end;
-            const insertEdit: vscode.WorkspaceEdit = new vscode.WorkspaceEdit();
-            insertEdit.insert(document.uri, documentEnd, " ");
-            assert.ok(await vscode.workspace.applyEdit(insertEdit));
-            const revertEdit: vscode.WorkspaceEdit = new vscode.WorkspaceEdit();
-            revertEdit.delete(document.uri, new vscode.Range(documentEnd, documentEnd.translate(0, 1)));
-            assert.ok(await vscode.workspace.applyEdit(revertEdit));
-        }
+        // The already-open document recovered without being reopened and
+        // without changing its configuration: the generation's refresh
+        // explicitly restarts IntelliSense for the open documents, so the
+        // hover on the geometry symbol resolves...
         await assertHoverResolves(document, "return square_area(3);", "square_area");
         // ...and the missing-module diagnostic cleared.
         const clearedDeadline: number = Date.now() + testHelpers.defaultTimeout;

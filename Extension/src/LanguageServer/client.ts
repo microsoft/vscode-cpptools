@@ -3126,11 +3126,21 @@ export class DefaultClient implements Client {
         if (!watchedExtensions.some((watchedExtension: string) => watchedExtension === extension)) {
             return false;
         }
+        return this.isPathInWorkspace(dependencyPath);
+    }
+
+    /**
+     * Whether the given path is inside this client's workspace folder, using
+     * the platform's native path semantics (path.relative compares
+     * case-insensitively on Windows and case-sensitively on Linux, matching
+     * the filesystem).
+     */
+    private isPathInWorkspace(filePath: string): boolean {
         const rootRealPath: string | undefined = this.rootRealPath;
         if (!rootRealPath) {
             return false;
         }
-        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(dependencyPath));
+        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(filePath));
         return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
     }
 
@@ -3182,10 +3192,15 @@ export class DefaultClient implements Client {
         if (!generationSettings || changedCount === 0) {
             return;
         }
-        // Re-send the configurations: the language server re-evaluates the
-        // translation unit set-ups of the open documents, which picks up the
-        // new (or removed) module interface files.
-        await this.onConfigurationsChanged(this.configuration);
+        // Explicitly restart IntelliSense for the open C++ documents of this
+        // workspace: re-sending unchanged configurations does not reliably
+        // re-parse an already-open document, so importers would keep their
+        // missing-module diagnostics and unresolved hovers after the module
+        // interface files appeared (or disappeared). Any open C++ document
+        // can import the changed modules, so all of them are restarted.
+        const documents: vscode.TextDocument[] = vscode.workspace.textDocuments.filter(
+            (document: vscode.TextDocument): boolean => util.isCpp(document) && this.isPathInWorkspace(document.uri.fsPath));
+        await Promise.all(documents.map((document: vscode.TextDocument) => this.restartIntelliSenseForFile(document)));
     }
 
     /**
