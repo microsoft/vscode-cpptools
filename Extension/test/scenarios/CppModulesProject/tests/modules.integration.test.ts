@@ -149,6 +149,16 @@ async function assertSentinelDefineApplied(document: vscode.TextDocument, useSta
     await assertHoverResolves(document, useStatement, symbol);
 }
 
+// The diagnostics that indicate the language server cannot READ the
+// checked-in module interface files (a future build no longer understands
+// their format; module file format version churn). The semantic
+// assertions of the import resolution and recovery tests are dynamically
+// skipped in that case, while missing-file diagnostics still fail.
+function moduleFileUnreadableDiagnostics(document: vscode.TextDocument): vscode.Diagnostic[] {
+    return vscode.languages.getDiagnostics(document.uri).filter(d =>
+        /module file.*(invalid|corrupt|unsupported|not a valid|could not (?:be )?(?:read|open))|unsupported version/i.test(d.message));
+}
+
 /* **************************************************************************** */
 
 interface CompileCommandEntry {
@@ -420,6 +430,22 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
         assert.ok(util.checkFileExistsSync(geometryModuleFile), `expected restored module interface file: ${geometryModuleFile}`);
 
+        // Give the diagnostics time to settle after the refresh's re-parse,
+        // then apply the same fixture-format compatibility guard as the
+        // import resolution test: when the language server cannot READ the
+        // checked-in module interface files (module file format version
+        // churn), the restoration still succeeds but the semantic
+        // assertions can never pass -- dynamically skip them (the
+        // missing-file diagnostics above still fail, and the modified
+        // source is restored).
+        await testHelpers.delay(5000);
+        const moduleFileUnreadable: vscode.Diagnostic[] = moduleFileUnreadableDiagnostics(document);
+        if (moduleFileUnreadable.length > 0) {
+            console.warn("    Dynamically skipping module semantic assertions: " + moduleFileUnreadable.map(d => d.message).join("; "));
+            await util.writeFileText(geometrySource, originalContent);
+            return;
+        }
+
         // The already-open document recovered without being reopened: the
         // hover on the geometry symbol resolves...
         await assertHoverResolves(document, "return square_area(3);", "square_area");
@@ -464,8 +490,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // that it cannot *read* the checked-in module interface files, which
         // happens when a future language server build no longer understands
         // their format (module file format version churn).
-        const moduleFileUnreadable: vscode.Diagnostic[] = diagnostics.filter(d =>
-            /module file.*(invalid|corrupt|unsupported|not a valid|could not (?:be )?(?:read|open))|unsupported version/i.test(d.message));
+        const moduleFileUnreadable: vscode.Diagnostic[] = moduleFileUnreadableDiagnostics(document);
         if (moduleFileUnreadable.length > 0) {
             console.warn("    Dynamically skipping module semantic assertions: " + moduleFileUnreadable.map(d => d.message).join("; "));
             return;
