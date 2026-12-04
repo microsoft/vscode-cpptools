@@ -1482,6 +1482,17 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // takeover mid-invocation kills the compiler instead of
                 // letting it write to a directory owned by another process.
                 (): Promise<boolean> => writeGenerationLockHeartbeat(lockPath).then((owned: boolean) => !owned));
+            // Verify the lock ownership BEFORE processing the invocation's
+            // result: a takeover during the invocation means this run no
+            // longer owns the directory. Its output -- freshly written or
+            // partial -- belongs to the new owner's timeline now: it must
+            // not be recorded as this run's output, and the failure cleanup
+            // must not delete it (the new owner may already have rewritten
+            // it; mistaking that file for this run's partial output would
+            // delete the new owner's output).
+            if (!await writeGenerationLockHeartbeat(lockPath)) {
+                return abortOnLostLock();
+            }
             if (spawned.error === undefined) {
                 // Verify that the expected module interface file was actually
                 // (re)written by THIS invocation: a compiler (or wrapper)
@@ -1825,6 +1836,16 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
         let lockLostDuringInvocation: boolean = false;
         let lockMonitorTimer: NodeJS.Timeout | undefined;
         let graceTimer: NodeJS.Timeout | undefined;
+        // The pending process-tree termination (started by the timeout or
+        // the lock monitor): the invocation settles only after it finished,
+        // so the direct child exiting early (closing the output pipes)
+        // cannot settle the invocation while descendants are still being
+        // terminated -- the generation lock must not be released while they
+        // can still write.
+        let termination: Promise<void> | undefined;
+        const terminateTree: () => void = (): void => {
+            termination = killProcessTree(child);
+        };
         const settle: (result: CompilerInvocationResult) => void = (result: CompilerInvocationResult) => {
             if (!settled) {
                 settled = true;
@@ -1848,7 +1869,7 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
                     if (lost && !settled && !lockLostDuringInvocation) {
                         lockLostDuringInvocation = true;
                         output += "\n(generation lock lost)";
-                        void killProcessTree(child);
+                        terminateTree();
                     }
                 }).catch(() => undefined);
             }, compilerInvocationTimeouts.lockMonitorIntervalMs);
@@ -1860,7 +1881,8 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
             // must not settle -- and the generation lock must not be
             // released -- while a descendant of the timed-out compiler can
             // still be writing outputs.
-            void killProcessTree(child).then(() => {
+            terminateTree();
+            void termination?.then(() => {
                 // Do not rely on the "close" event alone: a descendant
                 // retaining the stdout/stderr pipes would keep it from
                 // firing. Destroy the streams and settle after a grace
@@ -1879,21 +1901,32 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
             settle({ error: err, output });
         });
         child.on('close', (code: number | null) => {
-            if (lockLostDuringInvocation) {
-                // The compiler was killed because the generation lock was
-                // taken over: the output (if any) was written by a run that
-                // no longer owns the directory.
-                settle({ error: new Error("the generation lock was lost"), output });
-            } else if (timedOut) {
-                // The invocation was killed by the timeout: a wrapper can
-                // exit with code 0 while a descendant kept the output pipes
-                // open until it was killed. The timeout must override the
-                // successful exit code -- the output may be partial.
-                settle({ error: new Error("timed out"), output });
-            } else if (code === 0) {
-                settle({ error: undefined, output });
+            const settleWithResult: () => void = (): void => {
+                if (lockLostDuringInvocation) {
+                    // The compiler was killed because the generation lock was
+                    // taken over: the output (if any) was written by a run that
+                    // no longer owns the directory.
+                    settle({ error: new Error("the generation lock was lost"), output });
+                } else if (timedOut) {
+                    // The invocation was killed by the timeout: a wrapper can
+                    // exit with code 0 while a descendant kept the output pipes
+                    // open until it was killed. The timeout must override the
+                    // successful exit code -- the output may be partial.
+                    settle({ error: new Error("timed out"), output });
+                } else if (code === 0) {
+                    settle({ error: undefined, output });
+                } else {
+                    settle({ error: new Error(`exited with code ${code}`), output });
+                }
+            };
+            if (termination !== undefined && (timedOut || lockLostDuringInvocation)) {
+                // A process-tree termination is in flight: the direct child
+                // exiting (closing the output pipes) must not settle the
+                // invocation before the whole tree -- including descendants
+                // that can still write -- is terminated.
+                void termination.then(settleWithResult);
             } else {
-                settle({ error: new Error(`exited with code ${code}`), output });
+                settleWithResult();
             }
         });
     });

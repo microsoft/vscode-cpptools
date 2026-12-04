@@ -1089,12 +1089,17 @@ describe('module file generation configuration invalidation', () => {
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
             [first, second], dir, () => {});
-        // The first unit compiled (before the takeover); the run aborted
-        // before compiling the second unit, and the result is marked as
-        // contended so the caller retries later.
-        strictEqual(result.generated.length, 1);
-        strictEqual(result.generated[0], first);
+        // The run aborted after the takeover: the first unit's compilation
+        // straddled the takeover, so it is NOT recorded as generated (its
+        // output belongs to the new owner's timeline now), the second unit
+        // is never compiled, and the result is marked as contended so the
+        // caller retries later. The file the first compilation wrote is
+        // left in place: the run no longer owns the directory, so it must
+        // not clean up (the new owner may already have rewritten it).
+        strictEqual(result.generated.length, 0);
         strictEqual(result.generated.includes(second), false);
+        strictEqual(result.generated.includes(first), false);
+        strictEqual(fs.existsSync(path.join(dir, "first.eifc")), true);
         strictEqual(fs.existsSync(path.join(dir, "second.eifc")), false);
         strictEqual(result.lockContended, true);
     });
