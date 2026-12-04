@@ -49,11 +49,25 @@ export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx}';
 export const headerFileGlob: string = `**/*{${headerFileExtensions.map(ext => ext.substring(1)).join(",")}}`;
 
 /** Compiler invocation timeouts in milliseconds (overridable in tests). */
-export const compilerInvocationTimeouts: { timeoutMs: number; killGraceMs: number } = {
+export const compilerInvocationTimeouts: { timeoutMs: number; killGraceMs: number; killToolTimeoutMs: number; lockMonitorIntervalMs: number } = {
     /** Per-file compilation timeout. */
     timeoutMs: 30000,
     /** Grace period after a timed-out compilation is killed before settling. */
-    killGraceMs: 2000
+    killGraceMs: 2000,
+    /**
+     * How long to wait for a kill tool (taskkill, the PowerShell orphan
+     * pass) to exit: the invocation must not settle -- and the generation
+     * lock must not be released -- while a descendant of a timed-out
+     * compiler can still be writing outputs (the next generation could
+     * then write concurrently).
+     */
+    killToolTimeoutMs: 5000,
+    /**
+     * How often a running compilation re-checks the generation lock
+     * ownership: when the lock was taken over mid-invocation, the compiler
+     * is killed promptly instead of running (and writing) to completion.
+     */
+    lockMonitorIntervalMs: 5000
 };
 
 /** Maximum recursion depth when collecting the dependencies of a unit. */
@@ -1365,6 +1379,23 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // Each pass must compile at least one unit for another pass to run.
     const maxPasses: number = interfaceFilePaths.length + 1;
 
+    // The abort result for a run whose generation lock was taken over: the
+    // units compiled so far are reported, the remaining ones are skipped
+    // (not failed -- they were preempted, not broken), the result is marked
+    // as contended so the caller retries, and no metadata is written (the
+    // lock's new owner owns the directory now).
+    const abortOnLostLock: () => ModuleFileGenerationResult = (): ModuleFileGenerationResult => {
+        log("module interface file generation aborted: the generation lock was taken over by another process");
+        result.generated = Array.from(everCompiled);
+        for (const pendingUnit of pending) {
+            if (!everCompiled.has(pendingUnit) && !lastError.has(pendingUnit)) {
+                result.skipped.push(pendingUnit);
+            }
+        }
+        result.lockContended = true;
+        return result;
+    };
+
     for (let pass = 0; pass < maxPasses && pending.size > 0; ++pass) {
         let compiledThisPass = 0;
 
@@ -1420,6 +1451,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 }
                 continue;
             }
+            // Verify the lock ownership BEFORE each invocation (in addition
+            // to the check after it): a takeover that happened while another
+            // unit compiled must not let this run write anything further.
+            if (!await writeGenerationLockHeartbeat(lockPath)) {
+                return abortOnLostLock();
+            }
             // Snapshot the input revisions before the invocation: a save
             // made while the compiler runs produces an output that does
             // not reflect the current source, and the output's fresh
@@ -1439,7 +1476,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
             const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
-                options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir);
+                options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
+                // While the compiler runs, the generation lock ownership is
+                // re-checked (and the heartbeat refreshed) periodically: a
+                // takeover mid-invocation kills the compiler instead of
+                // letting it write to a directory owned by another process.
+                (): Promise<boolean> => writeGenerationLockHeartbeat(lockPath).then((owned: boolean) => !owned));
             if (spawned.error === undefined) {
                 // Verify that the expected module interface file was actually
                 // (re)written by THIS invocation: a compiler (or wrapper)
@@ -1512,17 +1554,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // write outputs or metadata concurrently.
             const stillOwnsLock: boolean = await writeGenerationLockHeartbeat(lockPath);
             if (!stillOwnsLock) {
-                log("module interface file generation aborted: the generation lock was taken over by another process");
-                result.generated = Array.from(everCompiled);
-                for (const pendingUnit of pending) {
-                    if (!everCompiled.has(pendingUnit) && !lastError.has(pendingUnit)) {
-                        result.skipped.push(pendingUnit);
-                    }
-                }
-                result.lockContended = true;
                 // Do not write the metadata: another process owns the
                 // directory now.
-                return result;
+                return abortOnLostLock();
             }
         }
         if (compiledThisPass === 0) {
@@ -1687,7 +1721,30 @@ function quoteForCmd(arg: string): string {
     return arg;
 }
 
-function killProcessTree(child: ChildProcess): void {
+/**
+ * Wait (bounded) for a spawned kill tool (taskkill, PowerShell) to exit: a
+ * hung tool must not block the invocation's settlement forever.
+ */
+function waitForSpawnExit(child: ChildProcess): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+        let settled: boolean = false;
+        const finish: () => void = (): void => {
+            if (!settled) {
+                settled = true;
+                resolve();
+            }
+        };
+        const bound: NodeJS.Timeout = setTimeout(finish, compilerInvocationTimeouts.killToolTimeoutMs);
+        const finishAndClear: () => void = (): void => {
+            clearTimeout(bound);
+            finish();
+        };
+        child.on('error', finishAndClear);
+        child.on('close', finishAndClear);
+    });
+}
+
+async function killProcessTree(child: ChildProcess): Promise<void> {
     if (child.pid === undefined) {
         return;
     }
@@ -1702,7 +1759,6 @@ function killProcessTree(child: ChildProcess): void {
         // would outlive the invocation and could overwrite outputs during a
         // later generation.
         const killer: ChildProcess = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-        killer.on('error', () => { /* best effort */ });
         const orphanKillerScript: string = [
             "$tree = New-Object System.Collections.Generic.List[int]",
             `$tree.Add(${child.pid})`,
@@ -1713,7 +1769,11 @@ function killProcessTree(child: ChildProcess): void {
             "}"
         ].join("\n");
         const orphanKiller: ChildProcess = spawn("powershell.exe", ["-NoProfile", "-Command", orphanKillerScript], { stdio: "ignore" });
-        orphanKiller.on('error', () => { /* best effort */ });
+        // The kill tools are AWAITED (bounded): the invocation settles --
+        // and the generation lock is released -- only after they finished,
+        // so a descendant that is still being terminated cannot overlap
+        // with the next generation's writes.
+        await Promise.all([waitForSpawnExit(killer), waitForSpawnExit(orphanKiller)]);
     } else {
         // The compiler was started in its own process group; signal the group.
         try {
@@ -1728,7 +1788,8 @@ function killProcessTree(child: ChildProcess): void {
     }
 }
 
-async function invokeCompiler(compilerPath: string, args: string[], cwd: string): Promise<CompilerInvocationResult> {
+async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
+    lockLost?: () => Promise<boolean>): Promise<CompilerInvocationResult> {
     return new Promise<CompilerInvocationResult>((resolve) => {
         let output: string = "";
         const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
@@ -1761,27 +1822,55 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string)
 
         let settled: boolean = false;
         let timedOut: boolean = false;
+        let lockLostDuringInvocation: boolean = false;
+        let lockMonitorTimer: NodeJS.Timeout | undefined;
         let graceTimer: NodeJS.Timeout | undefined;
         const settle: (result: CompilerInvocationResult) => void = (result: CompilerInvocationResult) => {
             if (!settled) {
                 settled = true;
                 clearTimeout(timeoutTimer);
                 clearTimeout(graceTimer);
+                if (lockMonitorTimer !== undefined) {
+                    clearInterval(lockMonitorTimer);
+                    lockMonitorTimer = undefined;
+                }
                 resolve(result);
             }
         };
+        if (lockLost !== undefined) {
+            // While the compiler runs, keep checking that this process still
+            // owns the generation lock (and refresh the heartbeat): when the
+            // lock was taken over, the compiler is killed promptly instead
+            // of running (and writing) to completion -- concurrent writes
+            // from two generations are bounded to the monitoring interval.
+            lockMonitorTimer = setInterval(() => {
+                void lockLost().then((lost: boolean) => {
+                    if (lost && !settled && !lockLostDuringInvocation) {
+                        lockLostDuringInvocation = true;
+                        output += "\n(generation lock lost)";
+                        void killProcessTree(child);
+                    }
+                }).catch(() => undefined);
+            }, compilerInvocationTimeouts.lockMonitorIntervalMs);
+        }
         const timeoutTimer: NodeJS.Timeout = setTimeout(() => {
             timedOut = true;
             output += "\n(timeout)";
-            killProcessTree(child);
-            // Do not rely on the "close" event alone: a descendant retaining
-            // the stdout/stderr pipes would keep it from firing. Destroy the
-            // streams and settle after a grace period regardless.
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-            graceTimer = setTimeout(() => {
-                settle({ error: new Error("timed out"), output });
-            }, compilerInvocationTimeouts.killGraceMs);
+            // Kill the process tree first (bounded, awaited): the invocation
+            // must not settle -- and the generation lock must not be
+            // released -- while a descendant of the timed-out compiler can
+            // still be writing outputs.
+            void killProcessTree(child).then(() => {
+                // Do not rely on the "close" event alone: a descendant
+                // retaining the stdout/stderr pipes would keep it from
+                // firing. Destroy the streams and settle after a grace
+                // period regardless.
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+                graceTimer = setTimeout(() => {
+                    settle({ error: new Error("timed out"), output });
+                }, compilerInvocationTimeouts.killGraceMs);
+            });
         }, compilerInvocationTimeouts.timeoutMs);
 
         child.stdout?.on('data', appendOutput);
@@ -1790,7 +1879,12 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string)
             settle({ error: err, output });
         });
         child.on('close', (code: number | null) => {
-            if (timedOut) {
+            if (lockLostDuringInvocation) {
+                // The compiler was killed because the generation lock was
+                // taken over: the output (if any) was written by a run that
+                // no longer owns the directory.
+                settle({ error: new Error("the generation lock was lost"), output });
+            } else if (timedOut) {
                 // The invocation was killed by the timeout: a wrapper can
                 // exit with code 0 while a descendant kept the output pipes
                 // open until it was killed. The timeout must override the

@@ -1099,6 +1099,38 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.lockContended, true);
     });
 
+    it('kills a compiler whose generation lock is taken over mid-invocation', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A fake compiler that takes over the generation lock at the START
+        // of its invocation and then lingers: the invocation's lock monitor
+        // detects the takeover and kills the compiler instead of letting it
+        // write to a directory owned by another process.
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "lingeringLockStealer.cmd" : "lingeringLockStealer.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nrd /s /q "%CD%\\.cpptools-module-generation.lock"\r\nmd "%CD%\\.cpptools-module-generation.lock"\r\necho 424242 9999999999999 > "%CD%\\.cpptools-module-generation.lock\\owner"\r\nping -n 20 127.0.0.1 >nul\r\necho fake > math.eifc\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nrm -rf "$PWD/.cpptools-module-generation.lock"\nmkdir -p "$PWD/.cpptools-module-generation.lock"\necho "424242 9999999999999" > "$PWD/.cpptools-module-generation.lock/owner"\nsleep 20\necho fake > math.eifc\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        const originalMonitorIntervalMs: number = compilerInvocationTimeouts.lockMonitorIntervalMs;
+        compilerInvocationTimeouts.lockMonitorIntervalMs = 300;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+                [source], dir, () => {});
+            // The invocation was killed (the lock was lost) and the run
+            // aborted: nothing was generated and the compiler never got to
+            // write its output.
+            strictEqual(result.lockContended, true);
+            strictEqual(result.generated.length, 0);
+            strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+        } finally {
+            compilerInvocationTimeouts.lockMonitorIntervalMs = originalMonitorIntervalMs;
+        }
+    });
+
     it('ignores metadata entries with unsafe file names', async () => {
         const base: string = makeTempDir();
         const targetDir: string = path.join(base, "a", "b");
