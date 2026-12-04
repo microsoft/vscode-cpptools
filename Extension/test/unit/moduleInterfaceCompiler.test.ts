@@ -1155,6 +1155,32 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(metadata.units[source]?.compilerPath, compiler);
     });
 
+    it('regenerates a unit whose input contents changed despite stale-looking timestamps', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A first generation records the unit's input fingerprint.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        // The source is edited, but its modification time is BACKDATED
+        // (clock skew, or a copy that preserved an older timestamp): the
+        // freshly written output is newer than the source, so the
+        // timestamp checks alone consider the unit up to date.
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        const past: Date = new Date(Date.now() - 60000);
+        fs.utimesSync(source, past, past);
+        // The recorded input fingerprint detects the content change: the
+        // stale output is regenerated instead of being reused.
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.generated.length, 1);
+        strictEqual(result2.failed.length, 0);
+    });
+
     it('retains the ownership record of a failed rebuild and later orphans its output', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");

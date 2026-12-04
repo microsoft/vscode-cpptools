@@ -3018,6 +3018,13 @@ export class DefaultClient implements Client {
         if (!generationSettings) {
             return { generated: [], skipped: [], failed: [], removed: [] };
         }
+        if (!this.rootRealPath) {
+            // No workspace folder is open (e.g. a single file window): there
+            // are no workspace module interface units to generate. This
+            // also bounds the discovery scope: an empty root must never be
+            // turned into a search of the filesystem root.
+            return { generated: [], skipped: [], failed: [], removed: [] };
+        }
         // Use the active configuration's C++ standard when available (the
         // default setting is only a fallback for configurations without
         // their own standard). Record it so configuration changes can
@@ -4872,6 +4879,11 @@ function getLanguageServerFileName(): string {
 // to the launch config's "env"), reproduce, then read the "<dir>/<sanitizer>.<pid>" files.
 /** Find the module interface units of the given workspace folder (by file extension). */
 async function findModuleInterfaceFiles(rootPath: string): Promise<string[]> {
+    if (!rootPath) {
+        // No workspace folder: an empty root would be resolved to the
+        // filesystem root by the search service. There is nothing to find.
+        return [];
+    }
     const relativePattern: vscode.RelativePattern = new vscode.RelativePattern(vscode.Uri.file(rootPath), moduleInterfaceGlob);
     const uris: vscode.Uri[] = await vscode.workspace.findFiles(relativePattern);
     return uris.map(uri => uri.fsPath);

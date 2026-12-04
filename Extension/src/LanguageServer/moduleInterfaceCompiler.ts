@@ -3,6 +3,7 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
+import { createHash } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -439,18 +440,50 @@ interface InputRevision {
 /**
  * A snapshot of a unit's input state before a compiler invocation: the
  * revisions to re-check after the invocation (so a change made while the
- * compiler runs is detected), and the resolved dependency identities the
+ * compiler runs is detected), the resolved dependency identities the
  * compiler is about to consume (retained as the identities of the
  * successful compilation: later resolution changes -- e.g. a preferred
  * header deleted in favor of a fallback while other units compile -- are
  * detected against them in subsequent checks and recorded in the
- * metadata).
+ * metadata), and the input fingerprint (a content hash over the source and
+ * the resolved inputs, recorded so staleness does not have to trust
+ * modification times alone).
  */
 interface InputSnapshot {
     /** The input revisions (source, dependencies, watched candidates). */
     revisions: InputRevision[];
     /** The resolved dependencies at snapshot time. */
     dependencies: string[];
+    /** The input fingerprint at snapshot time. */
+    fingerprint: string;
+}
+
+/** The SHA-1 hash of the given file content. */
+function hashContent(content: string): string {
+    return createHash("sha1").update(content).digest("hex");
+}
+
+/**
+ * The input fingerprint of a unit: a SHA-1 over the (path, content hash)
+ * pairs of the source and its resolved, scanned inputs. Unlike modification
+ * times, the fingerprint cannot be spoofed by clock skew or copied
+ * timestamps, so a stale output whose mtime looks fresh is still detected
+ * (the output was built from different input contents).
+ */
+function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string {
+    const entries: string[] = [];
+    const sourceHash: string | undefined = scan.contentHashes.get(sourcePath);
+    if (sourceHash !== undefined) {
+        entries.push(`${sourcePath}:${sourceHash}`);
+    }
+    for (const dependency of scan.dependencies) {
+        const hash: string | undefined = scan.contentHashes.get(dependency);
+        if (hash !== undefined) {
+            entries.push(`${dependency}:${hash}`);
+        }
+    }
+    entries.sort();
+    return createHash("sha1").update(entries.join("\n")).digest("hex");
 }
 
 /**
@@ -477,7 +510,7 @@ async function snapshotInputRevisions(interfaceFilePath: string, targetDir: stri
         // candidates): mtime -1.
         revisions.push({ path: candidate, mtimeMs: -1 });
     }
-    return { revisions, dependencies: scan.dependencies };
+    return { revisions, dependencies: scan.dependencies, fingerprint: inputFingerprint(interfaceFilePath, scan) };
 }
 
 /** Whether any input revision changed since the snapshot (including existence changes). */
@@ -689,6 +722,13 @@ interface LocalDependencyScan {
      * preferred header). These paths never exist at scan time.
      */
     watchedCandidates: string[];
+    /**
+     * The SHA-1 content hash of each file read during the scan (the source
+     * and the resolved, scanned headers and forced includes): the basis of
+     * the input fingerprint, which validates outputs against their actual
+     * inputs instead of trusting modification times alone.
+     */
+    contentHashes: Map<string, string>;
 }
 
 /**
@@ -710,6 +750,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     const dependencies: string[] = [];
     const unresolvedIncludes: string[] = [];
     const watchedCandidates: string[] = [];
+    const contentHashes: Map<string, string> = new Map<string, string>();
     const visited: Set<string> = new Set<string>();
     const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
     const owningModule: string | undefined = parseModuleName(thisSource);
@@ -756,6 +797,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         } catch {
             return;
         }
+        contentHashes.set(filePath, hashContent(source));
         // Comments and inactive preprocessor regions are excluded; string
         // literals are kept (the include directives need them).
         const commentFree: string = stripInactivePreprocessorRegions(stripComments(source));
@@ -842,7 +884,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             watchedCandidates.push(...candidates);
         }
     }
-    return { dependencies, unresolvedIncludes, watchedCandidates };
+    return { dependencies, unresolvedIncludes, watchedCandidates, contentHashes };
 }
 
 /** Options controlling the staleness check of a module interface file. */
@@ -860,6 +902,15 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
      * currently resolved file is older than its module interface file.
      */
     previousDependencies?: string[];
+    /**
+     * The input fingerprint recorded at the last generation (a content hash
+     * over the source and its resolved inputs). A mismatch means the output
+     * was built from different input contents than the current ones, even
+     * when every modification time claims otherwise (clock skew, copied or
+     * preserved timestamps): the stale output is regenerated instead of
+     * being reused.
+     */
+    previousFingerprint?: string;
 }
 
 /**
@@ -925,6 +976,15 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
             if (current.join("\0") !== previous.join("\0")) {
                 return true;
             }
+        }
+        if (options?.previousFingerprint !== undefined
+            && inputFingerprint(interfaceFilePath, scan) !== options.previousFingerprint) {
+            // The input CONTENTS changed since the last generation: the
+            // output was built from different inputs than the current ones,
+            // whatever the modification times claim (clock skew, copied or
+            // preserved timestamps). Regenerate instead of reusing the
+            // stale output.
+            return true;
         }
         for (const dependency of scan.dependencies) {
             const dependencyStat: fs.Stats | undefined = await fs.promises.stat(dependency).catch(() => undefined);
@@ -997,6 +1057,13 @@ interface ModuleUnitGenerationRecord {
     cppStandard: string | undefined;
     /** The resolved dependencies at the last successful generation (the resolved-identity check). */
     dependencies: string[];
+    /**
+     * The input fingerprint at the last successful generation (a content
+     * hash over the source and its resolved inputs): the output is
+     * regenerated when the current inputs hash differently, so stale
+     * outputs are not reused on the strength of modification times alone.
+     */
+    fingerprint?: string;
 }
 
 /** Metadata tracking the state of the last generation, per interface source. */
@@ -1064,7 +1131,8 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
                 cppStandard: typeof rawRecord.cppStandard === "string" ? rawRecord.cppStandard : undefined,
                 dependencies: Array.isArray(rawRecord.dependencies)
                     ? (rawRecord.dependencies as unknown[]).filter((dependency: unknown): boolean => typeof dependency === "string") as string[]
-                    : []
+                    : [],
+                fingerprint: typeof rawRecord.fingerprint === "string" ? rawRecord.fingerprint : undefined
             };
         }
     }
@@ -1283,6 +1351,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // fallback while other units compile) still rebuilds it and is not
     // silently recorded.
     const lastSuccessfulDependencies: Map<string, string[]> = new Map<string, string[]>();
+    // The input fingerprints of each successful compilation in this run:
+    // the staleness check compares against them so a content change cannot
+    // be masked by misleading modification times.
+    const lastSuccessfulFingerprints: Map<string, string> = new Map<string, string>();
     // Units whose inputs (source or dependencies) changed while their
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
@@ -1331,13 +1403,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
                     ...scanOptions,
                     unresolvedDependenciesAreStale: !everCompiledThisRun,
-                    // The resolved-identity check compares against the
-                    // dependencies of the last SUCCESSFUL compilation: the
-                    // ones this run's snapshot captured, falling back to the
-                    // record from the last generation (for the initial
-                    // check).
+                    // The resolved-identity and content checks compare
+                    // against the inputs of the last SUCCESSFUL
+                    // compilation: the ones this run's snapshot captured,
+                    // falling back to the record from the last generation
+                    // (for the initial check).
                     previousDependencies: lastSuccessfulDependencies.get(interfaceFilePath)
-                        ?? (everCompiledThisRun ? undefined : previousRecord?.dependencies)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.dependencies),
+                    previousFingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.fingerprint)
                 });
             if (!needsCompilation) {
                 pending.delete(interfaceFilePath);
@@ -1389,10 +1463,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     pending.delete(interfaceFilePath);
                     lastError.delete(interfaceFilePath);
                     everCompiled.add(interfaceFilePath);
-                    // Retain the dependency identities this successful
-                    // compilation consumed: subsequent re-checks and the
-                    // metadata compare against them.
+                    // Retain the dependency identities and the input
+                    // fingerprint this successful compilation consumed:
+                    // subsequent re-checks and the metadata compare against
+                    // them.
                     lastSuccessfulDependencies.set(interfaceFilePath, inputSnapshot.dependencies);
+                    lastSuccessfulFingerprints.set(interfaceFilePath, inputSnapshot.fingerprint);
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -1559,7 +1635,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 cppStandard: options.cppStandard,
                 dependencies: lastSuccessfulDependencies.get(interfaceFilePath)
                     ?? metadata?.units?.[interfaceFilePath]?.dependencies
-                    ?? []
+                    ?? [],
+                fingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.fingerprint
             };
         } else if (failed) {
             // A failed rebuild: retain the last successful record while its
