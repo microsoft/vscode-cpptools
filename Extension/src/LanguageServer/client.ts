@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -920,6 +920,8 @@ export class DefaultClient implements Client {
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
     /** The effective C++ standard used by the last module file generation. */
     private moduleFileGenerationStandard?: string;
+    /** Whether a module file generation has been started by this client. */
+    private moduleFileGenerationStarted: boolean = false;
     /**
      * Watchers for the tracked dependencies of the module interface units
      * that the workspace module file watcher does not cover (e.g. headers
@@ -2984,6 +2986,7 @@ export class DefaultClient implements Client {
         // detect a standard change and re-schedule the generation.
         const effectiveStandard: string | undefined = this.getEffectiveCppStandard() ?? generationSettings.cppStandard;
         this.moduleFileGenerationStandard = effectiveStandard;
+        this.moduleFileGenerationStarted = true;
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
@@ -3016,7 +3019,9 @@ export class DefaultClient implements Client {
         let dependencies: string[];
         try {
             const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
-            dependencies = await collectTrackedDependencies(interfaceFiles, generationSettings.targetDir, includeDirs);
+            const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
+            dependencies = await collectTrackedDependencies(
+                interfaceFiles, generationSettings.targetDir, { includeDirs, preincludeFiles });
         } catch {
             // The dependency scan failed: keep the current watchers.
             return;
@@ -3095,9 +3100,11 @@ export class DefaultClient implements Client {
         if (!this.moduleFileGeneration) {
             return;
         }
-        if (this.moduleFileGenerationStandard === undefined) {
-            // No generation has run yet: the startup generation is already
-            // scheduled (debounced) -- nothing to do.
+        if (!this.moduleFileGenerationStarted) {
+            // No generation has been started yet: the startup generation is
+            // already scheduled (debounced) -- nothing to do. (Whether a
+            // generation has run is tracked separately from the standard it
+            // used, because the effective standard itself is optional.)
             return;
         }
         const effectiveStandard: string | undefined = this.getEffectiveCppStandard();
@@ -4700,6 +4707,7 @@ export class DefaultClient implements Client {
         this.moduleFileWatcher = undefined;
         this.moduleFileGeneration = undefined;
         this.moduleFileGenerationStandard = undefined;
+        this.moduleFileGenerationStarted = false;
         this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
         this.moduleFileDependencyWatchers.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());

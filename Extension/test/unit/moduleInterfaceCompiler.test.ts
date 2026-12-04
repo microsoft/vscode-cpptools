@@ -10,6 +10,8 @@ import * as path from 'node:path';
 import { afterEach, describe, it } from 'mocha';
 import {
     collectTrackedDependencies,
+    extractIncludeDirs,
+    extractPreincludeFiles,
     generateModuleFiles,
     generationLockTimeouts,
     getEdgStandardArgs,
@@ -114,6 +116,18 @@ describe('module name parsing', () => {
         // #elif branch is inactive even though its condition holds.
         strictEqual(parseModuleName("#if 1\nexport module first;\n#elif 1\nexport module second;\n#else\nexport module else_branch;\n#endif\n"), "first");
     });
+
+    it('accepts whitespace between the module name\'s tokens', () => {
+        // "export module math : parts;" is a valid declaration (the
+        // whitespace around ':' and '.' is allowed); the name is
+        // normalized.
+        strictEqual(parseModuleName("export module math : parts;\n"), "math:parts");
+        strictEqual(parseModuleFileName("export module math : parts;\n"), "math-parts");
+        strictEqual(parseModuleName("export module std . io;\n"), "std.io");
+        strictEqual(parseModuleFileName("export module math: parts ;\n"), "math-parts");
+        // Names without separators are unchanged.
+        strictEqual(parseModuleName("export module math;\n"), "math");
+    });
 });
 
 describe('module compiler standard arguments', () => {
@@ -129,6 +143,21 @@ describe('module compiler standard arguments', () => {
     it('defaults to C++20 (modules require C++20 or later)', () => {
         strictEqual(getEdgStandardArgs(undefined).join(" "), "--c++20");
         strictEqual(getEdgStandardArgs("c++17").join(" "), "--c++20");
+    });
+});
+
+describe('module compiler argument extraction', () => {
+    it('extracts include directories in all spellings', () => {
+        strictEqual(
+            JSON.stringify(extractIncludeDirs(["--include_directory", "a", "--sys_include=b", "-Ic", "-I", "d"])),
+            JSON.stringify(["a", "b", "c", "d"]));
+    });
+
+    it('extracts forced include files', () => {
+        strictEqual(
+            JSON.stringify(extractPreincludeFiles(["--preinclude", "a.h", "--preinclude_macros=b.h"])),
+            JSON.stringify(["a.h", "b.h"]));
+        strictEqual(JSON.stringify(extractPreincludeFiles(["--include_directory", "a"])), JSON.stringify([]));
     });
 });
 
@@ -236,9 +265,9 @@ describe('module file regeneration check', () => {
         // The conservative unresolved-dependency regeneration applies once per
         // run: for a unit already compiled in the run, only actual dependency
         // changes (files newer than the module interface file) invalidate.
-        strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, false), false);
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { unresolvedDependenciesAreStale: false }), false);
         // With the conservative default, unresolved dependencies regenerate.
-        strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, true), true);
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { unresolvedDependenciesAreStale: true }), true);
     });
 
     it('does not resolve angle includes through the source directory', async () => {
@@ -255,7 +284,7 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
         // With the header on the include path, it is tracked and the unit is
         // up to date.
-        strictEqual(await moduleFileNeedsRegeneration(source, dir, [dir]), false);
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { includeDirs: [dir] }), false);
     });
 
     it('resolves relative include directories against the target directory', async () => {
@@ -274,12 +303,12 @@ describe('module file regeneration check', () => {
         // The relative include directory "inc" is resolved against the
         // target directory (the working directory the compiler is invoked
         // with), not against the extension host's working directory.
-        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, ["inc"]), false);
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, { includeDirs: ["inc"] }), false);
         // A header change through the relative include directory makes the
         // unit stale.
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(header, "#define VALUE 2\n");
-        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, ["inc"]), true);
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, { includeDirs: ["inc"] }), true);
     });
 
     it('skips includes inside inactive preprocessor regions', async () => {
@@ -322,6 +351,85 @@ describe('module file regeneration check', () => {
         const dependencies: string[] = await collectTrackedDependencies([source], dir);
         strictEqual(dependencies.length, 1);
         strictEqual(dependencies[0], path.join(dir, "missing.h"));
+    });
+
+    it('tracks imports with whitespace between the module name\'s tokens', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "app.cppm");
+        const dependencyModuleFile: string = path.join(dir, "math-parts.eifc");
+        const moduleFile: string = path.join(dir, "app.eifc");
+        fs.writeFileSync(source, "export module app;\nimport math : parts;\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        // The partition import with whitespace normalizes to the
+        // "math-parts" module interface file.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(dependencyModuleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('tracks forced include files as dependencies', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const forcedHeader: string = path.join(dir, "forced.h");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(forcedHeader, "#define VALUE 1\n");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        // The forced include file is a compilation input: a change makes
+        // the unit stale even though the source does not include it.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { preincludeFiles: [forcedHeader] }), false);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(forcedHeader, "#define VALUE 2\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { preincludeFiles: [forcedHeader] }), true);
+    });
+
+    it('does not treat comment delimiters inside string literals as comments', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const header: string = path.join(dir, "values.h");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        // The "/*" and "*/" inside the strings must not open and close a
+        // block comment that swallows the #include in between.
+        fs.writeFileSync(source, "export module math;\nconst char* a = \"/*\";\n#include \"values.h\"\nconst char* b = \"*/\";\n");
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define VALUE 2\n");
+        // The header is tracked: its change makes the unit stale.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('regenerates when the resolved dependency identities change', async () => {
+        const srcDir: string = path.join(makeTempDir(), "src");
+        const targetDir: string = path.join(makeTempDir(), "out");
+        const preferredDir: string = path.join(targetDir, "preferred");
+        const fallbackDir: string = path.join(targetDir, "fallback");
+        fs.mkdirSync(srcDir);
+        fs.mkdirSync(preferredDir, { recursive: true });
+        fs.mkdirSync(fallbackDir, { recursive: true });
+        const source: string = path.join(srcDir, "math.cppm");
+        const preferredHeader: string = path.join(preferredDir, "values.h");
+        const fallbackHeader: string = path.join(fallbackDir, "values.h");
+        const moduleFile: string = path.join(targetDir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include <values.h>\n");
+        fs.writeFileSync(preferredHeader, "#define VALUE 1\n");
+        fs.writeFileSync(fallbackHeader, "#define VALUE 0\n");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        const includeDirs: string[] = [preferredDir, fallbackDir];
+        const options = { includeDirs, previousDependencies: [preferredHeader] };
+        // The include currently resolves to the preferred header, which is
+        // older than the module interface file: the unit is up to date.
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, options), false);
+        // The preferred header is deleted: the include now resolves to the
+        // (older) fallback header. The resolved identity changed, so the
+        // unit must be regenerated despite the fallback's old timestamp.
+        fs.unlinkSync(preferredHeader);
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, options), true);
+        // Without the previous resolution recorded, the same state looks
+        // fresh (the fallback is older than the module interface file).
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, { includeDirs }), false);
     });
 
     it('regenerates when the module name cannot be determined', async () => {
@@ -384,10 +492,11 @@ describe('module file generation configuration invalidation', () => {
         // (fake). Because the file was regenerated by this extension (the
         // mtime is recent), it IS claimed in the metadata.
         strictEqual(result.generated.length, 1);
-        // Verify the metadata records the file as owned (it was compiled).
+        // Verify the metadata records the file as owned (it was compiled),
+        // with the source that produced it.
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
-        const metadata: { generatedFiles: string[] } = JSON.parse(metadataContent);
-        strictEqual(metadata.generatedFiles.includes("user.eifc"), true);
+        const metadata: { generatedFiles: Record<string, string> } = JSON.parse(metadataContent);
+        strictEqual(metadata.generatedFiles["user.eifc"], source);
     });
 
     it('treats a later-pass failure as a failure even if the first pass succeeded', async () => {
@@ -506,7 +615,7 @@ describe('module file generation configuration invalidation', () => {
             compilerPath: compiler,
             extraArgs: [],
             cppStandard: undefined,
-            generatedFiles: [],
+            generatedFiles: {},
             failedSources: [source]
         }));
 
@@ -639,5 +748,99 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.failed.length, 0);
         strictEqual(result.generated.length, 1);
         strictEqual(fs.readFileSync(source, "utf8").includes("saved during compilation"), true);
+    });
+
+    it('preserves the outputs of another workspace sharing the search directory', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // An interface source of ANOTHER workspace (its module interface
+        // file is in the shared directory and recorded in the metadata with
+        // its owning source).
+        const otherSource: string = path.join(dir, "other.cppm");
+        fs.writeFileSync(otherSource, "export module other;\n");
+        fs.writeFileSync(path.join(dir, "other.eifc"), "other workspace");
+        fs.writeFileSync(path.join(dir, ".cpptools-module-generation.json"), JSON.stringify({
+            compilerPath: compiler,
+            extraArgs: [],
+            cppStandard: undefined,
+            generatedFiles: { "other.eifc": otherSource },
+            resolvedDependencies: { [otherSource]: [] }
+        }));
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The other workspace's output is preserved (its source still
+        // exists), even though it is not among this run's units.
+        strictEqual(fs.existsSync(path.join(dir, "other.eifc")), true);
+        strictEqual(result.removed.length, 0);
+        strictEqual(result.generated.length, 1);
+        // The metadata still records the other workspace's output as owned.
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { generatedFiles: Record<string, string> } = JSON.parse(metadataContent);
+        strictEqual(metadata.generatedFiles["other.eifc"], otherSource);
+    });
+
+    it('removes owned outputs whose sources were deleted or renamed', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A previous run generated math.eifc (source exists) and
+        // deleted.eifc (its source is gone) and renamed.eifc (its source
+        // exists but now declares another module).
+        const deletedSource: string = path.join(dir, "deleted.cppm");
+        const renamedSource: string = path.join(dir, "renamed.cppm");
+        fs.writeFileSync(renamedSource, "export module renamed_new;\n");
+        fs.writeFileSync(path.join(dir, "deleted.eifc"), "orphan");
+        fs.writeFileSync(path.join(dir, "renamed.eifc"), "orphan");
+        fs.writeFileSync(path.join(dir, ".cpptools-module-generation.json"), JSON.stringify({
+            compilerPath: compiler,
+            extraArgs: [],
+            cppStandard: undefined,
+            generatedFiles: {
+                "math.eifc": source,
+                "deleted.eifc": deletedSource,
+                "renamed.eifc": renamedSource
+            }
+        }));
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source, renamedSource], dir, () => {});
+        // The deleted source's output is removed.
+        strictEqual(fs.existsSync(path.join(dir, "deleted.eifc")), false);
+        // The renamed module's old output is removed (the source is one of
+        // this workspace's units but no longer produces that module).
+        strictEqual(fs.existsSync(path.join(dir, "renamed.eifc")), false);
+        strictEqual(result.removed.length, 2);
+        // The current module's output is regenerated.
+        strictEqual(result.generated.includes(source), true);
+    });
+
+    it('launches a cmd compiler under a path containing spaces', async () => {
+        // Windows "copy"-style launch path: the whole test only means
+        // something on Windows, where .cmd scripts go through cmd.exe.
+        if (process.platform !== "win32") {
+            return;
+        }
+        const dir: string = path.join(makeTempDir(), "tools with spaces");
+        fs.mkdirSync(dir);
+        const source: string = path.join(makeTempDir(), "math.cppm");
+        const targetDir: string = makeTempDir();
+        fs.writeFileSync(source, "export module math;\n");
+        const scriptPath: string = path.join(dir, "fakeCompiler.cmd");
+        fs.writeFileSync(scriptPath, `@echo off\r\necho fake > "%CD%\\math.eifc"\r\nexit /b 0\r\n`);
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], targetDir, () => {});
+        // The compiler under the path with spaces launched and produced the
+        // expected module interface file.
+        strictEqual(result.failed.length, 0);
+        strictEqual(result.generated.length, 1);
+        strictEqual(fs.existsSync(path.join(targetDir, "math.eifc")), true);
     });
 });

@@ -54,16 +54,81 @@ export function isModuleInterfaceFileName(filePath: string): boolean {
 }
 
 /**
- * Strip C++ line and block comments from the given source text so that
- * lexical scanning (e.g. for module declarations or #include directives)
- * does not match inside comments.
+ * Strip C++ comments from the given source text so that lexical scanning
+ * (e.g. for module declarations or #include directives) does not match
+ * inside them. The scanning is literal-aware: comment delimiters inside
+ * string, character, and raw string literals do not start or end comments
+ * (e.g. a "/*" inside a string), and comments cannot contain the closing
+ * quote of a literal. Comments are blanked out, preserving line breaks so
+ * line-anchored patterns still see the original structure.
  */
 function stripComments(source: string): string {
-    // Remove block comments (non-greedy to avoid spanning the whole file).
-    let result: string = source.replace(/\/\*[\s\S]*?\*\//g, " ");
-    // Remove line comments (but not inside string literals -- a simple
-    // approximation that handles the common cases).
-    result = result.replace(/\/\/[^\n]*/g, " ");
+    let result: string = "";
+    let i: number = 0;
+    const n: number = source.length;
+    while (i < n) {
+        const c: string = source[i];
+        // Raw string literals: R"delim( ... )delim". The prefix (encoding
+        // prefixes, e.g. u8R") is copied as plain code before R.
+        if ((c === "R" || c === "r") && i + 1 < n && source[i + 1] === '"') {
+            const delimiterStart: number = i + 2;
+            const openParen: number = source.indexOf("(", delimiterStart);
+            if (openParen !== -1) {
+                const delimiter: string = source.substring(delimiterStart, openParen);
+                if (/^[^ ()\\\t\v\f\n\r]{0,16}$/.test(delimiter)) {
+                    const closing: string = `)${delimiter}"`;
+                    const closeIndex: number = source.indexOf(closing, openParen + 1);
+                    const end: number = closeIndex === -1 ? n : closeIndex + closing.length;
+                    result += source.substring(i, end);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if (c === "'" && i > 0 && /[0-9A-Za-z_]/.test(source[i - 1])) {
+            // A digit separator (C++14, e.g. 1'000), not a character
+            // literal: it cannot start a literal.
+            result += c;
+            ++i;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            // Ordinary string or character literal: consume it verbatim,
+            // including escape sequences, until the matching unescaped
+            // quote, the end of the line, or the end of the file.
+            const quote: string = c;
+            let j: number = i + 1;
+            while (j < n && source[j] !== quote && source[j] !== "\n") {
+                j += source[j] === "\\" ? 2 : 1;
+            }
+            const end: number = Math.min(j + 1, n);
+            result += source.substring(i, end);
+            i = end;
+            continue;
+        }
+        if (c === "/" && i + 1 < n) {
+            if (source[i + 1] === "/") {
+                // Line comment: blank it out, preserving the line break.
+                let j: number = i;
+                while (j < n && source[j] !== "\n") {
+                    ++j;
+                }
+                result += " ".repeat(j - i);
+                i = j;
+                continue;
+            }
+            if (source[i + 1] === "*") {
+                // Block comment: blank it out, preserving line breaks.
+                let j: number = source.indexOf("*/", i + 2);
+                j = j === -1 ? n : j + 2;
+                result += source.substring(i, j).replace(/[^\n]/g, " ");
+                i = j;
+                continue;
+            }
+        }
+        result += c;
+        ++i;
+    }
     return result;
 }
 
@@ -150,18 +215,36 @@ function stripInactivePreprocessorRegions(source: string): string {
 }
 
 /**
+ * The pattern of a module name: an identifier, optionally followed by more
+ * identifiers separated by "." or ":" (module partitions). Whitespace
+ * around the separators is allowed ("export module math : parts;" and
+ * "import std . io;" are valid) and is removed when the name is
+ * normalized.
+ */
+const moduleNamePattern: string = "[A-Za-z0-9_][A-Za-z0-9_]*(?:\\s*[.:]\\s*[A-Za-z0-9_][A-Za-z0-9_]*)*";
+
+/**
+ * Normalize a module name: whitespace between the name's tokens (around
+ * the "." and ":" separators) is removed.
+ */
+function normalizeModuleName(name: string): string {
+    return name.replace(/\s*([.:])\s*/g, "$1");
+}
+
+/**
  * The name of the module declared by the given module interface source, e.g.
  * "math" for "export module math;". Comments, string literals, and inactive
  * preprocessor regions are excluded so that decoy declarations inside them
  * do not shadow the real declaration (a decoy would make the output
  * verification expect the decoy's module file and reject a successful
- * compilation of the actual module).
- * Returns undefined when no module declaration is found.
+ * compilation of the actual module). Whitespace around the name's "."
+ * and ":" separators is allowed ("export module math : parts;") and
+ * removed. Returns undefined when no module declaration is found.
  */
 export function parseModuleName(source: string): string | undefined {
     const code: string = stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source)));
-    const match: RegExpMatchArray | null = code.match(/export\s+module\s+([A-Za-z0-9_][A-Za-z0-9_.:]*)\s*;/);
-    return match ? match[1] : undefined;
+    const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`));
+    return match ? normalizeModuleName(match[1]) : undefined;
 }
 
 /**
@@ -204,37 +287,70 @@ export function getEdgStandardArgs(cppStandard: string | undefined): string[] {
 
 /**
  * Extract the include directories from front-end-compatible compiler
- * arguments (e.g. "--include_directory <dir>" and "--sys_include <dir>").
+ * arguments: "--include_directory <dir>", "--sys_include <dir>", and the
+ * short "-I<dir>" spelling (both the attached "-Idir" and the separate
+ * "-I dir" forms).
  */
 export function extractIncludeDirs(extraArgs: string[]): string[] {
     const dirs: string[] = [];
     for (let i = 0; i < extraArgs.length; ++i) {
         const arg: string = extraArgs[i];
-        if ((arg === "--include_directory" || arg === "--sys_include") && i + 1 < extraArgs.length) {
+        if ((arg === "--include_directory" || arg === "--sys_include" || arg === "-I") && i + 1 < extraArgs.length) {
             dirs.push(extraArgs[i + 1]);
         } else if (arg.startsWith("--include_directory=") || arg.startsWith("--sys_include=")) {
             dirs.push(arg.substring(arg.indexOf("=") + 1));
+        } else if (arg.startsWith("-I") && arg.length > 2) {
+            dirs.push(arg.substring(2));
         }
     }
     return dirs;
 }
 
 /**
+ * Extract the forced include files from front-end-compatible compiler
+ * arguments: "--preinclude <file>" and "--preinclude_macros <file>" (and
+ * their "--preinclude=<file>" forms). These files are inputs of every
+ * compilation.
+ */
+export function extractPreincludeFiles(extraArgs: string[]): string[] {
+    const files: string[] = [];
+    for (let i = 0; i < extraArgs.length; ++i) {
+        const arg: string = extraArgs[i];
+        if ((arg === "--preinclude" || arg === "--preinclude_macros") && i + 1 < extraArgs.length) {
+            files.push(extraArgs[i + 1]);
+        } else if (arg.startsWith("--preinclude=") || arg.startsWith("--preinclude_macros=")) {
+            files.push(arg.substring(arg.indexOf("=") + 1));
+        }
+    }
+    return files;
+}
+
+/** Options controlling the dependency scan of module interface units. */
+export interface ModuleDependencyScanOptions {
+    /** Include directories, from "--include_directory", "--sys_include", and "-I" compiler arguments. */
+    includeDirs?: string[];
+    /** Forced include files, from "--preinclude" and "--preinclude_macros" compiler arguments. */
+    preincludeFiles?: string[];
+}
+
+/**
  * The local dependency files whose changes make the module interface files
  * of the given units stale (see collectLocalDependencies): the resolved,
- * recursively included headers, plus the candidate paths of unresolved
- * includes (so that a header (re)appearing there triggers a regeneration,
- * e.g. a tracked header that was deleted and restored). Imported module
- * interface files are not reported (they are generated outputs, not
- * inputs). Callers use this to watch dependencies that their workspace
- * watcher does not cover (e.g. headers resolved through include
- * directories outside the workspace, or files with extensions the
- * workspace watcher does not watch).
+ * recursively included headers and forced include files, plus the watched
+ * candidate paths (the higher-priority candidates of resolved includes and
+ * the candidates of unresolved includes, so that a header (re)appearing
+ * there triggers a regeneration -- e.g. a deleted and restored preferred
+ * header). Imported module interface files are not reported (they are
+ * generated outputs, not inputs). Callers use this to watch dependencies
+ * that their workspace watcher does not cover (e.g. headers resolved
+ * through include directories outside the workspace, or files with
+ * extensions the workspace watcher does not watch).
  */
-export async function collectTrackedDependencies(interfaceFilePaths: string[], targetDir: string, includeDirs?: string[]): Promise<string[]> {
+export async function collectTrackedDependencies(interfaceFilePaths: string[], targetDir: string, scanOptions?: ModuleDependencyScanOptions): Promise<string[]> {
     const dependencies: Set<string> = new Set<string>();
     for (const interfaceFilePath of interfaceFilePaths) {
-        const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, includeDirs ?? []);
+        const scan: LocalDependencyScan = await collectLocalDependencies(
+            interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? []);
         for (const dependency of scan.dependencies) {
             if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === targetDir) {
                 // An imported module interface file: a generated output of
@@ -243,7 +359,7 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
             }
             dependencies.add(dependency);
         }
-        for (const candidate of scan.unresolvedCandidates) {
+        for (const candidate of scan.watchedCandidates) {
             dependencies.add(candidate);
         }
     }
@@ -267,19 +383,20 @@ interface InputRevision {
  * its result afterwards, and the output's fresh timestamp would otherwise
  * mask the change.
  */
-async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, includeDirs: string[]): Promise<InputRevision[]> {
+async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions): Promise<InputRevision[]> {
     const mtimeOf: (filePath: string) => Promise<number> = async (filePath): Promise<number> => {
         const stat: fs.Stats | undefined = await fs.promises.stat(filePath).catch(() => undefined);
         return stat === undefined ? -1 : stat.mtimeMs;
     };
     const revisions: InputRevision[] = [{ path: interfaceFilePath, mtimeMs: await mtimeOf(interfaceFilePath) }];
-    const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, includeDirs);
+    const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? []);
     for (const dependency of scan.dependencies) {
         revisions.push({ path: dependency, mtimeMs: await mtimeOf(dependency) });
     }
-    for (const candidate of scan.unresolvedCandidates) {
-        // The candidates of unresolved includes do not exist at snapshot
-        // time (resolution requires existence): mtime -1.
+    for (const candidate of scan.watchedCandidates) {
+        // The watched candidates do not exist at snapshot time (a resolved
+        // include's higher-priority candidates and unresolved includes'
+        // candidates): mtime -1.
         revisions.push({ path: candidate, mtimeMs: -1 });
     }
     return revisions;
@@ -448,11 +565,13 @@ interface LocalDependencyScan {
      */
     unresolvedIncludes: string[];
     /**
-     * The candidate paths of the unresolved includes (where they would
-     * resolve if they existed). Watching them lets a (re)appearing header
-     * trigger a regeneration.
+     * The candidate paths to watch for includes: the unresolved includes'
+     * candidates (where they would resolve if they existed), plus the
+     * higher-priority candidates of resolved includes (a file appearing
+     * there changes which file the include resolves to, e.g. a restored
+     * preferred header). These paths never exist at scan time.
      */
-    unresolvedCandidates: string[];
+    watchedCandidates: string[];
 }
 
 /**
@@ -460,19 +579,20 @@ interface LocalDependencyScan {
  * affect its module interface file: the headers it includes (the quoted
  * form resolved relative to the including file first, then the configured
  * include directories; the angle-bracket form resolved only through the
- * include directories, per the include search order of the compiler), and
- * the module interface files of the modules it imports. Relative include
- * directories are resolved against targetDir, the working directory the
- * compiler is invoked with. Only files that exist are reported; includes
- * inside inactive preprocessor regions are not tracked, macro includes
+ * include directories, per the include search order of the compiler), the
+ * forced include files ("--preinclude"), and the module interface files of
+ * the modules it imports. Relative include directories and forced include
+ * files are resolved against targetDir, the working directory the compiler
+ * is invoked with. Only files that exist are reported; includes inside
+ * inactive preprocessor regions are not tracked, macro includes
  * ("#include API_HEADER") are conservatively reported as unresolved (their
  * actual dependencies are unknown), and dependencies that cannot be
  * resolved are conservatively handled by the staleness check.
  */
-async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[]): Promise<LocalDependencyScan> {
+async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[], preincludeFiles: string[]): Promise<LocalDependencyScan> {
     const dependencies: string[] = [];
     const unresolvedIncludes: string[] = [];
-    const unresolvedCandidates: string[] = [];
+    const watchedCandidates: string[] = [];
     const visited: Set<string> = new Set<string>();
     const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
     const owningModule: string | undefined = parseModuleName(thisSource);
@@ -520,9 +640,14 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             const quoted: boolean = match[1] === '"';
             const includeName: string = match[2];
             const candidates: string[] = includeCandidates(includeName, quoted, path.dirname(filePath));
-            const resolved: string | undefined = candidates.find(candidate => fs.existsSync(candidate));
-            if (resolved) {
+            const resolvedIndex: number = candidates.findIndex(candidate => fs.existsSync(candidate));
+            if (resolvedIndex !== -1) {
+                const resolved: string = candidates[resolvedIndex];
                 dependencies.push(resolved);
+                // The higher-priority candidates (before the resolved one)
+                // are tracked for watching: a file appearing there changes
+                // which file this include resolves to.
+                watchedCandidates.push(...candidates.slice(0, resolvedIndex));
                 await scanFile(resolved, depth + 1);
             } else {
                 // The include could not be resolved: track it so the
@@ -530,7 +655,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
                 // the candidate paths so a header appearing there triggers
                 // a regeneration.
                 unresolvedIncludes.push(includeName);
-                unresolvedCandidates.push(...candidates);
+                watchedCandidates.push(...candidates);
             }
         }
         // Nonliteral includes ("#include API_HEADER"): the macro's expansion
@@ -540,10 +665,11 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         for (const match of commentFree.matchAll(/^\s*#\s*include\s+([^\s<"]\S*)/gm)) {
             unresolvedIncludes.push(match[1]);
         }
-        // Imports of other module units ("import x;", "import :p;", and their
-        // "export import" forms).
-        for (const match of commentFree.matchAll(/^\s*(?:export\s+)?import\s+([A-Za-z0-9_][A-Za-z0-9_.:]*|:[A-Za-z0-9_.]+)\s*;/gm)) {
-            let name: string = match[1];
+        // Imports of other module units ("import x;", "import :p;", and
+        // their "export import" forms). Whitespace between the name's
+        // tokens (around "." and ":") is allowed and normalized.
+        for (const match of commentFree.matchAll(new RegExp(`^\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*;`, "gm"))) {
+            let name: string = normalizeModuleName(match[1]);
             if (name.startsWith(':')) {
                 // A partition import: relative to the module of the importing unit.
                 if (!owningModulePrimary) {
@@ -560,7 +686,38 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     };
 
     await scanFile(sourcePath, 0);
-    return { dependencies, unresolvedIncludes, unresolvedCandidates };
+    // Forced include files ("--preinclude"/"--preinclude_macros") are inputs
+    // of every compilation: track them like included headers, scanning
+    // their includes transitively. A missing forced include file is a
+    // candidate (its creation changes the compilation; the compilation
+    // itself fails while it is missing).
+    for (const preincludeFile of preincludeFiles) {
+        const resolved: string = path.resolve(targetDir, preincludeFile);
+        if (fs.existsSync(resolved)) {
+            dependencies.push(resolved);
+            await scanFile(resolved, 0);
+        } else {
+            watchedCandidates.push(resolved);
+        }
+    }
+    return { dependencies, unresolvedIncludes, watchedCandidates };
+}
+
+/** Options controlling the staleness check of a module interface file. */
+export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions {
+    /**
+     * Whether unresolved dependencies conservatively make the unit stale
+     * (the default; see moduleFileNeedsRegeneration).
+     */
+    unresolvedDependenciesAreStale?: boolean;
+    /**
+     * The resolved dependencies recorded at the last generation. A change
+     * in the resolved identities -- e.g. a preferred header was deleted and
+     * the include now resolves to an older fallback file, or a new module's
+     * interface file appeared -- makes the unit stale even when every
+     * currently resolved file is older than its module interface file.
+     */
+    previousDependencies?: string[];
 }
 
 /**
@@ -568,10 +725,10 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
  * is missing or older than the source or any of its dependencies and
  * therefore needs to be (re)generated into targetDir. Returns true when the
  * module name cannot be determined from the source, so the compiler gets the
- * final say. includeDirs are the configured include directories (from the
- * module compiler arguments) used to resolve includes; an include that
- * cannot be resolved through the source directory or the include
- * directories conservatively triggers regeneration.
+ * final say. The scan options provide the include directories and forced
+ * include files (from the module compiler arguments) used to resolve
+ * dependencies; an include that cannot be resolved through the source
+ * directory or the include directories conservatively triggers regeneration.
  *
  * unresolvedDependenciesAreStale (default true) controls how dependencies
  * whose freshness cannot be established are handled: an include that cannot
@@ -585,9 +742,8 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
  * with an include inside `#if 0` (which is scanned, not preprocessed) would
  * be recompiled in every pass of every run.
  */
-export async function moduleFileNeedsRegeneration(interfaceFilePath: string, targetDir: string, includeDirs?: string[],
-    unresolvedDependenciesAreStale?: boolean): Promise<boolean> {
-    const treatUnresolvedAsStale: boolean = unresolvedDependenciesAreStale ?? true;
+export async function moduleFileNeedsRegeneration(interfaceFilePath: string, targetDir: string, options?: ModuleFileStalenessOptions): Promise<boolean> {
+    const treatUnresolvedAsStale: boolean = options?.unresolvedDependenciesAreStale ?? true;
     let source: string;
     try {
         source = await fs.promises.readFile(interfaceFilePath, "utf8");
@@ -607,13 +763,26 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
         if (moduleFileStat.mtimeMs < sourceStat.mtimeMs) {
             return true;
         }
-        const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, includeDirs ?? []);
+        const scan: LocalDependencyScan = await collectLocalDependencies(
+            interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? []);
         if (scan.unresolvedIncludes.length > 0 && treatUnresolvedAsStale) {
             // An include could not be resolved through the source directory
             // or the configured include directories (or it is a macro
             // include whose expansion is unknown): the freshness cannot be
             // established, so conservatively regenerate.
             return true;
+        }
+        if (options?.previousDependencies !== undefined) {
+            // The resolved dependency identities changed since the last
+            // generation (e.g. a preferred header was deleted and the
+            // include now resolves to a fallback, or an imported module
+            // interface file appeared): the output reflects a different
+            // input set than the current one.
+            const current: string[] = [...scan.dependencies].sort();
+            const previous: string[] = [...options.previousDependencies].sort();
+            if (current.join("\0") !== previous.join("\0")) {
+                return true;
+            }
         }
         for (const dependency of scan.dependencies) {
             const dependencyStat: fs.Stats | undefined = await fs.promises.stat(dependency).catch(() => undefined);
@@ -677,8 +846,15 @@ interface ModuleGenerationMetadata {
     extraArgs: string[];
     /** The C++ standard used for the last generation. */
     cppStandard: string | undefined;
-    /** The module interface files that were generated. */
-    generatedFiles: string[];
+    /**
+     * The module interface files generated by this extension, mapped to the
+     * interface source that produced each. An output is removed by orphan
+     * cleanup only when its recorded source no longer exists, or when the
+     * source is one of this workspace's units and no longer produces that
+     * module -- outputs of another workspace sharing the directory are
+     * preserved.
+     */
+    generatedFiles: Record<string, string>;
     /**
      * The interface sources whose compilation failed in the last
      * generation (empty or absent when the last generation fully
@@ -687,6 +863,12 @@ interface ModuleGenerationMetadata {
      * compilation can leave a partial file behind.
      */
     failedSources?: string[];
+    /**
+     * The resolved dependencies of each interface source at the last
+     * generation (the resolved-identity check: a change in which files the
+     * includes resolve to makes the unit stale).
+     */
+    resolvedDependencies?: Record<string, string[]>;
 }
 
 /**
@@ -722,18 +904,31 @@ function configurationMatches(metadata: ModuleGenerationMetadata | undefined, op
 }
 
 /**
- * Remove the module interface files whose sources no longer exist. Only files
- * that were generated by this extension (tracked in the metadata) are removed;
- * module interface files supplied by the user are left in place.
+ * Remove the module interface files whose owning sources were actually
+ * removed. Only files that were generated by this extension (tracked in the
+ * metadata, with their owning source) are considered: an output is removed
+ * when its recorded source no longer exists, or when the source belongs to
+ * this workspace's interface units and no longer produces that module (the
+ * module was renamed or removed). Outputs of another workspace sharing the
+ * same directory are preserved (their sources still exist), as are module
+ * interface files supplied by the user (never tracked).
  */
-async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>,
+async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>, interfaceFilePaths: Set<string>,
     metadata: ModuleGenerationMetadata | undefined, log: (message: string) => void): Promise<string[]> {
     const removed: string[] = [];
     if (!metadata) {
         return removed;
     }
-    for (const generatedFile of metadata.generatedFiles) {
-        if (!currentModuleFileNames.has(generatedFile)) {
+    for (const [generatedFile, sourcePath] of Object.entries(metadata.generatedFiles)) {
+        let orphaned: boolean = false;
+        if (!fs.existsSync(sourcePath)) {
+            orphaned = true;
+        } else if (interfaceFilePaths.has(sourcePath) && !currentModuleFileNames.has(generatedFile)) {
+            // The source is one of this workspace's units but no longer
+            // produces this module.
+            orphaned = true;
+        }
+        if (orphaned) {
             const filePath: string = path.join(targetDir, generatedFile);
             try {
                 await fs.promises.unlink(filePath);
@@ -844,8 +1039,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         }
     }
 
-    // Remove module interface files whose sources no longer exist.
-    result.removed = await removeOrphanedModuleFiles(targetDir, currentModuleFileNames, metadata, log);
+    // Remove module interface files whose owning sources were actually
+    // removed (outputs of another workspace sharing the directory are
+    // preserved).
+    result.removed = await removeOrphanedModuleFiles(
+        targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, log);
 
     // When the configuration changed, all module interface files are stale.
     // The forced staleness only applies to units that have not yet been
@@ -857,7 +1055,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     }
 
     const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", ...options.extraArgs];
-    const includeDirs: string[] = extractIncludeDirs(options.extraArgs);
+    const scanOptions: ModuleDependencyScanOptions = {
+        includeDirs: extractIncludeDirs(options.extraArgs),
+        preincludeFiles: extractPreincludeFiles(options.extraArgs)
+    };
     const everCompiled: Set<string> = new Set<string>();
     const pending: Set<string> = new Set(interfaceFilePaths);
     const lastError: Map<string, string> = new Map<string, string>();
@@ -903,7 +1104,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 || inputsChanged.has(interfaceFilePath)
                 || (configChanged && !everCompiledThisRun)
                 || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
-                || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, includeDirs, !everCompiledThisRun);
+                || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
+                    ...scanOptions,
+                    unresolvedDependenciesAreStale: !everCompiledThisRun,
+                    // The resolved-identity check compares against the last
+                    // generation's resolutions; it applies to the initial
+                    // check (within the run, mtime changes cover changes).
+                    previousDependencies: everCompiledThisRun ? undefined : metadata?.resolvedDependencies?.[interfaceFilePath]
+                });
             if (!needsCompilation) {
                 pending.delete(interfaceFilePath);
                 if (!everCompiled.has(interfaceFilePath)) {
@@ -916,7 +1124,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // not reflect the current source, and the output's fresh
             // timestamp would otherwise mask the change (the staleness
             // check compares mtimes). The unit is retried in that case.
-            const inputSnapshot: InputRevision[] = await snapshotInputRevisions(interfaceFilePath, targetDir, includeDirs);
+            const inputSnapshot: InputRevision[] = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
             inputsChanged.delete(interfaceFilePath);
             const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
@@ -1020,12 +1228,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         // re-check completed: not a failure.
     }
 
-    // Determine the module interface files this extension owns, for the next
-    // run's orphan cleanup. The generatedFiles list contains only files that
-    // were either successfully compiled in this run or were previously owned
-    // (from the last metadata) and are still current -- user-supplied files
-    // that were never generated by this extension are not claimed.
-    const ownedFiles: Set<string> = new Set<string>();
+    // Determine the module interface files this extension owns (with their
+    // owning sources), for the next run's orphan cleanup. The generatedFiles
+    // map contains only files that were either successfully compiled in
+    // this run or were previously owned (from the last metadata) and are
+    // still current -- user-supplied files that were never generated by
+    // this extension are not claimed.
+    const ownedFiles: Record<string, string> = {};
     // Files from this run's successful compilations: only files that were
     // actually written by the compiler (mtime updated during this run) are
     // claimed -- a compilation that exits successfully without producing the
@@ -1037,7 +1246,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             try {
                 const stat: fs.Stats = await fs.promises.stat(moduleFile);
                 if (stat.mtimeMs >= compilationStartTime) {
-                    ownedFiles.add(`${moduleFileName}.eifc`);
+                    ownedFiles[`${moduleFileName}.eifc`] = interfaceFilePath;
                 }
             } catch {
                 // The file does not exist: the compilation did not produce
@@ -1045,18 +1254,34 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
         }
     }
-    // Files from the previous metadata that are still current (their source
-    // exists and the file was not regenerated in this run, meaning it was
-    // skipped as up to date or its compilation was not re-attempted).
+    // Files from the previous metadata that are still current: their owning
+    // source still exists, and the entry was not orphaned in this run (the
+    // source is not one of this workspace's units, or it still produces
+    // this module). This preserves the outputs of another workspace
+    // sharing the directory.
+    const interfaceFilePathSet: Set<string> = new Set<string>(interfaceFilePaths);
     if (metadata) {
-        for (const generatedFile of metadata.generatedFiles) {
-            if (currentModuleFileNames.has(generatedFile) && !ownedFiles.has(generatedFile)) {
-                const filePath: string = path.join(targetDir, generatedFile);
-                if (fs.existsSync(filePath)) {
-                    ownedFiles.add(generatedFile);
-                }
+        for (const [generatedFile, sourcePath] of Object.entries(metadata.generatedFiles)) {
+            if (generatedFile in ownedFiles) {
+                continue;
+            }
+            const filePath: string = path.join(targetDir, generatedFile);
+            if (!fs.existsSync(filePath) || !fs.existsSync(sourcePath)) {
+                continue;
+            }
+            if (!interfaceFilePathSet.has(sourcePath) || currentModuleFileNames.has(generatedFile)) {
+                ownedFiles[generatedFile] = sourcePath;
             }
         }
+    }
+    // Record each unit's resolved dependencies for the next run's
+    // resolved-identity check (a change in which files the includes resolve
+    // to makes the unit stale).
+    const resolvedDependencies: Record<string, string[]> = {};
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const scan: LocalDependencyScan = await collectLocalDependencies(
+            interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? []);
+        resolvedDependencies[interfaceFilePath] = scan.dependencies;
     }
     // Write the metadata for the next run's staleness, failure retry, and
     // orphan checks. The current configuration is always written: units
@@ -1065,16 +1290,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // compilation can leave a partial module interface file whose fresh
     // timestamp would otherwise make the unit look up to date), and the
     // units that did compile successfully reflect the current
-    // configuration. The generatedFiles list contains only files that were
-    // either successfully compiled in this run or were previously owned
-    // (from the last metadata) and are still current -- user-supplied files
-    // that were never generated by this extension are not claimed.
+    // configuration.
     const metadataToWrite: ModuleGenerationMetadata = {
         compilerPath: options.compilerPath,
         extraArgs: options.extraArgs,
         cppStandard: options.cppStandard,
-        generatedFiles: Array.from(ownedFiles),
-        failedSources: result.failed.map(failure => failure.file)
+        generatedFiles: ownedFiles,
+        failedSources: result.failed.map(failure => failure.file),
+        resolvedDependencies
     };
     await writeGenerationMetadata(targetDir, metadataToWrite);
     return result;
@@ -1133,9 +1356,17 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string)
         let child: ChildProcess;
         const isCmdScript: boolean = process.platform === "win32" && /\.(cmd|bat)$/i.test(compilerPath);
         if (isCmdScript) {
-            // cmd scripts cannot be spawned directly on Windows.
+            // cmd scripts cannot be spawned directly on Windows. The
+            // command is already cmd.exe-quoted (quoteForCmd), so it is
+            // passed VERBATIM -- Node's Windows argument quoting would
+            // backslash-escape the quotes, which cmd.exe does not
+            // understand (a compiler path containing spaces, e.g.
+            // "C:\Program Files\tools\compiler.cmd", would fail to launch).
+            // With /s, cmd.exe strips the outermost quotes of the string
+            // after /c and executes the rest verbatim.
             const command: string = [compilerPath, ...args].map(quoteForCmd).join(" ");
-            child = spawn(process.env.comspec ?? "cmd.exe", ["/d", "/s", "/c", command], { cwd });
+            child = spawn(process.env.comspec ?? "cmd.exe", ["/d", "/s", "/c", `"${command}"`],
+                { cwd, windowsVerbatimArguments: true });
         } else {
             // On non-Windows platforms the compiler runs in its own process
             // group so that a timeout can kill the whole tree.
