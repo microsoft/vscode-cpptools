@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -2953,7 +2953,17 @@ export class DefaultClient implements Client {
             // which may be restarting, so it stays OUTSIDE the chain: it does
             // not block the next queued generation.
             this.generateModuleInterfaceFilesOnChain()
-                .then((generatedCount: number) => this.refreshIntelliSenseAfterModuleFileGeneration(this.moduleFileGeneration, generatedCount))
+                .then((generationResult: ModuleFileGenerationResult) => {
+                    if (generationResult.lockContended === true) {
+                        // Another extension host process owned the target
+                        // directory (the lock wait timed out or the lock was
+                        // taken over): retry the generation later instead of
+                        // dropping it for the rest of the session.
+                        setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
+                    }
+                    return this.refreshIntelliSenseAfterModuleFileGeneration(
+                        this.moduleFileGeneration, generationResult.generated.length + generationResult.removed.length);
+                })
                 .catch(logAndReturn.undefined);
         }, 2000);
     }
@@ -2968,17 +2978,17 @@ export class DefaultClient implements Client {
      * the other run just wrote). The chain is never rejected, so a failed
      * run cannot block the queued ones.
      */
-    private generateModuleInterfaceFilesOnChain(): Promise<number> {
-        const run: Promise<number> = DefaultClient.moduleFileGenerationChain
+    private generateModuleInterfaceFilesOnChain(): Promise<ModuleFileGenerationResult> {
+        const run: Promise<ModuleFileGenerationResult> = DefaultClient.moduleFileGenerationChain
             .then(() => this.generateModuleInterfaceFiles());
         DefaultClient.moduleFileGenerationChain = run.then(() => undefined, () => undefined);
         return run;
     }
 
-    private async generateModuleInterfaceFiles(): Promise<number> {
+    private async generateModuleInterfaceFiles(): Promise<ModuleFileGenerationResult> {
         const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
         if (!generationSettings) {
-            return 0;
+            return { generated: [], skipped: [], failed: [], removed: [] };
         }
         // Use the active configuration's C++ standard when available (the
         // default setting is only a fallback for configurations without
@@ -2997,10 +3007,10 @@ export class DefaultClient implements Client {
             // workspace watcher does not cover, so their changes also
             // schedule a regeneration.
             await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
-            return result.generated.length + result.removed.length;
+            return result;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
-            return 0;
+            return { generated: [], skipped: [], failed: [], removed: [] };
         }
     }
 

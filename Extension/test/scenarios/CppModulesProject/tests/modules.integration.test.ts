@@ -40,6 +40,7 @@
 // place to add end-to-end module IntelliSense assertions.
 
 import * as assert from 'assert';
+import * as fs from 'node:fs';
 import { suite } from 'mocha';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -258,6 +259,36 @@ async function writeFakeModuleCompiler(): Promise<string> {
 // search path setting is only read when the language server is started (the
 // language server process is spawned on the first opened C++ file), so the
 // workspace settings file has to be in place before then.
+// Wait for the startup module interface file generation to complete and
+// become quiescent: the generation is asynchronous and debounced after
+// client initialization, so the suite must not start before the outputs
+// exist -- and a generation still in flight (or scheduled) could recreate
+// a file that a test deletes, falsely satisfying the regeneration test
+// without the watcher working. Quiescence is observed as the output file's
+// timestamp staying unchanged for longer than the generation debounce.
+async function awaitStartupGeneration(): Promise<void> {
+    const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+    const deadline: number = Date.now() + testHelpers.defaultTimeout;
+    while (Date.now() < deadline && !util.checkFileExistsSync(mathModuleFile)) {
+        await testHelpers.delay(500);
+    }
+    assert.ok(util.checkFileExistsSync(mathModuleFile), `expected generated module interface file: ${mathModuleFile}`);
+    let lastMtime: number = -1;
+    let stableSince: number = Date.now();
+    while (Date.now() < deadline) {
+        const mtime: number = fs.statSync(mathModuleFile).mtimeMs;
+        if (mtime !== lastMtime) {
+            lastMtime = mtime;
+            stableSince = Date.now();
+        }
+        if (Date.now() - stableSince > 3000) {
+            return;
+        }
+        await testHelpers.delay(500);
+    }
+    assert.fail(`startup module interface file generation did not become quiescent: ${mathModuleFile}`);
+}
+
 suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", function(): void {
     let cpptools: apit.CppToolsTestApi;
     const disposables: vscode.Disposable[] = [];
@@ -298,6 +329,11 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             version: 4
         },
         disposables);
+
+        // The configuration change above may re-schedule the generation
+        // (the effective C++ standard changed): await the startup
+        // generation's completion before any test runs.
+        await awaitStartupGeneration();
     });
 
     suiteTeardown(async function(): Promise<void> {
