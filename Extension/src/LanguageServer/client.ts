@@ -3192,14 +3192,17 @@ export class DefaultClient implements Client {
         if (!generationSettings || changedCount === 0) {
             return;
         }
-        // Explicitly restart IntelliSense for the open C++ documents of this
-        // workspace: re-sending unchanged configurations does not reliably
-        // re-parse an already-open document, so importers would keep their
-        // missing-module diagnostics and unresolved hovers after the module
-        // interface files appeared (or disappeared). Any open C++ document
-        // can import the changed modules, so all of them are restarted.
+        // Explicitly restart IntelliSense for the open C++ documents served
+        // by the language server: re-sending unchanged configurations does
+        // not reliably re-parse an already-open document, so importers
+        // would keep their missing-module diagnostics and unresolved hovers
+        // after the module interface files appeared (or disappeared). The
+        // module search directory belongs to the SHARED language server,
+        // so importers in any workspace folder (or a loose open file)
+        // consume the generated modules: every open C++ document is
+        // refreshed, not just the generating folder's.
         const documents: vscode.TextDocument[] = vscode.workspace.textDocuments.filter(
-            (document: vscode.TextDocument): boolean => util.isCpp(document) && this.isPathInWorkspace(document.uri.fsPath));
+            (document: vscode.TextDocument): boolean => util.isCpp(document));
         await Promise.all(documents.map((document: vscode.TextDocument) => this.restartIntelliSenseForFile(document)));
     }
 
