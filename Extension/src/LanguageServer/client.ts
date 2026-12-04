@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, generateModuleFiles, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -908,14 +908,26 @@ export class DefaultClient implements Client {
     // the generation configuration (set when a module interface compiler is
     // configured) and the watcher that triggers regeneration when a module
     // interface unit or a header changes. The generation chain is static
-    // (shared across all client instances) and serializes BOTH the startup
-    // generation and the watcher-triggered regenerations, so that generation
-    // runs from a restarting client cannot overlap with runs of the previous
-    // client (two generators must never write to the same directory
-    // concurrently).
+    // (shared across all client instances) and serializes the
+    // watcher-triggered regenerations and the runs of restarting clients,
+    // so two generators never write to the same directory concurrently
+    // (generation runs are additionally coordinated across processes with
+    // a lock in the target directory). The startup generation is scheduled
+    // after the client initializes (see init) instead of blocking the
+    // language server startup.
     private moduleFileGeneration?: ModuleFileGenerationSettings;
     private moduleFileWatcher?: vscode.FileSystemWatcher;
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
+    /** The effective C++ standard used by the last module file generation. */
+    private moduleFileGenerationStandard?: string;
+    /**
+     * Watchers for the tracked dependencies of the module interface units
+     * that the workspace module file watcher does not cover (e.g. headers
+     * resolved through include directories outside the workspace, or files
+     * with extensions the workspace watcher does not watch). Refreshed
+     * after each generation.
+     */
+    private moduleFileDependencyWatchers: Map<string, vscode.FileSystemWatcher> = new Map<string, vscode.FileSystemWatcher>();
     private static moduleFileGenerationChain: Promise<void> = Promise.resolve();
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
@@ -1398,6 +1410,19 @@ export class DefaultClient implements Client {
             this.innerConfiguration.CompileCommandsChanged((e) => this.onCompileCommandsChanged(e));
             this.disposables.push(this.innerConfiguration);
 
+            // The startup module interface file generation is scheduled here,
+            // after the client has started: it runs in the background
+            // (serialized on the generation chain), so the language server
+            // starts immediately and a slow generation cannot delay IntelliSense
+            // startup. The debounce also gives the configuration a moment to
+            // load, so the generation uses the selected configuration's C++
+            // standard rather than the default; a later standard change
+            // re-schedules the generation (see
+            // checkModuleFileGenerationStandard).
+            if (this.moduleFileGeneration) {
+                this.scheduleModuleFileRegeneration();
+            }
+
             // Ideally this would be set earlier, but the task provider expects it to also mean that `this.innerConfiguration` is set.
             this.languageClient.isStarted = true;
             clients.ActiveClient.updateActiveDocumentTextOptions();
@@ -1691,12 +1716,15 @@ export class DefaultClient implements Client {
                     cppStandard: settings.defaultCppStandard,
                     targetDir
                 };
-                // The startup generation is serialized with the
-                // watcher-triggered regenerations (also of restarting
-                // clients) through the shared generation chain: two
-                // generators must never write to the same directory
-                // concurrently.
-                await this.generateModuleInterfaceFilesOnChain();
+                // The generation itself is NOT run (or awaited) here: it is
+                // scheduled after the client initializes (see init), so the
+                // language server starts immediately (a hanging compiler
+                // wrapper cannot delay all IntelliSense startup) and the
+                // generation uses the loaded configuration's C++ standard
+                // (innerConfiguration is only assigned after startup). The
+                // server reads the module files lazily when a translation
+                // unit is parsed, and the generation completion refreshes
+                // the open documents.
                 moduleSearchPathEnv = { [moduleSearchPathEnvVar]: targetDir };
             }
         } else {
@@ -2952,18 +2980,117 @@ export class DefaultClient implements Client {
         }
         // Use the active configuration's C++ standard when available (the
         // default setting is only a fallback for configurations without
-        // their own standard).
+        // their own standard). Record it so configuration changes can
+        // detect a standard change and re-schedule the generation.
         const effectiveStandard: string | undefined = this.getEffectiveCppStandard() ?? generationSettings.cppStandard;
+        this.moduleFileGenerationStandard = effectiveStandard;
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
+            // Watch the tracked dependencies of the interface units that the
+            // workspace watcher does not cover, so their changes also
+            // schedule a regeneration.
+            await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
             return result.generated.length + result.removed.length;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
             return 0;
+        }
+    }
+
+    /**
+     * After a generation, watch the tracked dependencies of the module
+     * interface units that the workspace module file watcher does not cover:
+     * headers resolved through include directories outside the workspace, or
+     * files whose extensions the workspace watcher (module interface and
+     * header extensions) does not watch. Watchers for dependencies that are
+     * no longer tracked are disposed.
+     */
+    private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[]): Promise<void> {
+        if (!this.rootRealPath) {
+            return;
+        }
+        let dependencies: string[];
+        try {
+            const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
+            dependencies = await collectTrackedDependencies(interfaceFiles, generationSettings.targetDir, includeDirs);
+        } catch {
+            // The dependency scan failed: keep the current watchers.
+            return;
+        }
+        const wanted: Set<string> = new Set<string>();
+        for (const dependency of dependencies) {
+            if (!this.isModuleDependencyCoveredByWorkspaceWatcher(dependency)) {
+                wanted.add(dependency);
+            }
+        }
+        // Dispose the watchers of dependencies that are no longer tracked.
+        for (const [dependency, watcher] of this.moduleFileDependencyWatchers) {
+            if (!wanted.has(dependency)) {
+                watcher.dispose();
+                this.moduleFileDependencyWatchers.delete(dependency);
+            }
+        }
+        // Watch the newly tracked dependencies.
+        for (const dependency of wanted) {
+            if (this.moduleFileDependencyWatchers.has(dependency)) {
+                continue;
+            }
+            // A per-file watcher (the base is the dependency's directory, so
+            // directories outside the workspace are supported).
+            const watcher: vscode.FileSystemWatcher = vscode.workspace.createFileSystemWatcher(
+                new vscode.RelativePattern(vscode.Uri.file(path.dirname(dependency)), path.basename(dependency)),
+                false /* ignoreCreateEvents */,
+                false /* ignoreChangeEvents */,
+                false /* ignoreDeleteEvents */);
+            const scheduleRegeneration: () => void = () => this.scheduleModuleFileRegeneration();
+            watcher.onDidCreate(scheduleRegeneration);
+            watcher.onDidChange(scheduleRegeneration);
+            watcher.onDidDelete(scheduleRegeneration);
+            this.moduleFileDependencyWatchers.set(dependency, watcher);
+        }
+    }
+
+    /**
+     * Whether the workspace module file watcher already covers the given
+     * tracked dependency: it watches the module interface and header
+     * extensions under the workspace root.
+     */
+    private isModuleDependencyCoveredByWorkspaceWatcher(dependencyPath: string): boolean {
+        const watchedExtensions: string[] = [...moduleInterfaceExtensions, ...headerFileExtensions];
+        const extension: string = path.extname(dependencyPath).toLowerCase();
+        if (!watchedExtensions.some((watchedExtension: string) => watchedExtension.toLowerCase() === extension)) {
+            return false;
+        }
+        const dependencyRootPath: string = path.resolve(path.dirname(dependencyPath));
+        const rootRealPath: string = path.resolve(this.rootRealPath ?? "");
+        const separator: string = path.sep.toLowerCase();
+        return dependencyRootPath === rootRealPath
+            || dependencyRootPath.toLowerCase().startsWith(rootRealPath.toLowerCase() + separator);
+    }
+
+    /**
+     * The module interface file generation bakes the effective C++ standard
+     * of the selected configuration into the generated files. When the
+     * configuration (or its selection) changes and the effective standard
+     * differs from the one the last generation used, schedule another
+     * generation.
+     */
+    private checkModuleFileGenerationStandard(): void {
+        if (!this.moduleFileGeneration) {
+            return;
+        }
+        if (this.moduleFileGenerationStandard === undefined) {
+            // No generation has run yet: the startup generation is already
+            // scheduled (debounced) -- nothing to do.
+            return;
+        }
+        const effectiveStandard: string | undefined = this.getEffectiveCppStandard();
+        if (effectiveStandard !== this.moduleFileGenerationStandard) {
+            this.scheduleModuleFileRegeneration();
         }
     }
 
@@ -3552,6 +3679,10 @@ export class DefaultClient implements Client {
         if (!cppProperties.Configurations) {
             return;
         }
+        // The effective C++ standard of the module file generation may have
+        // changed with the configurations: re-schedule the generation when
+        // it did.
+        this.checkModuleFileGenerationStandard();
         const configurations: configs.Configuration[] = cppProperties.Configurations;
         const params: CppPropertiesParams = {
             configurations: [],
@@ -3639,6 +3770,9 @@ export class DefaultClient implements Client {
     }
 
     private async onSelectedConfigurationChanged(index: number): Promise<void> {
+        // The selected configuration's C++ standard feeds the module file
+        // generation: re-schedule the generation when it changed.
+        this.checkModuleFileGenerationStandard();
         const params: FolderSelectedSettingParams = {
             currentConfiguration: index,
             workspaceFolderUri: this.RootUri?.toString()
@@ -4553,6 +4687,9 @@ export class DefaultClient implements Client {
         this.moduleFileWatcher?.dispose();
         this.moduleFileWatcher = undefined;
         this.moduleFileGeneration = undefined;
+        this.moduleFileGenerationStandard = undefined;
+        this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
+        this.moduleFileDependencyWatchers.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());
         this.inactiveRegionsDecorations.clear();
         this.pendingTagParsingCalls.forEach(pendingCall => {

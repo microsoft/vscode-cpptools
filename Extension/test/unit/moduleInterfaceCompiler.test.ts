@@ -9,7 +9,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'mocha';
 import {
+    collectTrackedDependencies,
     generateModuleFiles,
+    generationLockTimeouts,
     getEdgStandardArgs,
     isModuleInterfaceFileName,
     moduleFileNeedsRegeneration,
@@ -82,6 +84,20 @@ describe('module name parsing', () => {
         strictEqual(parseModuleName("// export module example;\nexport module real;\n"), "real");
         strictEqual(parseModuleName("/* export module commented; */\nexport module actual;\n"), "actual");
         strictEqual(parseModuleName("// Example: export module example;\nexport module math;\n"), "math");
+    });
+
+    it('ignores module declarations inside string literals and inactive preprocessor regions', () => {
+        // A decoy declaration before the real one must not be picked up:
+        // the output verification would expect the decoy's module file and
+        // reject a successful compilation of the actual module.
+        strictEqual(parseModuleName("constexpr auto doc = \"export module decoy;\";\nexport module math;\n"), "math");
+        strictEqual(parseModuleName("#if 0\nexport module decoy;\n#endif\nexport module math;\n"), "math");
+        // The #else branch of "#if 0" is active.
+        strictEqual(parseModuleName("#if 0\nexport module inactive;\n#else\nexport module active;\n#endif\nexport module never;\n"), "active");
+        // Unknown conditions are conservatively active.
+        strictEqual(parseModuleName("#if UNDEFINED_MACRO\nexport module maybe;\n#endif\nexport module real;\n"), "maybe");
+        // Nested inactive regions.
+        strictEqual(parseModuleName("#if 0\n#if 1\nexport module inner;\n#endif\nexport module outer;\n#endif\nexport module real;\n"), "real");
     });
 });
 
@@ -195,6 +211,76 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, false), false);
         // With the conservative default, unresolved dependencies regenerate.
         strictEqual(await moduleFileNeedsRegeneration(source, dir, undefined, true), true);
+    });
+
+    it('does not resolve angle includes through the source directory', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const header: string = path.join(dir, "values.h");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include <values.h>\n");
+        // The header exists only next to the source: the compiler does not
+        // search there for angle includes, so it is unresolvable.
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+        // With the header on the include path, it is tracked and the unit is
+        // up to date.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, [dir]), false);
+    });
+
+    it('resolves relative include directories against the target directory', async () => {
+        const srcDir: string = path.join(makeTempDir(), "src");
+        const targetDir: string = path.join(makeTempDir(), "out");
+        fs.mkdirSync(srcDir);
+        fs.mkdirSync(path.join(targetDir, "inc"), { recursive: true });
+        const source: string = path.join(srcDir, "math.cppm");
+        const header: string = path.join(targetDir, "inc", "values.h");
+        const moduleFile: string = path.join(targetDir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n#include \"values.h\"\n");
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        // The module interface file is the newest file.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        // The relative include directory "inc" is resolved against the
+        // target directory (the working directory the compiler is invoked
+        // with), not against the extension host's working directory.
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, ["inc"]), false);
+        // A header change through the relative include directory makes the
+        // unit stale.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define VALUE 2\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, targetDir, ["inc"]), true);
+    });
+
+    it('skips includes inside inactive preprocessor regions', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        // The include inside `#if 0` is not tracked: the unit is up to date
+        // even though "values.h" does not exist.
+        fs.writeFileSync(source, "export module math;\n#if 0\n#include \"values.h\"\n#endif\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), false);
+    });
+
+    it('collects the tracked header dependencies of the interface units', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const header: string = path.join(dir, "values.h");
+        const inner: string = path.join(dir, "inner.h");
+        fs.writeFileSync(source, "export module math;\n#include \"values.h\"\n#if 0\n#include \"missing.h\"\n#endif\nimport other;\n");
+        fs.writeFileSync(header, "#include \"inner.h\"\n");
+        fs.writeFileSync(inner, "#define VALUE 1\n");
+        // Resolved headers (recursively) are tracked; the unresolved include
+        // and the imported module interface file are not.
+        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        strictEqual(dependencies.length, 2);
+        strictEqual(dependencies.includes(header), true);
+        strictEqual(dependencies.includes(inner), true);
     });
 
     it('regenerates when the module name cannot be determined', async () => {
@@ -394,5 +480,92 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
         strictEqual(metadata.failedSources.length, 0);
+    });
+
+    it('rejects a successful compilation that did not rewrite the module interface file', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // A module interface file exists with an older timestamp than the
+        // source, so a rebuild is required.
+        fs.writeFileSync(moduleFile, "stale");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        // A compiler that exits successfully without writing anything.
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "noopCompiler.cmd" : "noopCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The unit must be recorded as failed: the pre-existing (stale)
+        // module interface file was not rewritten by this invocation, so it
+        // must not be recorded as the new output.
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, source);
+        strictEqual(result.generated.length, 0);
+        // The stale file was not deleted (it was not written by this run).
+        strictEqual(fs.existsSync(moduleFile), true);
+        // The metadata records the failure for the next run.
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
+        strictEqual(metadata.failedSources.includes(source), true);
+    });
+
+    it('takes over an abandoned generation lock and releases it', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A lock directory whose heartbeat is older than the staleness
+        // threshold: the holder crashed and cannot release it.
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, "owner"), String(Date.now() - generationLockTimeouts.staleMs - 1000));
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.failed.length, 0);
+        // The lock was taken over and released after the generation.
+        strictEqual(fs.existsSync(lockPath), false);
+    });
+
+    it('skips the generation while another process holds the lock', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A lock directory with a fresh heartbeat: another live extension
+        // host process is generating into the same directory.
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, "owner"), String(Date.now()));
+        // Shorten the acquire timeout so the test does not wait a minute.
+        const originalAcquireMs: number = generationLockTimeouts.acquireMs;
+        generationLockTimeouts.acquireMs = 300;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+                [source], dir, () => {});
+            // The run is skipped entirely: nothing generated, nothing
+            // failed, and no compilation was attempted.
+            strictEqual(result.generated.length, 0);
+            strictEqual(result.failed.length, 0);
+            strictEqual(result.skipped.length, 1);
+            strictEqual(result.skipped[0], source);
+            strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+            // The other process's lock is left in place.
+            strictEqual(fs.existsSync(lockPath), true);
+        } finally {
+            generationLockTimeouts.acquireMs = originalAcquireMs;
+        }
     });
 });

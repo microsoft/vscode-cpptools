@@ -56,7 +56,7 @@ export function isModuleInterfaceFileName(filePath: string): boolean {
 /**
  * Strip C++ line and block comments from the given source text so that
  * lexical scanning (e.g. for module declarations or #include directives)
- * does not match inside comments or string literals.
+ * does not match inside comments.
  */
 function stripComments(source: string): string {
     // Remove block comments (non-greedy to avoid spanning the whole file).
@@ -68,13 +68,75 @@ function stripComments(source: string): string {
 }
 
 /**
+ * Strip string and character literals from the given source text so that
+ * lexical scanning does not match inside them (e.g. an "export module
+ * decoy;" example inside a documentation string).
+ */
+function stripStringLiterals(source: string): string {
+    return source.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, "\"\"");
+}
+
+/**
+ * Strip the contents of inactive preprocessor regions: lines inside a
+ * known-inactive conditional ("#if 0" up to its "#else"/"#elif"/"#endif")
+ * are removed. Conditionals that cannot be evaluated (unknown macros) are
+ * conservatively treated as active; directives themselves are removed from
+ * the output (they cannot contain declarations). The approximation handles
+ * nested conditionals.
+ */
+function stripInactivePreprocessorRegions(source: string): string {
+    const lines: string[] = source.split("\n");
+    // Tri-state per open conditional: 1 = known active, -1 = known
+    // inactive, 0 = unknown (conservatively active).
+    const stack: number[] = [];
+    return lines.map((line: string) => {
+        const directiveMatch: RegExpMatchArray | null = line.match(/^\s*#\s*(\w+)(.*)$/);
+        if (directiveMatch) {
+            const directive: string = directiveMatch[1];
+            const condition: string = (directiveMatch[2] || "").trim();
+            if (directive === "if" || directive === "ifdef" || directive === "ifndef") {
+                stack.push(directive === "if" && condition === "0" ? -1 : 0);
+                return "";
+            }
+            if (directive === "else" || directive === "elif") {
+                // Flip a known state ("#if 0 ... #else" is active); an
+                // unknown state stays unknown. "#elif 1" is known active.
+                if (stack.length > 0) {
+                    const state: number = stack[stack.length - 1];
+                    if (directive === "elif" && condition === "1") {
+                        stack[stack.length - 1] = 1;
+                    } else if (state === 1) {
+                        stack[stack.length - 1] = -1;
+                    } else if (state === -1) {
+                        stack[stack.length - 1] = 1;
+                    }
+                }
+                return "";
+            }
+            if (directive === "endif") {
+                stack.pop();
+                return "";
+            }
+            // Other directives (#include, #define, ...) are kept when
+            // their region is active.
+        }
+        // A line is inactive when any open conditional is known inactive.
+        return stack.some((state: number) => state === -1) ? "" : line;
+    }).join("\n");
+}
+
+/**
  * The name of the module declared by the given module interface source, e.g.
- * "math" for "export module math;". Comments and string literals are
- * excluded so that examples in comments do not produce false matches.
+ * "math" for "export module math;". Comments, string literals, and inactive
+ * preprocessor regions are excluded so that decoy declarations inside them
+ * do not shadow the real declaration (a decoy would make the output
+ * verification expect the decoy's module file and reject a successful
+ * compilation of the actual module).
  * Returns undefined when no module declaration is found.
  */
 export function parseModuleName(source: string): string | undefined {
-    const match: RegExpMatchArray | null = stripComments(source).match(/export\s+module\s+([A-Za-z0-9_][A-Za-z0-9_.:]*)\s*;/);
+    const code: string = stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source)));
+    const match: RegExpMatchArray | null = code.match(/export\s+module\s+([A-Za-z0-9_][A-Za-z0-9_.:]*)\s*;/);
     return match ? match[1] : undefined;
 }
 
@@ -134,13 +196,141 @@ export function extractIncludeDirs(extraArgs: string[]): string[] {
 }
 
 /**
+ * The local dependency files whose changes make the module interface files
+ * of the given units stale (see collectLocalDependencies): the resolved,
+ * recursively included headers. Imported module interface files are not
+ * reported (they are generated outputs, not inputs), and neither are
+ * includes that could not be resolved (there is no file to watch). Callers
+ * use this to watch dependencies that their workspace watcher does not
+ * cover (e.g. headers resolved through include directories outside the
+ * workspace, or files with extensions the workspace watcher does not
+ * watch).
+ */
+export async function collectTrackedDependencies(interfaceFilePaths: string[], targetDir: string, includeDirs?: string[]): Promise<string[]> {
+    const dependencies: Set<string> = new Set<string>();
+    for (const interfaceFilePath of interfaceFilePaths) {
+        for (const dependency of await collectLocalDependencies(interfaceFilePath, targetDir, includeDirs ?? [])) {
+            if (dependency.startsWith("\0unresolved:")) {
+                continue;
+            }
+            if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === targetDir) {
+                // An imported module interface file: a generated output of
+                // the generation itself, not an input to watch.
+                continue;
+            }
+            dependencies.add(dependency);
+        }
+    }
+    return Array.from(dependencies);
+}
+
+/**
+ * The name of the lock directory that coordinates module interface file
+ * generation across extension host processes: two VS Code windows can open
+ * the same workspace (or configure the same module search directory) and
+ * their in-process generation chains cannot see each other.
+ */
+const generationLockDirName: string = ".cpptools-module-generation.lock";
+
+/** The file inside the lock directory holding the holder's heartbeat. */
+const generationLockOwnerFileName: string = "owner";
+
+/** Generation lock timeouts (overridable in tests). */
+export const generationLockTimeouts: { acquireMs: number; staleMs: number; pollMs: number } = {
+    /** How long to wait for a lock held by another live process. */
+    acquireMs: 60000,
+    /** How long after the last heartbeat a held lock is abandoned (a crashed holder). */
+    staleMs: 600000,
+    /** The polling interval while waiting for a held lock. */
+    pollMs: 250
+};
+
+/** Write the lock heartbeat (the current time). Best effort. */
+async function writeGenerationLockHeartbeat(lockPath: string): Promise<void> {
+    await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), String(Date.now()), "utf8")
+        .catch(() => undefined);
+}
+
+/**
+ * Read the heartbeat of a held lock: the holder's last heartbeat time, or
+ * the lock directory's mtime when the heartbeat file is missing or
+ * corrupt (e.g. the holder crashed before writing it). Returns undefined
+ * when the lock directory is gone.
+ */
+async function readGenerationLockHeartbeat(lockPath: string): Promise<number | undefined> {
+    const heartbeatStat: () => Promise<number | undefined> = async (): Promise<number | undefined> => {
+        const stat: fs.Stats | undefined = await fs.promises.stat(lockPath).catch(() => undefined);
+        return stat?.mtimeMs;
+    };
+    try {
+        const parsed: number = parseInt(await fs.promises.readFile(path.join(lockPath, generationLockOwnerFileName), "utf8"), 10);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    } catch {
+        // No heartbeat file: fall back to the directory's mtime.
+    }
+    return heartbeatStat();
+}
+
+/**
+ * Acquire the generation lock of the target directory. The lock is a
+ * directory created atomically (mkdir fails when it already exists) with a
+ * heartbeat file inside; a lock whose heartbeat is older than the
+ * staleness threshold is considered abandoned (a crashed extension host
+ * cannot release it) and is taken over. Returns the lock directory path,
+ * or undefined when another live process holds the lock longer than the
+ * acquire timeout (the caller skips the run: the other process's outputs
+ * serve it too, and the next scheduled run re-checks staleness).
+ */
+async function acquireGenerationLock(targetDir: string, log: (message: string) => void): Promise<string | undefined> {
+    const lockPath: string = path.join(targetDir, generationLockDirName);
+    const deadline: number = Date.now() + generationLockTimeouts.acquireMs;
+    for (;;) {
+        try {
+            await fs.promises.mkdir(lockPath);
+        } catch {
+            // The lock is held: take it over when it is abandoned.
+            const heartbeat: number | undefined = await readGenerationLockHeartbeat(lockPath);
+            if (heartbeat !== undefined && Date.now() - heartbeat > generationLockTimeouts.staleMs) {
+                log("removing an abandoned module interface file generation lock");
+                await fs.promises.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+                continue;
+            }
+            if (heartbeat === undefined) {
+                // The lock disappeared between the mkdir failure and the
+                // heartbeat read: retry immediately.
+                continue;
+            }
+            if (Date.now() >= deadline) {
+                log(`module interface file generation skipped: waiting for the generation lock timed out (another VS Code window is generating into ${targetDir})`);
+                return undefined;
+            }
+            await new Promise(resolve => setTimeout(resolve, generationLockTimeouts.pollMs));
+            continue;
+        }
+        await writeGenerationLockHeartbeat(lockPath);
+        return lockPath;
+    }
+}
+
+/** Release the generation lock. Best effort. */
+async function releaseGenerationLock(lockPath: string): Promise<void> {
+    await fs.promises.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+}
+
+/**
  * The local (workspace-visible) dependencies of a module interface unit that
- * affect its module interface file: the headers it includes (both the quoted
- * form resolved relative to the including file or the configured include
- * directories, and the angle-bracket form resolved through the include
- * directories), scanned recursively, and the module interface files of the
- * modules it imports. Only files that exist are reported; dependencies that
- * cannot be resolved are conservatively handled by the staleness check.
+ * affect its module interface file: the headers it includes (the quoted
+ * form resolved relative to the including file first, then the configured
+ * include directories; the angle-bracket form resolved only through the
+ * include directories, per the include search order of the compiler), and
+ * the module interface files of the modules it imports. Relative include
+ * directories are resolved against targetDir, the working directory the
+ * compiler is invoked with. Only files that exist are reported; includes
+ * inside inactive preprocessor regions are not tracked, and dependencies
+ * that cannot be resolved are conservatively handled by the staleness
+ * check.
  */
 async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[]): Promise<string[]> {
     const dependencies: string[] = [];
@@ -154,14 +344,19 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         : owningModule.substring(0, owningModule.indexOf(':') < 0 ? owningModule.length : owningModule.indexOf(':'));
 
     const resolveInclude: (includeName: string, quoted: boolean, includingDir: string) => string | undefined = (includeName, quoted, includingDir) => {
-        // Try the including file's directory first (both forms, per the C++
-        // standard), then the include directories.
-        const candidates: string[] = [path.resolve(includingDir, includeName)];
+        // Match the compiler's include lookup: quoted includes search the
+        // including file's directory first, then the include directories;
+        // angle includes search ONLY the include directories (the compiler
+        // does not look next to the source for them). Relative include
+        // directories are resolved against targetDir, the working
+        // directory the compiler is invoked with (NOT the extension
+        // host's working directory).
+        const candidates: string[] = [];
         if (quoted) {
             candidates.push(path.resolve(includingDir, includeName));
         }
         for (const dir of includeDirs) {
-            candidates.push(path.resolve(dir, includeName));
+            candidates.push(path.resolve(targetDir, dir, includeName));
         }
         for (const candidate of candidates) {
             if (fs.existsSync(candidate)) {
@@ -182,9 +377,11 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         } catch {
             return;
         }
-        const commentFree: string = stripComments(source);
-        // Both include forms are resolved through the including file's
-        // directory and the configured include directories.
+        // Comments and inactive preprocessor regions are excluded; string
+        // literals are kept (the include directives need them).
+        const commentFree: string = stripInactivePreprocessorRegions(stripComments(source));
+        // Both include forms are resolved like the compiler resolves them
+        // (see resolveInclude).
         for (const match of commentFree.matchAll(/^\s*#\s*include\s*([<"])([^">]+)[">]/gm)) {
             const quoted: boolean = match[1] === '"';
             const includeName: string = match[2];
@@ -450,12 +647,44 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
  * preserved). The metadata tracks ownership: only files that were
  * successfully compiled by this extension are claimed, so user-supplied
  * module interface files are never deleted by orphan cleanup.
+ *
+ * The generation is coordinated across extension host processes with a lock
+ * directory in the target directory: when another live VS Code window is
+ * generating into the same directory, the run is skipped (its outputs serve
+ * both windows), and an abandoned lock (a crashed holder) is taken over.
  */
 export async function generateModuleFiles(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
     log: (message: string) => void): Promise<ModuleFileGenerationResult> {
 
-    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
     await fs.promises.mkdir(targetDir, { recursive: true });
+    // Coordinate the writers across extension host processes: two VS Code
+    // windows can open the same workspace (or configure the same module
+    // search directory), and their in-process generation chains cannot see
+    // each other. Within a process, the caller serializes the runs; across
+    // processes, this lock does.
+    const lockPath: string | undefined = await acquireGenerationLock(targetDir, log);
+    if (lockPath === undefined) {
+        // Another live process is generating into the same directory: skip
+        // this run (its outputs serve this workspace too). The next
+        // scheduled run re-checks staleness.
+        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [] };
+    }
+    try {
+        return await runGeneration(options, interfaceFilePaths, targetDir, log, lockPath);
+    } finally {
+        await releaseGenerationLock(lockPath);
+    }
+}
+
+/**
+ * The actual generation, run while holding the generation lock (see
+ * generateModuleFiles). lockPath is the held lock directory, refreshed as
+ * the generation progresses.
+ */
+async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
+    log: (message: string) => void, lockPath: string): Promise<ModuleFileGenerationResult> {
+
+    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     const configValid: boolean = configurationMatches(metadata, options);
     // Units whose compilation failed in the last generation: they are
@@ -540,15 +769,27 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
                 }
                 continue;
             }
+            const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
                 options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir);
+            // Keep the lock heartbeat fresh so other processes do not
+            // consider the lock abandoned while a legitimately long
+            // generation is in progress.
+            await writeGenerationLockHeartbeat(lockPath);
             if (spawned.error === undefined) {
                 // Verify that the expected module interface file was actually
-                // produced: a compiler (or wrapper) that exits successfully
-                // without producing the output is a failure, not a success.
+                // (re)written by THIS invocation: a compiler (or wrapper)
+                // that exits successfully without writing must not pass on a
+                // pre-existing file -- especially after a configuration
+                // change, the stale file must not be recorded as the new
+                // configuration's output.
                 const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
                 const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
-                if (expectedOutput && !fs.existsSync(expectedOutput)) {
+                const outputStat: fs.Stats | undefined = expectedOutput
+                    ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
+                const producedByThisInvocation: boolean = outputStat !== undefined
+                    && outputStat.mtimeMs >= invocationStartTime;
+                if (expectedOutput && !producedByThisInvocation) {
                     lastError.set(interfaceFilePath, "compiler exited successfully but did not produce the expected module interface file");
                     log(`module interface file generation failed for ${interfaceFilePath}: compiler exited successfully but did not produce ${path.basename(expectedOutput)}`);
                 } else {
