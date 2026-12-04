@@ -41,7 +41,10 @@ export function expandWorkspaceFolder(value: string | undefined, workspaceFolder
     if (!value) {
         return "";
     }
-    return workspaceFolderPath ? value.replace(/\$\{workspaceFolder\}/g, workspaceFolderPath) : value;
+    // The replacement is inserted through a callback so that it is taken
+    // literally: the replacement value would otherwise interpret dollar
+    // sequences (e.g. a workspace directory named "$&").
+    return workspaceFolderPath ? value.replace(/\$\{workspaceFolder\}/g, () => workspaceFolderPath) : value;
 }
 
 /**

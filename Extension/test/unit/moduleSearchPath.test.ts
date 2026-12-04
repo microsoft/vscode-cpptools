@@ -37,6 +37,13 @@ describe('module search path env', () => {
         strictEqual(expandWorkspaceFolder("prefix ${workspaceFolder} middle ${workspaceFolder}", "/project"), "prefix /project middle /project");
     });
 
+    it('workspace folder paths with dollar sequences are inserted literally', () => {
+        // A replacement value would otherwise be interpreted for dollar
+        // sequences (e.g. "$&"), leaving the variable unexpanded.
+        strictEqual(expandWorkspaceFolder("${workspaceFolder}/include", "/tmp/$&"), "/tmp/$&/include");
+        strictEqual(expandWorkspaceFolder("${workspaceFolder}", "$`$'$1"), "$`$'$1");
+    });
+
     it('workspaceFolder variable is kept when no folder is given', () => {
         strictEqual(expandWorkspaceFolder("${workspaceFolder}/build/ifc", undefined), "${workspaceFolder}/build/ifc");
     });

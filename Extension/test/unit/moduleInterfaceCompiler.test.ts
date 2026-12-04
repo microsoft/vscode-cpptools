@@ -99,6 +99,21 @@ describe('module name parsing', () => {
         // Nested inactive regions.
         strictEqual(parseModuleName("#if 0\n#if 1\nexport module inner;\n#endif\nexport module outer;\n#endif\nexport module real;\n"), "real");
     });
+
+    it('evaluates #elif chains: a branch is active only when no earlier branch was taken', () => {
+        // "#if 0 / #elif 0 / #else": both conditions are false, so the
+        // #else branch is the active one.
+        strictEqual(parseModuleName("#if 0\nexport module first;\n#elif 0\nexport module second;\n#else\nexport module real;\n#endif\n"), "real");
+        // "#if 0 / #elif 1 / #else": the #elif branch is taken, the #else
+        // branch is not.
+        strictEqual(parseModuleName("#if 0\nexport module first;\n#elif 1\nexport module real;\n#else\nexport module else_branch;\n#endif\n"), "real");
+        // "#if 1 / #elif 0 / #else": the first branch is taken; neither the
+        // #elif nor the #else branch is active.
+        strictEqual(parseModuleName("#if 1\nexport module real;\n#elif 0\nexport module second;\n#else\nexport module else_branch;\n#endif\n"), "real");
+        // "#if 1 / #elif 1 / #else": an earlier branch was taken, so the
+        // #elif branch is inactive even though its condition holds.
+        strictEqual(parseModuleName("#if 1\nexport module first;\n#elif 1\nexport module second;\n#else\nexport module else_branch;\n#endif\n"), "first");
+    });
 });
 
 describe('module compiler standard arguments', () => {
@@ -197,6 +212,19 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 
+    it('regenerates for macro includes whose dependencies are unknown', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        // The include is a macro: the header it names cannot be known, so
+        // the freshness cannot be established.
+        fs.writeFileSync(source, "export module math;\n#define API_HEADER \"api.h\"\n#include API_HEADER\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
     it('does not invalidate an already compiled unit for unresolved dependencies', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -281,6 +309,19 @@ describe('module file regeneration check', () => {
         strictEqual(dependencies.length, 2);
         strictEqual(dependencies.includes(header), true);
         strictEqual(dependencies.includes(inner), true);
+    });
+
+    it('collects the candidate paths of unresolved includes so they can be watched', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n#include \"missing.h\"\n#include <also_missing.h>\n");
+        // The candidate path of the unresolved quoted include is tracked
+        // (watching it lets a header appearing there trigger a
+        // regeneration); the angle include has no include directories to
+        // resolve through, so it has no candidates.
+        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        strictEqual(dependencies.length, 1);
+        strictEqual(dependencies[0], path.join(dir, "missing.h"));
     });
 
     it('regenerates when the module name cannot be determined', async () => {
@@ -523,18 +564,20 @@ describe('module file generation configuration invalidation', () => {
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
         const compiler: string = writeFakeCompiler(dir, "math");
-        // A lock directory whose heartbeat is older than the staleness
-        // threshold: the holder crashed and cannot release it.
+        // A lock directory, held by another process, whose heartbeat is
+        // older than the staleness threshold: the holder crashed and cannot
+        // release it.
         const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
         fs.mkdirSync(lockPath);
-        fs.writeFileSync(path.join(lockPath, "owner"), String(Date.now() - generationLockTimeouts.staleMs - 1000));
+        fs.writeFileSync(path.join(lockPath, "owner"), `123456 ${Date.now() - generationLockTimeouts.staleMs - 1000}`);
 
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
             [source], dir, () => {});
         strictEqual(result.generated.length, 1);
         strictEqual(result.failed.length, 0);
-        // The lock was taken over and released after the generation.
+        // The lock was taken over (atomically renamed away and removed) and
+        // the fresh lock of this run was released after the generation.
         strictEqual(fs.existsSync(lockPath), false);
     });
 
@@ -547,7 +590,7 @@ describe('module file generation configuration invalidation', () => {
         // host process is generating into the same directory.
         const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
         fs.mkdirSync(lockPath);
-        fs.writeFileSync(path.join(lockPath, "owner"), String(Date.now()));
+        fs.writeFileSync(path.join(lockPath, "owner"), `123456 ${Date.now()}`);
         // Shorten the acquire timeout so the test does not wait a minute.
         const originalAcquireMs: number = generationLockTimeouts.acquireMs;
         generationLockTimeouts.acquireMs = 300;
@@ -567,5 +610,34 @@ describe('module file generation configuration invalidation', () => {
         } finally {
             generationLockTimeouts.acquireMs = originalAcquireMs;
         }
+    });
+
+    it('retries a unit whose source changed while its compiler was running', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A fake compiler that modifies the interface source during its
+        // first invocation (simulating a user save while the compiler
+        // reads the old revision): the produced output would otherwise
+        // look fresh despite not reflecting the current source.
+        const stateFile: string = path.join(dir, ".compiler-state");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "mutatingCompiler.cmd" : "mutatingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nset COUNTFILE=${stateFile}\r\nset COUNT=0\r\nif exist "%COUNTFILE%" set /p COUNT=<"%COUNTFILE%"\r\nset /a COUNT+=1\r\necho %COUNT% > "%COUNTFILE%"\r\necho fake > math.eifc\r\nif %COUNT% EQU 1 echo // saved during compilation>> math.cppm\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nCOUNTFILE="${stateFile}"\nCOUNT=0\n[ -f "$COUNTFILE" ] && COUNT=$(cat "$COUNTFILE")\nCOUNT=$((COUNT + 1))\necho "$COUNT" > "$COUNTFILE"\necho fake > math.eifc\nif [ "$COUNT" -eq 1 ]; then echo "// saved during compilation" >> math.cppm; fi\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The unit was recompiled after the source change: two invocations,
+        // no failures, and the source reflects the change.
+        const invocations: number = parseInt(fs.readFileSync(stateFile, "utf8").trim(), 10);
+        strictEqual(invocations, 2);
+        strictEqual(result.failed.length, 0);
+        strictEqual(result.generated.length, 1);
+        strictEqual(fs.readFileSync(source, "utf8").includes("saved during compilation"), true);
     });
 });

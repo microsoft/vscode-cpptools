@@ -237,13 +237,16 @@ function generatedModulesDir(): string {
 // invokes an "eccp" command built from the open-source EDG front end; the
 // fake stands in for it so that the orchestration (detection, generation,
 // environment, and import resolution) is exercised end to end in CI.
+// The copied files' last-write timestamps are refreshed afterwards: Windows
+// "copy" (and "cp -p") preserve the fixtures' timestamps, but the generation
+// requires each output to have been (re)written by the invocation.
 async function writeFakeModuleCompiler(): Promise<string> {
     const fixturesDir: string = moduleFilesDir();
     const scriptPath: string = path.join(workspacePath(), 'build', process.platform === 'win32' ? 'fakeModuleCompiler.cmd' : 'fakeModuleCompiler.sh');
     if (process.platform === 'win32') {
-        await util.writeFileText(scriptPath, `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\n`);
+        await util.writeFileText(scriptPath, `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\n`);
     } else {
-        await util.writeFileText(scriptPath, `#!/bin/sh\ncp "${fixturesDir}"/*.eifc "$PWD/"\n`);
+        await util.writeFileText(scriptPath, `#!/bin/sh\ncp "${fixturesDir}"/*.eifc "$PWD/"\ntouch "$PWD"/*.eifc\n`);
         await util.chmodAsync(scriptPath, '755');
     }
     return scriptPath;

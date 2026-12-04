@@ -3021,6 +3021,12 @@ export class DefaultClient implements Client {
             // The dependency scan failed: keep the current watchers.
             return;
         }
+        // The client may have been disposed while the dependency scan was
+        // awaited (dispose clears this.moduleFileGeneration): do not
+        // recreate watchers on the disposed client.
+        if (this.moduleFileGeneration !== generationSettings) {
+            return;
+        }
         const wanted: Set<string> = new Set<string>();
         for (const dependency of dependencies) {
             if (!this.isModuleDependencyCoveredByWorkspaceWatcher(dependency)) {
@@ -3057,19 +3063,25 @@ export class DefaultClient implements Client {
     /**
      * Whether the workspace module file watcher already covers the given
      * tracked dependency: it watches the module interface and header
-     * extensions under the workspace root.
+     * extensions under the workspace root. The extension is compared with
+     * its original case (VS Code's watcher matcher is case-sensitive on
+     * case-sensitive filesystems, so a "Config.H" next to a lowercase ".h"
+     * glob is not covered), and the containment check uses the platform's
+     * native path semantics (path.relative compares case-insensitively on
+     * Windows and case-sensitively on Linux, matching the filesystem).
      */
     private isModuleDependencyCoveredByWorkspaceWatcher(dependencyPath: string): boolean {
         const watchedExtensions: string[] = [...moduleInterfaceExtensions, ...headerFileExtensions];
-        const extension: string = path.extname(dependencyPath).toLowerCase();
-        if (!watchedExtensions.some((watchedExtension: string) => watchedExtension.toLowerCase() === extension)) {
+        const extension: string = path.extname(dependencyPath);
+        if (!watchedExtensions.some((watchedExtension: string) => watchedExtension === extension)) {
             return false;
         }
-        const dependencyRootPath: string = path.resolve(path.dirname(dependencyPath));
-        const rootRealPath: string = path.resolve(this.rootRealPath ?? "");
-        const separator: string = path.sep.toLowerCase();
-        return dependencyRootPath === rootRealPath
-            || dependencyRootPath.toLowerCase().startsWith(rootRealPath.toLowerCase() + separator);
+        const rootRealPath: string | undefined = this.rootRealPath;
+        if (!rootRealPath) {
+            return false;
+        }
+        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(dependencyPath));
+        return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
     }
 
     /**
