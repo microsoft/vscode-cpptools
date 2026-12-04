@@ -61,8 +61,10 @@ export function isModuleInterfaceFileName(filePath: string): boolean {
  * inside them. The scanning is literal-aware: comment delimiters inside
  * string, character, and raw string literals do not start or end comments
  * (e.g. a "/*" inside a string), and comments cannot contain the closing
- * quote of a literal. Comments are blanked out, preserving line breaks so
- * line-anchored patterns still see the original structure.
+ * quote of a literal. Comments and raw string bodies are blanked out,
+ * preserving line breaks so line-anchored patterns still see the original
+ * structure; ordinary string and character literals are kept (the include
+ * directives need their quotes).
  */
 function stripComments(source: string): string {
     let result: string = "";
@@ -71,7 +73,12 @@ function stripComments(source: string): string {
     while (i < n) {
         const c: string = source[i];
         // Raw string literals: R"delim( ... )delim". The prefix (encoding
-        // prefixes, e.g. u8R") is copied as plain code before R.
+        // prefixes, e.g. u8R") is copied as plain code before R. The raw
+        // literal is MASKED (its body could otherwise be interpreted as
+        // directives -- e.g. a "#if 0" line inside a multiline raw string
+        // would remove subsequent real includes from the dependency scan,
+        // or a "#include" line inside it would introduce a false one);
+        // line breaks are preserved so the line structure is unchanged.
         if ((c === "R" || c === "r") && i + 1 < n && source[i + 1] === '"') {
             const delimiterStart: number = i + 2;
             const openParen: number = source.indexOf("(", delimiterStart);
@@ -81,7 +88,7 @@ function stripComments(source: string): string {
                     const closing: string = `)${delimiter}"`;
                     const closeIndex: number = source.indexOf(closing, openParen + 1);
                     const end: number = closeIndex === -1 ? n : closeIndex + closing.length;
-                    result += source.substring(i, end);
+                    result += source.substring(i, end).replace(/[^\n]/g, " ");
                     i = end;
                     continue;
                 }
@@ -401,14 +408,31 @@ interface InputRevision {
 }
 
 /**
- * Snapshot the revisions of a unit's inputs (its source, its resolved
- * dependencies, and the candidate paths of unresolved includes) before a
- * compiler invocation, so that a change made while the compiler runs can
- * be detected: the compiler may have read the old revision and written
- * its result afterwards, and the output's fresh timestamp would otherwise
- * mask the change.
+ * A snapshot of a unit's input state before a compiler invocation: the
+ * revisions to re-check after the invocation (so a change made while the
+ * compiler runs is detected), and the resolved dependency identities the
+ * compiler is about to consume (retained as the identities of the
+ * successful compilation: later resolution changes -- e.g. a preferred
+ * header deleted in favor of a fallback while other units compile -- are
+ * detected against them in subsequent checks and recorded in the
+ * metadata).
  */
-async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions): Promise<InputRevision[]> {
+interface InputSnapshot {
+    /** The input revisions (source, dependencies, watched candidates). */
+    revisions: InputRevision[];
+    /** The resolved dependencies at snapshot time. */
+    dependencies: string[];
+}
+
+/**
+ * Snapshot the revisions of a unit's inputs (its source, its resolved
+ * dependencies, and the watched candidates) before a compiler invocation,
+ * so that a change made while the compiler runs can be detected: the
+ * compiler may have read the old revision and written its result
+ * afterwards, and the output's fresh timestamp would otherwise mask the
+ * change.
+ */
+async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions): Promise<InputSnapshot> {
     const mtimeOf: (filePath: string) => Promise<number> = async (filePath): Promise<number> => {
         const stat: fs.Stats | undefined = await fs.promises.stat(filePath).catch(() => undefined);
         return stat === undefined ? -1 : stat.mtimeMs;
@@ -424,7 +448,7 @@ async function snapshotInputRevisions(interfaceFilePath: string, targetDir: stri
         // candidates): mtime -1.
         revisions.push({ path: candidate, mtimeMs: -1 });
     }
-    return revisions;
+    return { revisions, dependencies: scan.dependencies };
 }
 
 /** Whether any input revision changed since the snapshot (including existence changes). */
@@ -742,10 +766,13 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // boundaries, independent of the line layout ("export module app;
         // import dep;" and "import a; import b;" are valid), over the
         // literal-stripped text (an import inside a string literal must
-        // not match). Whitespace between the name's tokens (around "." and
-        // ":") is allowed and normalized.
+        // not match). The terminating semicolon is matched with a
+        // lookahead instead of being consumed, so it remains available as
+        // the boundary of the next import on the same line. Whitespace
+        // between the name's tokens (around "." and ":") is allowed and
+        // normalized.
         const literalFree: string = stripStringLiterals(commentFree);
-        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*;`, "gm"))) {
+        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gm"))) {
             let name: string = normalizeModuleName(match[1]);
             if (name.startsWith(':')) {
                 // A partition import: relative to the module of the importing unit.
@@ -1220,6 +1247,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     const everCompiled: Set<string> = new Set<string>();
     const pending: Set<string> = new Set(interfaceFilePaths);
     const lastError: Map<string, string> = new Map<string, string>();
+    // The resolved dependency identities used by each successful
+    // compilation in this run: subsequent re-checks and the metadata
+    // compare against them, so a resolution change after a unit's
+    // compilation (e.g. its preferred header deleted in favor of a
+    // fallback while other units compile) still rebuilds it and is not
+    // silently recorded.
+    const lastSuccessfulDependencies: Map<string, string[]> = new Map<string, string[]>();
     // Units whose inputs (source or dependencies) changed while their
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
@@ -1268,10 +1302,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
                     ...scanOptions,
                     unresolvedDependenciesAreStale: !everCompiledThisRun,
-                    // The resolved-identity check compares against the last
-                    // generation's resolutions; it applies to the initial
-                    // check (within the run, mtime changes cover changes).
-                    previousDependencies: everCompiledThisRun ? undefined : previousRecord?.dependencies
+                    // The resolved-identity check compares against the
+                    // dependencies of the last SUCCESSFUL compilation: the
+                    // ones this run's snapshot captured, falling back to the
+                    // record from the last generation (for the initial
+                    // check).
+                    previousDependencies: lastSuccessfulDependencies.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.dependencies)
                 });
             if (!needsCompilation) {
                 pending.delete(interfaceFilePath);
@@ -1285,7 +1322,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // not reflect the current source, and the output's fresh
             // timestamp would otherwise mask the change (the staleness
             // check compares mtimes). The unit is retried in that case.
-            const inputSnapshot: InputRevision[] = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
+            const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
             inputsChanged.delete(interfaceFilePath);
             const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
@@ -1310,6 +1347,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     pending.delete(interfaceFilePath);
                     lastError.delete(interfaceFilePath);
                     everCompiled.add(interfaceFilePath);
+                    // Retain the dependency identities this successful
+                    // compilation consumed: subsequent re-checks and the
+                    // metadata compare against them.
+                    lastSuccessfulDependencies.set(interfaceFilePath, inputSnapshot.dependencies);
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -1336,7 +1377,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
                 log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
             }
-            if (await inputRevisionsChanged(inputSnapshot)) {
+            if (await inputRevisionsChanged(inputSnapshot.revisions)) {
                 // The source or a dependency changed while the compiler was
                 // running: force a recompilation of this unit.
                 inputsChanged.add(interfaceFilePath);
@@ -1448,22 +1489,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
         }
     }
-    // Record each unit's resolved dependencies for the next run's
-    // resolved-identity check (a change in which files the includes resolve
-    // to makes the unit stale).
-    const resolvedDependencies: Record<string, string[]> = {};
-    for (const interfaceFilePath of interfaceFilePaths) {
-        const scan: LocalDependencyScan = await collectLocalDependencies(
-            interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? []);
-        resolvedDependencies[interfaceFilePath] = scan.dependencies;
-    }
     // Write the metadata for the next run's staleness, failure retry, and
-    // orphan checks. A unit gets a record with the CURRENT configuration
-    // when it compiled successfully or was skipped as up to date (in which
-    // case its record's configuration matched, so the current one is
-    // equivalent); units that failed keep no record (failedSources drives
-    // their retry). Units of other workspaces sharing the directory keep
-    // their own records.
+    // orphan checks. A unit that compiled successfully (or was skipped as
+    // up to date) gets a record with the CURRENT configuration and the
+    // dependency identities of its last successful compilation (this
+    // run's snapshot, or the previous record when it was skipped -- the
+    // identity check matched, so they are equivalent). A unit whose
+    // rebuild FAILED retains its last successful record while its output
+    // still exists (the output may predate this run): the failedSources
+    // list drives the retry, and the retained record keeps the obsolete
+    // output owned, so orphan cleanup removes it when its source is
+    // deleted. Units of other workspaces sharing the directory keep their
+    // own records.
     const units: Record<string, ModuleUnitGenerationRecord> = {};
     for (const interfaceFilePath of interfaceFilePaths) {
         const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
@@ -1474,19 +1511,31 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 compilerPath: options.compilerPath,
                 extraArgs: options.extraArgs,
                 cppStandard: options.cppStandard,
-                dependencies: resolvedDependencies[interfaceFilePath] ?? []
+                dependencies: lastSuccessfulDependencies.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.dependencies
+                    ?? []
             };
+        } else if (failed) {
+            // A failed rebuild: retain the last successful record while its
+            // output still exists, so the obsolete module interface file
+            // remains owned (and is removed by orphan cleanup when its
+            // source goes away).
+            const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+            if (previousRecord !== undefined && fs.existsSync(path.join(targetDir, previousRecord.file))) {
+                units[interfaceFilePath] = previousRecord;
+            }
         }
     }
     for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
-        if (units[sourcePath] !== undefined || interfaceFilePathSet.has(sourcePath)) {
-            // Already recorded above, or this run's unit (a failed unit
-            // keeps no record).
+        if (units[sourcePath] !== undefined) {
             continue;
         }
         // Another workspace's unit: preserve its record when its output and
-        // source still exist and it was not orphaned in this run.
-        if (fs.existsSync(path.join(targetDir, record.file)) && fs.existsSync(sourcePath)) {
+        // source still exist and it was not orphaned in this run. (This
+        // run's failed units were handled above; other units of this
+        // workspace that were not recorded keep no stale record.)
+        if (!interfaceFilePathSet.has(sourcePath)
+            && fs.existsSync(path.join(targetDir, record.file)) && fs.existsSync(sourcePath)) {
             units[sourcePath] = record;
         }
     }
@@ -1520,9 +1569,27 @@ function killProcessTree(child: ChildProcess): void {
     }
     if (process.platform === "win32") {
         // Terminate the whole process tree: compiler wrapper commands spawn
-        // descendants that do not die with the direct child.
+        // descendants that do not die with the direct child. taskkill /T
+        // works while the root process still exists; a wrapper that already
+        // exited (e.g. while a descendant keeps its output pipes open)
+        // leaves its descendants orphaned -- Windows keeps their original
+        // parent process id -- so they are additionally enumerated by
+        // parent id and terminated explicitly. Otherwise such a descendant
+        // would outlive the invocation and could overwrite outputs during a
+        // later generation.
         const killer: ChildProcess = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
         killer.on('error', () => { /* best effort */ });
+        const orphanKillerScript: string = [
+            "$tree = New-Object System.Collections.Generic.List[int]",
+            `$tree.Add(${child.pid})`,
+            "for ($i = 0; $i -lt $tree.Count; ++$i) {",
+            "  Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($tree[$i])\" -ErrorAction SilentlyContinue |",
+            "    ForEach-Object { $tree.Add([int]$_.ProcessId) }",
+            "  Stop-Process -Id $tree[$i] -Force -ErrorAction SilentlyContinue",
+            "}"
+        ].join("\n");
+        const orphanKiller: ChildProcess = spawn("powershell.exe", ["-NoProfile", "-Command", orphanKillerScript], { stdio: "ignore" });
+        orphanKiller.on('error', () => { /* best effort */ });
     } else {
         // The compiler was started in its own process group; signal the group.
         try {

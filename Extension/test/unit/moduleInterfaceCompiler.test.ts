@@ -389,14 +389,16 @@ describe('module file regeneration check', () => {
     it('tracks imports that do not start a line', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "app.cppm");
-        const dependencyModuleFile: string = path.join(dir, "dep.eifc");
+        const dependencyModuleFile: string = path.join(dir, "b.eifc");
         const moduleFile: string = path.join(dir, "app.eifc");
         // "export module app; import dep;" and "import a; import b;" are
         // valid: imports are scanned at token boundaries, independent of
-        // the line layout.
+        // the line layout, and the terminating semicolon of one import
+        // remains the boundary of the next.
         fs.writeFileSync(source, "export module app; import dep;\nimport a; import b;\n");
         fs.writeFileSync(moduleFile, "ifc");
         await new Promise(r => setTimeout(r, 10));
+        // The SECOND import of the same line is tracked (b).
         fs.writeFileSync(dependencyModuleFile, "ifc");
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
         // A string literal containing an import does not match.
@@ -407,6 +409,26 @@ describe('module file regeneration check', () => {
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(stringModuleFile, "ifc");
         strictEqual(await moduleFileNeedsRegeneration(stringSource, dir), false);
+    });
+
+    it('masks raw string bodies so their contents cannot act as directives', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const header: string = path.join(dir, "values.h");
+        fs.writeFileSync(source, "export module math;\nconst char* config = R\"cfg(\n#if 0\n#include \"phantom.h\"\n)cfg\";\n#include \"values.h\"\n");
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        // The raw string's contents (an "#if 0" region and an "#include")
+        // are masked: the real include is tracked, and the phantom is not.
+        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        strictEqual(dependencies.length, 1);
+        strictEqual(dependencies[0], header);
+        // A change to the real header makes the unit stale (the "#if 0"
+        // inside the raw string would otherwise remove the dependency).
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(moduleFile, "ifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define VALUE 2\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 
     it('tracks imports of module interface files not produced by the given units', async () => {
@@ -1095,5 +1117,89 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { units: Record<string, { compilerPath: string }> } = JSON.parse(metadataContent);
         strictEqual(metadata.units[source]?.compilerPath, compiler);
+    });
+
+    it('retains the ownership record of a failed rebuild and later orphans its output', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A successful generation's output and record.
+        const compiler: string = writeFakeCompiler(dir, "math");
+        await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+
+        // A failing rebuild: the previously generated output stays (it was
+        // not written by this run), and its ownership record must be
+        // RETAINED so a later orphan cleanup removes it when the source is
+        // deleted (the failedSources list drives the retry in the
+        // meantime).
+        const failingCompiler: string = path.join(dir, process.platform === "win32" ? "failingCompiler.cmd" : "failingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(failingCompiler, `@echo off\r\nexit /b 1\r\n`);
+        } else {
+            fs.writeFileSync(failingCompiler, `#!/bin/sh\nexit 1\n`);
+            fs.chmodSync(failingCompiler, "755");
+        }
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        const failedResult: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: failingCompiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(failedResult.failed.length, 1);
+        // The output is still there and still owned.
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+        const failedMetadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const failedMetadata: { units: Record<string, { file: string }>; failedSources: string[] } = JSON.parse(failedMetadataContent);
+        strictEqual(failedMetadata.units[source]?.file, "math.eifc");
+        strictEqual(failedMetadata.failedSources.includes(source), true);
+
+        // The source is deleted: the retained record makes the next run's
+        // orphan cleanup remove the obsolete module interface file (it
+        // would otherwise stay importable indefinitely).
+        fs.unlinkSync(source);
+        const orphanResult: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [], dir, () => {});
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+        strictEqual(orphanResult.removed.length, 1);
+    });
+
+    it('rebuilds a unit whose dependency identities changed after its compilation', async () => {
+        const dir: string = makeTempDir();
+        const appSource: string = path.join(dir, "app.cppm");
+        const otherSource: string = path.join(dir, "other.cppm");
+        const preferredDir: string = path.join(dir, "preferred");
+        const fallbackDir: string = path.join(dir, "fallback");
+        fs.mkdirSync(preferredDir);
+        fs.mkdirSync(fallbackDir);
+        fs.writeFileSync(appSource, "export module app;\n#include <values.h>\n");
+        fs.writeFileSync(otherSource, "export module other;\n");
+        fs.writeFileSync(path.join(preferredDir, "values.h"), "#define VALUE 1\n");
+        fs.writeFileSync(path.join(fallbackDir, "values.h"), "#define VALUE 0\n");
+        // A compiler that deletes the preferred header while compiling the
+        // SECOND unit (after the first unit's compilation and input checks
+        // completed): the first unit's dependency identities changed after
+        // its successful compilation, so the subsequent re-check must
+        // rebuild it against the identities it actually consumed.
+        const stateFile: string = path.join(dir, ".compiler-state");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "headerDeletingCompiler.cmd" : "headerDeletingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nset COUNTFILE=${stateFile}\r\nset COUNT=0\r\nif exist "%COUNTFILE%" set /p COUNT=<"%COUNTFILE%"\r\nset /a COUNT+=1\r\necho %COUNT% > "%COUNTFILE%"\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo fake > "%%~na.eifc"\r\n)\r\nif %COUNT% EQU 2 del "${preferredDir}\\values.h"\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nCOUNTFILE="${stateFile}"\nCOUNT=0\n[ -f "$COUNTFILE" ] && COUNT=$(cat "$COUNTFILE")\nCOUNT=$((COUNT + 1))\necho "$COUNT" > "$COUNTFILE"\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo fake > "$name.eifc" ;;\n    esac\ndone\nif [ "$COUNT" -eq 2 ]; then rm "${preferredDir}/values.h"; fi\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: ["-I", preferredDir, "-I", fallbackDir], cppStandard: undefined },
+            [appSource, otherSource], dir, () => {});
+        strictEqual(result.failed.length, 0);
+        strictEqual(result.generated.includes(appSource), true);
+        // app was compiled twice: once before the preferred header was
+        // deleted, once after (its identities changed to the fallback).
+        const invocations: number = parseInt(fs.readFileSync(stateFile, "utf8").trim(), 10);
+        strictEqual(invocations, 3);
     });
 });
