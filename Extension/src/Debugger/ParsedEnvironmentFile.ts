@@ -57,7 +57,38 @@ export class ParsedEnvironmentFile {
                     value = value.replace(/\\n/gm, "\n");
                 }
 
+                // A single-quoted value is literal, so the references inside it must not be
+                // expanded. The quotes come off on the next line, so this has to be read here.
+                // Whitespace outside the closing quote is not part of the value, and leaving it
+                // in hid the quote from the check below.
+                const trimmed: string = value.replace(/\s+$/, "");
+                const singleQuoted: boolean = (trimmed.length > 1) && (trimmed.charAt(0) === "'") && (trimmed.charAt(trimmed.length - 1) === "'");
+                if (singleQuoted) {
+                    value = trimmed;
+                }
+
                 value = value.replace(/(^['"]|['"]$)/g, "");
+
+                // Resolve ${VAR} references against the variables defined so far in the file,
+                // then the process environment. A name we don't know is left as-is rather than
+                // dropped, so ${workspaceFolder} and the other launch variables still resolve
+                // from the debug configuration.
+                //
+                // This parser's output goes on to expandAllStrings (configurationProvider.expand),
+                // which substitutes every ${...} it knows and warns about the rest, so a value has
+                // to be written in a form that expansion leaves alone when it is meant to stay
+                // literal. ${dollar} is that form: expansion skips it and collapses it to a plain
+                // $ once it is done, so the debuggee is the only place that sees the raw text.
+                //
+                // A single-quoted value is protected as a whole, and that covers every ${ in it,
+                // not just the dotenv-style names -- expansion also rewrites ${env:...} and runs
+                // ${command:...}, both matched on anything up to the closing brace. ${dollar}{...}
+                // written by hand is already in the protected form, so it is left as it is.
+                if (singleQuoted) {
+                    value = value.replace(/\$\{(?!dollar\}\{)/g, "${dollar}{");
+                } else {
+                    value = ParsedEnvironmentFile.resolveReferences(value, (name: string) => ParsedEnvironmentFile.lookup(name, env));
+                }
 
                 env.set(key, value);
             } else {
@@ -85,5 +116,59 @@ export class ParsedEnvironmentFile {
         }
 
         return new ParsedEnvironmentFile(arrayEnv, warning);
+    }
+
+    /**
+     * Resolve the references the file can actually answer, and leave the others untouched so
+     * the launch expansion still sees them.
+     *
+     * A backslash is an ordinary character here, the way it is in dotenv: it separates path
+     * segments and it never escapes a reference. tools\${env:USERNAME}\bin therefore keeps both
+     * separators and expands, and a value that has to stay literal is written ${dollar}{VAR} or
+     * as a whole single-quoted value. Guessing from the surrounding characters whether a
+     * backslash was meant as a separator turned out to be unanswerable: .\${env:USERNAME}.log and
+     * prefix\${USER}@example.org differ only by what follows the closing brace.
+     */
+    private static resolveReferences(value: string, known: (name: string) => string | undefined): string {
+        const reference: RegExp = /\$\{([^}]*)\}/g;
+        return value.replace(reference, (full: string, name: string) => {
+            // ${dollar} belongs to the launch expansion, not to this file: it is how a literal
+            // reference is written, so a file that defines a variable called dollar must not be
+            // able to turn it into its own value.
+            if (name === "dollar") {
+                return full;
+            }
+
+            const resolved: string | undefined = /^[\w\.\-]+$/.test(name) ? known(name) : undefined;
+            return resolved !== undefined ? resolved : full;
+        });
+    }
+
+    /**
+     * Environment variable names are case-insensitive on Windows, and the launch configuration
+     * may have spelled the name differently than the reference does, so Path and PATH have to
+     * find each other there.
+     */
+    private static lookup(name: string, env: Map<string, any>): string | undefined {
+        if (env.has(name)) {
+            return env.get(name);
+        }
+
+        if (process.platform === "win32") {
+            const folded: string = name.toLowerCase();
+            for (const key of env.keys()) {
+                if (key.toLowerCase() === folded) {
+                    return env.get(key);
+                }
+            }
+            for (const key of Object.keys(process.env)) {
+                if (key.toLowerCase() === folded) {
+                    return process.env[key];
+                }
+            }
+            return undefined;
+        }
+
+        return process.env[name];
     }
 }
