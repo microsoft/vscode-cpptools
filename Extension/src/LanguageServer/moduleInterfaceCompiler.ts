@@ -467,15 +467,23 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     // make every regeneration schedule another run (an endless loop for a
     // unit with a macro include, which recompiles on every run).
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
+    // Both sides of the comparison below are normalized: an absolute search
+    // path ending in a separator is preserved by the search-path resolution,
+    // while path.dirname (of a dependency) and path.join (of an own output)
+    // strip it -- a raw string comparison would fail and turn the
+    // generator's own .eifc outputs into watched dependencies (which, for
+    // an imported module with a macro include, would schedule a run after
+    // every regeneration indefinitely).
+    const normalizedTargetDir: string = path.resolve(targetDir);
     const ownOutputs: Set<string> = new Set<string>();
     for (const interfaceFilePath of interfaceFilePaths) {
         const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
         for (const candidate of parseModuleFileCandidates(source)) {
-            ownOutputs.add(path.join(targetDir, `${candidate}.eifc`));
+            ownOutputs.add(path.join(normalizedTargetDir, `${candidate}.eifc`));
         }
         const recordedFile: string | undefined = metadata?.units?.[interfaceFilePath]?.file;
         if (recordedFile !== undefined) {
-            ownOutputs.add(path.join(targetDir, recordedFile));
+            ownOutputs.add(path.join(normalizedTargetDir, recordedFile));
         }
     }
     const dependencies: Set<string> = new Set<string>();
@@ -485,8 +493,8 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
             interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? []);
         hasUnknownDependencies = hasUnknownDependencies || scan.hasUnknownDependencies;
         for (const dependency of scan.dependencies) {
-            if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === targetDir) {
-                if (ownOutputs.has(dependency)) {
+            if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === normalizedTargetDir) {
+                if (ownOutputs.has(path.join(normalizedTargetDir, path.basename(dependency)))) {
                     // This generator's own output: not an input to watch.
                     continue;
                 }
@@ -503,6 +511,57 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
         }
     }
     return { dependencies: Array.from(dependencies), hasUnknownDependencies };
+}
+
+/**
+ * The module interface files this generator produces for the given units:
+ * every candidate file name of each unit's declaration plus the recorded
+ * output's name. Callers use the set to recognize (and ignore) the
+ * generator's own output events.
+ */
+export async function getOwnModuleOutputFiles(interfaceFilePaths: string[], targetDir: string): Promise<Set<string>> {
+    const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
+    const ownOutputs: Set<string> = new Set<string>();
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
+        for (const candidate of parseModuleFileCandidates(source)) {
+            ownOutputs.add(path.resolve(targetDir, `${candidate}.eifc`));
+        }
+        const recordedFile: string | undefined = metadata?.units?.[interfaceFilePath]?.file;
+        if (recordedFile !== undefined) {
+            ownOutputs.add(path.resolve(targetDir, recordedFile));
+        }
+    }
+    return ownOutputs;
+}
+
+/**
+ * Whether the given path is one of the generator's own artifacts in the
+ * target directory: a module interface file the generator produces (from
+ * the given own-output set), the generation metadata file, or anything
+ * inside a generation lock directory (including its renamed takeover and
+ * release variants). Callers exclude these from the events that schedule a
+ * regeneration, so the generation's own writes cannot trigger another run;
+ * every other file under the target directory (e.g. a compilation input
+ * such as a macro-included header living there) still triggers one.
+ */
+export function isGeneratorArtifact(filePath: string, targetDir: string, ownOutputFiles: Set<string>): boolean {
+    const resolvedPath: string = path.resolve(filePath);
+    if (ownOutputFiles.has(resolvedPath)) {
+        return true;
+    }
+    const relativePath: string = path.relative(path.resolve(targetDir), resolvedPath);
+    if (relativePath === "") {
+        // The target directory itself (e.g. its creation by the first
+        // generation).
+        return true;
+    }
+    if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+        return false;
+    }
+    const segments: string[] = relativePath.split(path.sep);
+    const firstSegment: string = segments[0];
+    return firstSegment === metadataFileName || firstSegment.startsWith(generationLockDirName);
 }
 
 /**
@@ -585,6 +644,23 @@ async function outputIdentityMatches(moduleFile: string, identity: OutputIdentit
         return false;
     }
     return createHash("sha1").update(content).digest("hex") === identity.digest;
+}
+
+/**
+ * Whether the given file was CREATED or CHANGED relative to the given
+ * pre-invocation identity: a missing file that now exists, or a difference
+ * in size, mtime, OR content digest (a timestamp-preserving rewrite of
+ * same-sized content still counts as changed).
+ */
+async function outputFileChanged(moduleFile: string, identityBefore: OutputIdentity | undefined): Promise<boolean> {
+    const identityNow: OutputIdentity | undefined = await statOutputIdentity(moduleFile);
+    if (identityNow === undefined) {
+        return false;
+    }
+    return identityBefore === undefined
+        || identityNow.size !== identityBefore.size
+        || identityNow.mtimeMs !== identityBefore.mtimeMs
+        || identityNow.digest !== identityBefore.digest;
 }
 
 /**
@@ -1786,6 +1862,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
     const inputsChanged: Set<string> = new Set<string>();
+    // Units whose module interface file was overwritten (or removed) by the
+    // compilation of a DUPLICATE declaration -- a collision that is only
+    // detectable after the duplicate compiled, because its declaration is
+    // conditionally ambiguous. The files are named only by module name, so
+    // the duplicate's compilation replaced the owner's output: the owner is
+    // regenerated in the next pass, so the first declaration's interface --
+    // not the duplicate's -- is the one left on disk.
+    const outputOverwritten: Set<string> = new Set<string>();
     // Record the start of the compilation loop: only files whose mtime is
     // at or after this time are considered produced by this run.
     const compilationStartTime: number = Date.now();
@@ -1814,21 +1898,28 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // so importing code cannot distinguish the outputs -- the duplicate
     // units are reported as failures (the first declaration wins) so the
     // user can see why an importer resolves the wrong module, and they are
-    // not compiled.
+    // not compiled. Only CERTAIN names are considered here: a unit whose
+    // declaration is conditionally ambiguous resolves to its actual output
+    // name only after compilation (the inactive branch's name is not what
+    // the compiler produces), so ambiguous units are checked against the
+    // RESOLVED names after they compile (see resolvedModuleFileNames).
+    const resolvedModuleFileNames: Map<string, string> = new Map<string, string>();
     {
-        const firstUnitOfModuleFile: Map<string, string> = new Map<string, string>();
+        const firstUnitOfCertainModuleFile: Map<string, string> = new Map<string, string>();
         for (const interfaceFilePath of interfaceFilePaths) {
+            if (ambiguousModuleUnits.has(interfaceFilePath)) {
+                continue;
+            }
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             if (moduleFileName === undefined) {
                 continue;
             }
             const moduleFile: string = `${moduleFileName}.eifc`;
-            const firstUnit: string | undefined = firstUnitOfModuleFile.get(moduleFile);
+            const firstUnit: string | undefined = firstUnitOfCertainModuleFile.get(moduleFile);
             if (firstUnit === undefined) {
-                firstUnitOfModuleFile.set(moduleFile, interfaceFilePath);
+                firstUnitOfCertainModuleFile.set(moduleFile, interfaceFilePath);
             } else {
-                const duplicateError: string =
-                    `duplicate module name '${moduleFileName}' (also declared by ${firstUnit}); only the first declaration is generated`;
+                const duplicateError: string = duplicateModuleError(moduleFile, firstUnit);
                 result.failed.push({ file: interfaceFilePath, error: duplicateError });
                 // The lastError entry keeps the unit out of the pending
                 // re-add loop (it must not be compiled in a later pass);
@@ -1872,6 +1963,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             const needsCompilation: boolean =
                 lastError.has(interfaceFilePath)
                 || inputsChanged.has(interfaceFilePath)
+                // The unit's output was replaced by a duplicate's
+                // compilation: regenerate it (its own last compilation in
+                // this run says nothing about the file on disk now).
+                || outputOverwritten.has(interfaceFilePath)
                 || (previousRecord === undefined && !everCompiledThisRun)
                 || (previousRecord !== undefined && !unitConfigMatches(previousRecord, options) && !everCompiledThisRun)
                 || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
@@ -1916,21 +2011,28 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // check compares mtimes). The unit is retried in that case.
             const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
             inputsChanged.delete(interfaceFilePath);
-            // The states of ALL the unit's candidate output files BEFORE the
-            // invocation: comparing them with the states afterwards shows
-            // which files THIS invocation wrote (a pre-existing file with a
-            // future mtime -- e.g. from a clock-skewed filesystem -- must
-            // never be mistaken for an output of this compilation, not even
-            // when spawning the compiler fails).
+            outputOverwritten.delete(interfaceFilePath);
+            // The identities (size, mtime, AND content digest) of ALL the
+            // unit's candidate output files BEFORE the invocation:
+            // comparing them with the identities afterwards shows which
+            // files THIS invocation wrote. The digest matters because a
+            // timestamp-preserving wrapper can replace a file with
+            // different, same-sized content without changing either stat
+            // field -- which would make success verification reject a valid
+            // rebuild, and the failure cleanup leave a partial output
+            // behind. (A pre-existing file with a future mtime -- e.g. from
+            // a clock-skewed filesystem -- must never be mistaken for an
+            // output of this compilation, not even when spawning the
+            // compiler fails.)
             const candidates: string[] = moduleCandidates.get(interfaceFilePath) ?? [];
-            const candidateOutputsBefore: Map<string, fs.Stats | undefined> = new Map<string, fs.Stats | undefined>();
+            const candidateOutputsBefore: Map<string, OutputIdentity | undefined> = new Map<string, OutputIdentity | undefined>();
             for (const candidate of candidates) {
                 const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
-                candidateOutputsBefore.set(candidateFile, await fs.promises.stat(candidateFile).catch(() => undefined));
+                candidateOutputsBefore.set(candidateFile, await statOutputIdentity(candidateFile));
             }
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
-            const outputStatBefore: fs.Stats | undefined = expectedOutput
+            const outputIdentityBefore: OutputIdentity | undefined = expectedOutput
                 ? candidateOutputsBefore.get(expectedOutput) : undefined;
             const spawned: CompilerInvocationResult = await invokeCompiler(
                 options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
@@ -1950,15 +2052,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             if (!await writeGenerationLockHeartbeat(lock)) {
                 return abortOnLostLock();
             }
-            // The candidate files this invocation CHANGED (created, or
-            // with a different mtime or size than before the invocation).
+            // The candidate files this invocation CREATED or CHANGED
+            // (size, mtime, or content digest) -- see outputFileChanged.
             const changedCandidateFiles: string[] = [];
-            for (const [candidateFile, statBefore] of candidateOutputsBefore) {
-                const statAfter: fs.Stats | undefined = await fs.promises.stat(candidateFile).catch(() => undefined);
-                if (statAfter !== undefined
-                    && (statBefore === undefined
-                        || statAfter.mtimeMs !== statBefore.mtimeMs
-                        || statAfter.size !== statBefore.size)) {
+            for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
+                if (await outputFileChanged(candidateFile, identityBefore)) {
                     changedCandidateFiles.push(candidateFile);
                 }
             }
@@ -1969,17 +2067,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // pre-existing file -- especially after a configuration
                 // change, the stale file must not be recorded as the new
                 // configuration's output. The file counts as written only
-                // when the invocation CREATED it or CHANGED it (mtime or
-                // size): a pre-existing file -- even one whose mtime is in
-                // the future (clock skew, copied or extracted files), which
-                // would satisfy a naive "mtime >= invocation start" check --
-                // is not this invocation's output.
-                const outputStat: fs.Stats | undefined = expectedOutput
-                    ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
-                let producedByThisInvocation: boolean = outputStat !== undefined
-                    && (outputStatBefore === undefined
-                        || outputStat.mtimeMs !== outputStatBefore.mtimeMs
-                        || outputStat.size !== outputStatBefore.size);
+                // when the invocation CREATED it or CHANGED it (size, mtime,
+                // or content): a pre-existing file -- even one whose mtime
+                // is in the future (clock skew, copied or extracted files),
+                // which would satisfy a naive "mtime >= invocation start"
+                // check -- is not this invocation's output.
+                let producedByThisInvocation: boolean = expectedOutput !== ""
+                    && await outputFileChanged(expectedOutput, outputIdentityBefore);
                 if (!producedByThisInvocation && ambiguousModuleUnits.has(interfaceFilePath)) {
                     // The unit's module declaration is conditionally
                     // ambiguous and the compiler did not produce the
@@ -2025,13 +2119,89 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         }
                     }
                 }
+                // The unit's RESOLVED module file (the predicted name, or
+                // the adopted candidate for a conditionally ambiguous
+                // declaration). Check it against the names other units have
+                // already RESOLVED to in this run: a collision means two
+                // sources produce the same module interface file (the
+                // up-front detection cannot see this for ambiguous
+                // declarations, whose inactive-branch names differ from
+                // what the compiler produces).
+                const resolvedModuleFile: string = `${moduleFileNames.get(interfaceFilePath) ?? ""}.eifc`;
+                let conflictingUnit: string | undefined;
+                for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
+                    if (otherUnit !== interfaceFilePath && otherModuleFile === resolvedModuleFile) {
+                        conflictingUnit = otherUnit;
+                        break;
+                    }
+                }
+                // Of two units resolving to the same module file, the FIRST
+                // DECLARATION IN FILE ORDER wins -- the rule the up-front
+                // detection applies to certain names -- whichever of them
+                // compiled first ("first to resolve" would depend on which
+                // units happened to be up to date, and could flip between
+                // runs). The other unit is the duplicate.
+                let ownerToRegenerate: string | undefined;
+                let displacedDuplicate: string | undefined;
+                if (conflictingUnit !== undefined) {
+                    if (interfaceFilePaths.indexOf(interfaceFilePath) < interfaceFilePaths.indexOf(conflictingUnit)) {
+                        // This unit comes first: it wins, and the unit that
+                        // had already resolved to the same module file is
+                        // the duplicate.
+                        displacedDuplicate = conflictingUnit;
+                    } else {
+                        // This unit is the duplicate.
+                        ownerToRegenerate = conflictingUnit;
+                    }
+                }
                 if (expectedOutput && !producedByThisInvocation) {
                     lastError.set(interfaceFilePath, "compiler exited successfully but did not produce the expected module interface file");
                     log(`module interface file generation failed for ${interfaceFilePath}: compiler exited successfully but did not produce ${path.basename(expectedOutput)}`);
+                } else if (ownerToRegenerate !== undefined) {
+                    // The duplicate compiled AFTER its owner and -- the
+                    // files being named only by module name -- overwrote the
+                    // owner's module interface file: the owner's output is
+                    // regenerated in the next pass, so the first
+                    // declaration's interface is the one left on disk.
+                    outputOverwritten.add(ownerToRegenerate);
+                    const duplicateError: string = duplicateModuleError(resolvedModuleFile, ownerToRegenerate);
+                    result.failed.push({ file: interfaceFilePath, error: duplicateError });
+                    // The lastError entry keeps the unit out of the pending
+                    // re-add loop (it must not be compiled again in this
+                    // run); the failure itself is already recorded above.
+                    lastError.set(interfaceFilePath, duplicateError);
+                    pending.delete(interfaceFilePath);
+                    log(`module interface file generation failed for ${interfaceFilePath}: ${duplicateError}`);
+                    // The compilation changed the directory (it replaced
+                    // the owner's output): a following pass is needed for
+                    // the owner's regeneration.
+                    ++compiledThisPass;
                 } else {
+                    if (displacedDuplicate !== undefined) {
+                        // This unit comes first in file order and compiled
+                        // AFTER the other unit, so its output is the one on
+                        // disk now (it replaced the duplicate's). The
+                        // duplicate's earlier successful compilation is
+                        // undone as far as this run is concerned: it is not
+                        // a generated unit and keeps no state of a
+                        // successful compilation.
+                        resolvedModuleFileNames.delete(displacedDuplicate);
+                        everCompiled.delete(displacedDuplicate);
+                        lastSuccessfulDependencies.delete(displacedDuplicate);
+                        lastSuccessfulFingerprints.delete(displacedDuplicate);
+                        lastSuccessfulUnresolvedIncludes.delete(displacedDuplicate);
+                        const duplicateError: string = duplicateModuleError(resolvedModuleFile, interfaceFilePath);
+                        result.failed.push({ file: displacedDuplicate, error: duplicateError });
+                        lastError.set(displacedDuplicate, duplicateError);
+                        // The duplicate may still be pending for a re-check
+                        // in this pass: it must not compile again.
+                        pending.delete(displacedDuplicate);
+                        log(`module interface file generation failed for ${displacedDuplicate}: ${duplicateError}`);
+                    }
                     pending.delete(interfaceFilePath);
                     lastError.delete(interfaceFilePath);
                     everCompiled.add(interfaceFilePath);
+                    resolvedModuleFileNames.set(interfaceFilePath, resolvedModuleFile);
                     // Retain the dependency identities and the input
                     // fingerprint this successful compilation consumed:
                     // subsequent re-checks and the metadata compare against
@@ -2059,12 +2229,40 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // filesystem -- was not written by this compilation and is
                 // left alone (older files are either previously generated,
                 // retried via the failedSources metadata, or user-supplied).
+                let overwroteOwnerOutput: boolean = false;
                 for (const changedFile of changedCandidateFiles) {
+                    // A changed candidate that is ANOTHER unit's resolved
+                    // output: this unit wrote over the module file another
+                    // unit generated -- it is a duplicate of that module
+                    // (whose declaration is conditionally ambiguous, so the
+                    // collision could not be detected up front). The partial
+                    // output is removed like any other, and the owner
+                    // regenerates its output in the next pass.
+                    for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
+                        if (otherUnit !== interfaceFilePath && path.join(targetDir, otherModuleFile) === changedFile) {
+                            outputOverwritten.add(otherUnit);
+                            overwroteOwnerOutput = true;
+                        }
+                    }
                     await fs.promises.unlink(changedFile).catch(() => undefined);
                     log(`removed the partial module interface file of the failed compilation: ${path.basename(changedFile)}`);
                 }
-                lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
-                log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
+                const failureMessage: string = spawned.output || spawned.error.message;
+                lastError.set(interfaceFilePath, failureMessage);
+                log(`module interface file generation failed for ${interfaceFilePath}: ${failureMessage}`);
+                if (overwroteOwnerOutput) {
+                    // Report the failure now and take the unit out of this
+                    // run: a later pass would retry it (a failed unit is
+                    // retried while other units make progress, in case a
+                    // dependency appears), and every retry would destroy the
+                    // owner's regenerated output again. The next run retries
+                    // it. The compilation changed the directory (it removed
+                    // the owner's output): a following pass is needed for
+                    // the owner's regeneration.
+                    result.failed.push({ file: interfaceFilePath, error: failureMessage });
+                    pending.delete(interfaceFilePath);
+                    ++compiledThisPass;
+                }
             }
             if (await inputRevisionsChanged(inputSnapshot.revisions)) {
                 // The source or a dependency changed while the compiler was
@@ -2118,6 +2316,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // does not reflect the current source. Record the failure so
             // the next run retries.
             result.failed.push({ file: interfaceFilePath, error: "the source or a dependency changed during compilation" });
+        } else if (outputOverwritten.has(interfaceFilePath)) {
+            // The unit's output was replaced by a duplicate's compilation
+            // and it was not regenerated afterwards (the pass limit was
+            // reached): the file on disk is not this unit's interface.
+            // Record the failure so the next run retries.
+            result.failed.push({ file: interfaceFilePath, error: "the module interface file was overwritten by a duplicate declaration and was not regenerated" });
         } else if (!everCompiled.has(interfaceFilePath)) {
             // The unit was never successfully compiled.
             result.failed.push({ file: interfaceFilePath, error: "not generated" });
@@ -2255,6 +2459,16 @@ function quoteForCmd(arg: string): string {
         return `"${arg.replace(/"/g, '""')}"`;
     }
     return arg;
+}
+
+/**
+ * The failure reported for a unit that declares a module name another unit
+ * of the workspace also declares: the module interface files are named only
+ * by module name, so importing code cannot distinguish the outputs. The
+ * unit earlier in file order (the given one) is the one generated.
+ */
+function duplicateModuleError(moduleFile: string, firstUnit: string): string {
+    return `duplicate module name '${moduleFile.substring(0, moduleFile.length - ".eifc".length)}' (also declared by ${firstUnit}); only the first declaration is generated`;
 }
 
 /**

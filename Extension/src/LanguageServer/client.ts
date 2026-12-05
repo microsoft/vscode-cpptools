@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getOwnModuleOutputFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -3089,6 +3089,11 @@ export class DefaultClient implements Client {
         }
         let dependencies: string[];
         let hasUnknownDependencies: boolean = false;
+        // The generator's own artifacts (its module interface files, the
+        // metadata, the lock directories) never schedule a regeneration:
+        // a recursive directory watcher that covers the output directory
+        // would otherwise feed the generation's own writes back into it.
+        let ownOutputFiles: Set<string> = new Set<string>();
         try {
             const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
             const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
@@ -3100,9 +3105,16 @@ export class DefaultClient implements Client {
             // The dependency scan failed: keep the current watchers.
             return;
         }
-        // The client may have been disposed while the dependency scan was
-        // awaited (dispose clears this.moduleFileGeneration): do not
-        // recreate watchers on the disposed client.
+        try {
+            // Best effort: without the set, only the metadata and lock
+            // artifacts are filtered.
+            ownOutputFiles = await getOwnModuleOutputFiles(interfaceFiles, generationSettings.targetDir);
+        } catch {
+            // See above.
+        }
+        // The client may have been disposed while the scans were awaited
+        // (dispose clears this.moduleFileGeneration): do not recreate
+        // watchers on the disposed client.
         if (this.moduleFileGeneration !== generationSettings) {
             return;
         }
@@ -3116,13 +3128,28 @@ export class DefaultClient implements Client {
             // Some units have dependencies whose actual identity is
             // unknowable (a macro include, an #include_next, or a
             // depth-limited scan): the underlying headers cannot be watched
-            // individually, so the CONFIGURED INCLUDE DIRECTORIES are
+            // individually, so the directories searched for includes are
             // watched (recursively) -- editing a header there must schedule
             // a regeneration, not only recompile at the next scheduled run.
-            // Relative include directories resolve against the target
-            // directory (the compiler's working directory).
+            // The CONFIGURED INCLUDE DIRECTORIES (relative ones resolve
+            // against the target directory, the compiler's working
+            // directory)...
             for (const dir of extractIncludeDirs(generationSettings.extraArgs)) {
                 wanted.add(path.resolve(generationSettings.targetDir, dir));
+            }
+            // ...and, since a quoted macro include resolves beside the
+            // INCLUDING file first, the directories of the interface
+            // sources and of every resolved header dependency (the
+            // workspace extension glob covers only known header
+            // extensions, so e.g. a macro-included "api.inc" beside a
+            // .cppm has no other watcher).
+            for (const interfaceFile of interfaceFiles) {
+                wanted.add(path.dirname(interfaceFile));
+            }
+            for (const dependency of dependencies) {
+                if (fs.existsSync(dependency) && fs.statSync(dependency).isFile()) {
+                    wanted.add(path.dirname(dependency));
+                }
             }
         }
         // Dispose the watchers of dependencies that are no longer tracked.
@@ -3157,18 +3184,18 @@ export class DefaultClient implements Client {
                     false /* ignoreDeleteEvents */);
             const scheduleRegeneration: (uri?: vscode.Uri) => void = (uri?: vscode.Uri): void => {
                 if (isDirectory && uri !== undefined) {
-                    // The recursive watcher of a configured include directory
-                    // may cover the generation's own output directory (e.g.
-                    // an include directory of ${workspaceFolder} with an
+                    // The recursive watcher of a searched directory may
+                    // cover the generation's own output directory (e.g. an
+                    // include directory of ${workspaceFolder} with an
                     // in-workspace output directory): the generation's own
-                    // writes -- module interface files, the metadata, the
-                    // lock -- must not schedule another run (units with
-                    // unknowable dependencies recompile on every run, so
-                    // this would be an endless compile/refresh loop).
-                    const relativePath: string = path.relative(targetDir, path.resolve(uri.fsPath));
-                    const insideTargetDir: boolean = relativePath === ""
-                        || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
-                    if (insideTargetDir) {
+                    // artifacts -- its module interface files, the metadata,
+                    // the lock directories -- must not schedule another run
+                    // (units with unknowable dependencies recompile on every
+                    // run, so this would be an endless compile/refresh
+                    // loop). Every OTHER file under the output directory
+                    // (e.g. a compilation input such as a macro-included
+                    // header living there) still schedules one.
+                    if (isGeneratorArtifact(uri.fsPath, targetDir, ownOutputFiles)) {
                         return;
                     }
                 }

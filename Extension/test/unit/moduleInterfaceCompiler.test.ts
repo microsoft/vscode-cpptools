@@ -16,7 +16,10 @@ import {
     generateModuleFiles,
     generationLockTimeouts,
     getEdgStandardArgs,
+    getOwnModuleOutputFiles,
+    isGeneratorArtifact,
     isModuleInterfaceFileName,
+    ModuleCompilerOptions,
     moduleFileNeedsRegeneration,
     ModuleFileGenerationResult,
     parseModuleFileCandidates,
@@ -661,6 +664,34 @@ describe('module file generation configuration invalidation', () => {
         return scriptPath;
     }
 
+    /**
+     * A fake compiler that writes <module name>.eifc for the LAST module
+     * declaration of the source (the active `#else` branch of a conditional
+     * declaration, or the single declaration), with the source's base name
+     * as the content -- so tests can tell which unit's output is on disk.
+     * It exits with code 1 for the sources whose base name is in failFor
+     * (after writing the output), and 0 for the others.
+     */
+    function writeDeclarationCompiler(dir: string, failFor: string[] = []): string {
+        const scriptPath: string = path.join(dir, "declarationCompiler.js");
+        fs.writeFileSync(scriptPath, [
+            "const fs = require('fs');",
+            "const p = require('path');",
+            "const source = process.argv[process.argv.length - 1];",
+            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([\\w:]+)\\s*;/g), m => m[1].replace(':', '-'));",
+            "fs.writeFileSync(p.join(process.cwd(), names[names.length - 1] + '.eifc'), p.basename(source));",
+            `process.exit(${JSON.stringify(failFor)}.includes(p.basename(source)) ? 1 : 0);`
+        ].join("\n"));
+        const wrapperPath: string = path.join(dir, process.platform === "win32" ? "declarationCompiler.cmd" : "declarationCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(wrapperPath, `@echo off\r\nnode "${scriptPath}" %*\r\n`);
+        } else {
+            fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec node "${scriptPath}" "$@"\n`);
+            fs.chmodSync(wrapperPath, "755");
+        }
+        return wrapperPath;
+    }
+
     it('forces regeneration when the configuration changes and resets after compilation', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -1106,6 +1137,242 @@ describe('module file generation configuration invalidation', () => {
         const tracked = await collectTrackedDependencies([producer, importer], dir);
         strictEqual(tracked.dependencies.includes(path.join(dir, "actual.eifc")), false);
         strictEqual(tracked.dependencies.includes(path.join(dir, "alternate.eifc")), false);
+    });
+
+    it('excludes own outputs when the search path ends with a separator', async () => {
+        const dir: string = makeTempDir();
+        const producer: string = path.join(dir, "math.cppm");
+        const importer: string = path.join(dir, "app.cppm");
+        fs.writeFileSync(producer, "export module math;\n");
+        fs.writeFileSync(importer, "export module app;\nimport math;\n");
+        // An absolute search path ending in a separator (preserved by the
+        // search-path resolution): the own-output comparison must still
+        // recognize the generator's output, or it becomes a watched
+        // dependency that schedules a run after every regeneration.
+        const targetDirWithSeparator: string = dir + path.sep;
+        const tracked = await collectTrackedDependencies([producer, importer], targetDirWithSeparator);
+        strictEqual(tracked.dependencies.includes(path.join(dir, "math.eifc")), false);
+    });
+
+    it('recognizes only the generator\'s own artifacts', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const ownOutputs: Set<string> = await getOwnModuleOutputFiles([source], dir);
+        // The generator's own output, the metadata, and the lock
+        // directories (including the renamed takeover/release variants).
+        strictEqual(isGeneratorArtifact(path.join(dir, "math.eifc"), dir, ownOutputs), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.json"), dir, ownOutputs), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock"), dir, ownOutputs), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock", "owner"), dir, ownOutputs), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock.stale.1.2"), dir, ownOutputs), true);
+        // Any other file under the output directory is a compilation
+        // input (e.g. a macro-included header living there), and anything
+        // outside the directory is unrelated: neither is an artifact.
+        strictEqual(isGeneratorArtifact(path.join(dir, "api.inc"), dir, ownOutputs), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "sub", "values.h"), dir, ownOutputs), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "..", "elsewhere.h"), dir, ownOutputs), false);
+        // A user-supplied module interface file the generator does not
+        // produce is NOT an artifact (its replacement must schedule a run).
+        strictEqual(isGeneratorArtifact(path.join(dir, "foreign.eifc"), dir, ownOutputs), false);
+    });
+
+    /**
+     * A compiler that rewrites the output with DIFFERENT, same-sized content
+     * (toggling every byte) and then restores the pre-invocation mtime: only
+     * the content digest can tell that the invocation wrote the file.
+     */
+    function writeTimestampPreservingCompiler(dir: string, moduleName: string, exitCode: number): string {
+        const scriptPath: string = path.join(dir, "preservingCompiler.js");
+        fs.writeFileSync(scriptPath, [
+            "const fs = require('fs');",
+            "const p = require('path');",
+            `const out = p.join(process.cwd(), ${JSON.stringify(moduleName + ".eifc")});`,
+            "if (fs.existsSync(out)) {",
+            "    const st = fs.statSync(out);",
+            "    const buf = fs.readFileSync(out);",
+            "    const changed = Buffer.from(buf.map(b => b ^ 0x01));",
+            "    fs.writeFileSync(out, changed);",
+            "    const t = new Date(st.mtimeMs);",
+            "    fs.utimesSync(out, t, t);",
+            "} else {",
+            "    fs.writeFileSync(out, 'fake');",
+            "}",
+            `process.exit(${exitCode});`
+        ].join("\n"));
+        const wrapperPath: string = path.join(dir, process.platform === "win32" ? "preservingCompiler.cmd" : "preservingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(wrapperPath, `@echo off\r\nnode "${scriptPath}"\r\n`);
+        } else {
+            fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec node "${scriptPath}"\n`);
+            fs.chmodSync(wrapperPath, "755");
+        }
+        return wrapperPath;
+    }
+
+    it('accepts a rebuild that rewrote same-sized content at a preserved timestamp', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeTimestampPreservingCompiler(dir, "math", 0);
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        const contentBefore: string = fs.readFileSync(path.join(dir, "math.eifc"), "utf8");
+        // The CONFIGURATION changes (compiler arguments), forcing a rebuild.
+        // The rebuild rewrites the output with same-sized content at the
+        // preserved mtime -- the digest comparison must recognize it as
+        // produced (a stat-only comparison would reject the valid rebuild
+        // and report the unit as failed).
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: ["--define_macro", "REBUILD"], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 1);
+        const contentAfter: string = fs.readFileSync(path.join(dir, "math.eifc"), "utf8");
+        strictEqual(contentAfter.length, contentBefore.length);
+        strictEqual(contentAfter !== contentBefore, true);
+    });
+
+    it('removes a partial output rewritten at a preserved timestamp after a failure', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A pre-existing output, and a FAILING compiler that rewrites it
+        // with same-sized content at the preserved mtime: the digest
+        // comparison must recognize the invocation's write and remove the
+        // partial output.
+        fs.writeFileSync(path.join(dir, "math.eifc"), "fake");
+        const compiler: string = writeTimestampPreservingCompiler(dir, "math", 1);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+    });
+
+    it('does not reject duplicates on the inactive branch of ambiguous declarations', async () => {
+        const dir: string = makeTempDir();
+        const first: string = path.join(dir, "a.cppm");
+        const second: string = path.join(dir, "b.cppm");
+        // Both units declare "dup" in an inactive #ifdef branch and
+        // distinct names in their active #else branches: they are not
+        // duplicates (the compiler produces a.eifc and b.eifc), so both
+        // must be generated -- the up-front detection defers ambiguous
+        // declarations to their resolved names.
+        fs.writeFileSync(first, "#ifdef USE_DUP\nexport module dup;\n#else\nexport module a;\n#endif\n");
+        fs.writeFileSync(second, "#ifdef USE_DUP\nexport module dup;\n#else\nexport module b;\n#endif\n");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "perSourceCompiler.cmd" : "perSourceCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo fake > "%%~na.eifc"\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo fake > "$name.eifc" ;;\n    esac\ndone\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [first, second], dir, () => {});
+        strictEqual(result.failed.length, 0);
+        strictEqual(result.generated.length, 2);
+        ok(result.generated.includes(first));
+        ok(result.generated.includes(second));
+    });
+
+    it('reports a duplicate that only appears once ambiguous declarations resolve', async () => {
+        const dir: string = makeTempDir();
+        const certain: string = path.join(dir, "b.cppm");
+        const ambiguous: string = path.join(dir, "a.cppm");
+        // "b" certainly declares "dup"; "a"'s active #else branch also
+        // resolves to "dup" (its compiler writes dup.eifc). The collision
+        // is only visible once "a" resolves, and "a" (later in file order)
+        // is then reported as a duplicate.
+        fs.writeFileSync(certain, "export module dup;\n");
+        fs.writeFileSync(ambiguous, "#ifdef USE_OTHER\nexport module other;\n#else\nexport module dup;\n#endif\n");
+        const compiler: string = writeDeclarationCompiler(dir);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [certain, ambiguous], dir, () => {});
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], certain);
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, ambiguous);
+        ok(result.failed[0].error.includes("duplicate module name 'dup' (also declared by " + certain));
+        // The duplicate compiled AFTER the first declaration and overwrote
+        // its module interface file: the first declaration's output is
+        // regenerated, so it is the one left on disk.
+        strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "b.cppm");
+    });
+
+    it('lets the first declaration in file order win a duplicate resolved from an ambiguous declaration', async () => {
+        const dir: string = makeTempDir();
+        const ambiguous: string = path.join(dir, "a.cppm");
+        const certain: string = path.join(dir, "b.cppm");
+        // The ambiguous unit comes FIRST in file order and resolves to the
+        // name the certain unit declares: the ambiguous unit wins -- the
+        // same rule as the up-front detection, whichever unit compiled
+        // first -- and the certain unit is the duplicate.
+        fs.writeFileSync(ambiguous, "#ifdef USE_OTHER\nexport module other;\n#else\nexport module dup;\n#endif\n");
+        fs.writeFileSync(certain, "export module dup;\n");
+        const compiler: string = writeDeclarationCompiler(dir);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [ambiguous, certain], dir, () => {});
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], ambiguous);
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, certain);
+        ok(result.failed[0].error.includes("duplicate module name 'dup'"));
+        strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "a.cppm");
+    });
+
+    it('keeps the first declaration\'s output when an up-to-date owner is overwritten by a resolved duplicate', async () => {
+        const dir: string = makeTempDir();
+        const certain: string = path.join(dir, "b.cppm");
+        const ambiguous: string = path.join(dir, "a.cppm");
+        fs.writeFileSync(certain, "export module dup;\n");
+        fs.writeFileSync(ambiguous, "#ifdef USE_OTHER\nexport module other;\n#else\nexport module dup;\n#endif\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeDeclarationCompiler(dir), extraArgs: [], cppStandard: undefined };
+        // The first declaration is generated alone, and is up to date.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(options, [certain], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        // The duplicate appears. It compiles BEFORE the up-to-date owner is
+        // re-checked, and overwrites the owner's output: "first to resolve"
+        // would make it the winner here and flip the result between runs.
+        // The owner -- first in file order -- wins instead: it is
+        // regenerated, the duplicate is reported, and every later run
+        // produces the same outcome.
+        for (let run: number = 0; run < 2; ++run) {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(options, [certain, ambiguous], dir, () => {});
+            strictEqual(result.generated.length, 1, `run ${run}: generated`);
+            strictEqual(result.generated[0], certain, `run ${run}: generated unit`);
+            strictEqual(result.failed.length, 1, `run ${run}: failed`);
+            strictEqual(result.failed[0].file, ambiguous, `run ${run}: failed unit`);
+            ok(result.failed[0].error.includes("duplicate module name 'dup'"), `run ${run}: error`);
+            strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "b.cppm", `run ${run}: output on disk`);
+        }
+    });
+
+    it('regenerates the owner\'s output when a resolved duplicate fails after overwriting it', async () => {
+        const dir: string = makeTempDir();
+        const certain: string = path.join(dir, "b.cppm");
+        const ambiguous: string = path.join(dir, "a.cppm");
+        fs.writeFileSync(certain, "export module dup;\n");
+        fs.writeFileSync(ambiguous, "#ifdef USE_OTHER\nexport module other;\n#else\nexport module dup;\n#endif\n");
+        // The duplicate's compilation writes its output over the first
+        // declaration's and then FAILS: the partial output is removed (not
+        // left for IntelliSense), the duplicate is reported once and not
+        // retried in this run, and the first declaration's output is
+        // regenerated.
+        const compiler: string = writeDeclarationCompiler(dir, ["a.cppm"]);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [certain, ambiguous], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, ambiguous);
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], certain);
+        strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "b.cppm");
     });
 
     it('regenerates when the output was replaced with different contents preserving size and mtime', async () => {
