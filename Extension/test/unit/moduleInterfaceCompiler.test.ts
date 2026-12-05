@@ -3,7 +3,7 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
-import { strictEqual } from 'node:assert';
+import { ok, strictEqual } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -760,6 +760,111 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(fs.readFileSync(moduleFile, "utf8"), "user-supplied");
     });
 
+    it('rejects a successful wrapper when a future-mtime output is unchanged', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // A pre-existing module interface file with a FUTURE modification
+        // time and a wrapper that exits 0 without writing: the success
+        // check must not accept the file on the strength of its mtime
+        // alone (only a file this invocation created or changed counts).
+        fs.writeFileSync(moduleFile, "user-supplied");
+        const futureTime: Date = new Date(Date.now() + 60000);
+        fs.utimesSync(moduleFile, futureTime, futureTime);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "noopCompiler.cmd" : "noopCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.generated.length, 0);
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), "user-supplied");
+    });
+
+    it('regenerates when the output was rewritten by a different generator', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A first generation produces the output and records its identity.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+
+        // Another workspace sharing the directory regenerates the same
+        // module name: the file is rewritten (a different identity) while
+        // all of this unit's inputs stay unchanged.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(path.join(dir, "math.eifc"), "another workspaces module");
+
+        // The next run detects that the output is no longer the one this
+        // unit produced and regenerates it.
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 1);
+        strictEqual(fs.readFileSync(path.join(dir, "math.eifc"), "utf8").includes("fake"), true);
+    });
+
+    it('reports duplicate module names as failures and generates only the first', async () => {
+        const dir: string = makeTempDir();
+        const first: string = path.join(dir, "first.cppm");
+        const second: string = path.join(dir, "second.cppm");
+        fs.writeFileSync(first, "export module dup;\n");
+        fs.writeFileSync(second, "export module dup;\n");
+        // The fake compiler writes "dup.eifc" regardless of which unit it
+        // is invoked for.
+        const compiler: string = writeFakeCompiler(dir, "dup");
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [first, second], dir, () => {});
+        // Only the first declaration is generated; the duplicate is
+        // reported as a failure so the user can see why an importer would
+        // resolve the wrong module.
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], first);
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, second);
+        ok(result.failed[0].error.includes("duplicate module name 'dup'"));
+    });
+
+    it('skips a unit with a stable set of unresolved includes on later runs', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // A system header include that cannot be resolved through the
+        // source directory or any configured include directory: the unit
+        // records the unresolved set, and a STABLE set does not make it
+        // stale on every later run.
+        fs.writeFileSync(source, "module;\n#include <vector>\nexport module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+
+        // Nothing changed: the second run skips the unit (the unresolved
+        // set is the same as at the last successful compilation).
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.generated.length, 0);
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.skipped.includes(source), true);
+    });
+
     it('retries a unit that failed in a previous run even when the configuration matches', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -1045,19 +1150,22 @@ describe('module file generation configuration invalidation', () => {
         }
     });
 
-    it('takes over a lock whose holder process is dead despite a fresh heartbeat', async () => {
+    it('takes over a lock whose holder process is dead and heartbeat is aging', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
         const compiler: string = writeFakeCompiler(dir, "math");
-        // A lock with a FRESH heartbeat but a dead holder process (an
-        // extension host crash right before the heartbeat went stale): the
-        // holder is probed by process id and the lock is taken over
-        // immediately instead of blocking the acquire for a minute.
+        // A lock whose holder process is dead AND whose heartbeat has aged
+        // past the dead-pid bound: a crash stops the heartbeat, so this is
+        // the common crash-recovery shape (the heartbeat age requirement
+        // keeps a live holder in another PID namespace -- whose process id
+        // looks dead to this host -- safe while it is actively generating,
+        // because its heartbeat is fresh).
         const deadPid: number = 2147483647;
         const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
         fs.mkdirSync(lockPath);
-        fs.writeFileSync(path.join(lockPath, "owner"), `${deadPid} ${Date.now()}`);
+        fs.writeFileSync(path.join(lockPath, "owner"),
+            `${deadPid} ${Date.now() - generationLockTimeouts.deadPidStaleMs - 1000}`);
 
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
@@ -1065,6 +1173,34 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.generated.length, 1);
         strictEqual(result.failed.length, 0);
         strictEqual(fs.existsSync(lockPath), false);
+    });
+
+    it('does not take over a dead-pid lock while its heartbeat is still fresh', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A lock whose holder process id looks dead to this host but whose
+        // heartbeat is FRESH: the holder may be alive in another PID
+        // namespace (a container or another host sharing the directory),
+        // actively generating -- the dead-pid probe alone must not take the
+        // lock over. The run waits (and times out) instead.
+        const deadPid: number = 2147483647;
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, "owner"), `${deadPid} ${Date.now()}`);
+        const originalAcquireMs: number = generationLockTimeouts.acquireMs;
+        generationLockTimeouts.acquireMs = 300;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+                [source], dir, () => {});
+            strictEqual(result.generated.length, 0);
+            strictEqual(result.lockContended, true);
+            strictEqual(fs.existsSync(lockPath), true);
+        } finally {
+            generationLockTimeouts.acquireMs = originalAcquireMs;
+        }
     });
 
     it('aborts the generation when the lock is taken over during the run', async () => {

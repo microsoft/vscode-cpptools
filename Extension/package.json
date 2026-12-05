@@ -996,13 +996,13 @@
                     "C_Cpp.intelliSenseModuleSearchPath": {
                         "type": "string",
                         "description": "%c_cpp.configuration.intelliSenseModuleSearchPath.description%",
-                        "scope": "resource",
+                        "scope": "machine-overridable",
                         "markdownDescription": "%c_cpp.configuration.intelliSenseModuleSearchPath.markdownDescription%"
                     },
                     "C_Cpp.intelliSenseModuleCompilerPath": {
                         "type": "string",
                         "description": "%c_cpp.configuration.intelliSenseModuleCompilerPath.description%",
-                        "scope": "resource",
+                        "scope": "machine-overridable",
                         "markdownDescription": "%c_cpp.configuration.intelliSenseModuleCompilerPath.markdownDescription%"
                     },
                     "C_Cpp.intelliSenseModuleCompilerArgs": {
@@ -1011,7 +1011,7 @@
                             "type": "string"
                         },
                         "description": "%c_cpp.configuration.intelliSenseModuleCompilerArgs.description%",
-                        "scope": "resource",
+                        "scope": "machine-overridable",
                         "markdownDescription": "%c_cpp.configuration.intelliSenseModuleCompilerArgs.markdownDescription%"
                     },
                     "C_Cpp.codeFolding": {

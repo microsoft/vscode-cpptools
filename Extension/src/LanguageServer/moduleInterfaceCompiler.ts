@@ -459,9 +459,11 @@ interface InputRevision {
  * successful compilation: later resolution changes -- e.g. a preferred
  * header deleted in favor of a fallback while other units compile -- are
  * detected against them in subsequent checks and recorded in the
- * metadata), and the input fingerprint (a content hash over the source and
+ * metadata), the input fingerprint (a content hash over the source and
  * the resolved inputs, recorded so staleness does not have to trust
- * modification times alone).
+ * modification times alone), and the set of unresolved includes (recorded
+ * so a stable set -- system headers -- does not make the unit stale on
+ * every run).
  */
 interface InputSnapshot {
     /** The input revisions (source, dependencies, watched candidates). */
@@ -470,11 +472,31 @@ interface InputSnapshot {
     dependencies: string[];
     /** The input fingerprint at snapshot time. */
     fingerprint: string;
+    /** The includes that were unresolved at snapshot time. */
+    unresolvedIncludes: string[];
 }
 
 /** The SHA-1 hash of the given file content. */
 function hashContent(content: string): string {
     return createHash("sha1").update(content).digest("hex");
+}
+
+/**
+ * The comparison key of a set of unresolved include names (sorted and
+ * joined): the staleness check compares the current set with the one
+ * recorded at the last successful compilation.
+ */
+function unresolvedIncludeSetKey(unresolvedIncludes: string[]): string {
+    return [...unresolvedIncludes].sort().join("\0");
+}
+
+/**
+ * The identity (size and mtime) of the module interface file at the given
+ * path, or undefined when it does not exist.
+ */
+async function statOutputIdentity(moduleFile: string): Promise<OutputIdentity | undefined> {
+    const stat: fs.Stats | undefined = await fs.promises.stat(moduleFile).catch(() => undefined);
+    return stat === undefined ? undefined : { size: stat.size, mtimeMs: stat.mtimeMs };
 }
 
 /**
@@ -524,7 +546,12 @@ async function snapshotInputRevisions(interfaceFilePath: string, targetDir: stri
         // candidates): mtime -1.
         revisions.push({ path: candidate, mtimeMs: -1 });
     }
-    return { revisions, dependencies: scan.dependencies, fingerprint: inputFingerprint(interfaceFilePath, scan) };
+    return {
+        revisions,
+        dependencies: scan.dependencies,
+        fingerprint: inputFingerprint(interfaceFilePath, scan),
+        unresolvedIncludes: scan.unresolvedIncludes
+    };
 }
 
 /** Whether any input revision changed since the snapshot (including existence changes). */
@@ -551,13 +578,23 @@ const generationLockDirName: string = ".cpptools-module-generation.lock";
 const generationLockOwnerFileName: string = "owner";
 
 /** Generation lock timeouts (overridable in tests). */
-export const generationLockTimeouts: { acquireMs: number; staleMs: number; pollMs: number } = {
+export const generationLockTimeouts: { acquireMs: number; staleMs: number; pollMs: number; deadPidStaleMs: number } = {
     /** How long to wait for a lock held by another live process. */
     acquireMs: 60000,
     /** How long after the last heartbeat a held lock is abandoned (a crashed holder). */
     staleMs: 600000,
     /** The polling interval while waiting for a held lock. */
-    pollMs: 250
+    pollMs: 250,
+    /**
+     * How stale a heartbeat must be before a dead process id alone is
+     * trusted: `process.kill(pid, 0)` only sees the caller's PID namespace,
+     * so a live holder in another container or on another host sharing the
+     * directory (e.g. a network drive) can look dead. Its heartbeat is
+     * fresh while it is generating, so requiring the heartbeat to age past
+     * this bound (comfortably more than a compilation timeout plus the
+     * per-invocation bookkeeping) keeps such a holder's lock safe.
+     */
+    deadPidStaleMs: 60000
 };
 
 /** The owner of a generation lock: the holder's process id and heartbeat. */
@@ -583,13 +620,16 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Whether the given lock owner is abandoned: its holder is known to be
- * dead (a crashed extension host cannot release the lock), or its last
- * heartbeat is older than the staleness threshold.
+ * Whether the given lock owner is abandoned: its last heartbeat is older
+ * than the staleness threshold, or its holder's process id is dead AND the
+ * heartbeat has aged past the dead-pid bound (the pid probe only sees the
+ * caller's PID namespace: a live holder in another namespace sharing the
+ * directory must not be taken over while its heartbeat is fresh).
  */
 function isLockOwnerAbandoned(owner: GenerationLockOwner): boolean {
-    return (owner.pid !== -1 && !isProcessAlive(owner.pid))
-        || Date.now() - owner.time > generationLockTimeouts.staleMs;
+    const heartbeatAge: number = Date.now() - owner.time;
+    return heartbeatAge > generationLockTimeouts.staleMs
+        || (owner.pid !== -1 && !isProcessAlive(owner.pid) && heartbeatAge > generationLockTimeouts.deadPidStaleMs);
 }
 
 /**
@@ -925,6 +965,22 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
      * being reused.
      */
     previousFingerprint?: string;
+    /**
+     * The includes that were unresolved at the last successful compilation.
+     * Unresolved includes only make the unit stale when the SET changed
+     * (e.g. a new `#include <vector>` appeared): a stable unresolved set
+     * (system headers) does not force a recompile of an otherwise current
+     * unit on every run.
+     */
+    previousUnresolvedIncludes?: string[];
+    /**
+     * The identity (size and mtime) of the produced module interface file
+     * at the last generation. A mismatch means the output was rewritten by
+     * a different generator (another workspace sharing the directory with
+     * the same module name): the unit is regenerated so its own output is
+     * restored, instead of silently consuming the other module.
+     */
+    previousOutputIdentity?: OutputIdentity;
 }
 
 /**
@@ -970,14 +1026,34 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
         if (moduleFileStat.mtimeMs < sourceStat.mtimeMs) {
             return true;
         }
+        if (options?.previousOutputIdentity !== undefined
+            && (moduleFileStat.size !== options.previousOutputIdentity.size
+                || moduleFileStat.mtimeMs !== options.previousOutputIdentity.mtimeMs)) {
+            // The output file was rewritten by a different generator (e.g.
+            // another workspace sharing the directory with the same module
+            // name): the file is not the one this unit produced, so the unit
+            // is regenerated to restore its own output.
+            return true;
+        }
         const scan: LocalDependencyScan = await collectLocalDependencies(
             interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? []);
-        if (scan.unresolvedIncludes.length > 0 && treatUnresolvedAsStale) {
-            // An include could not be resolved through the source directory
-            // or the configured include directories (or it is a macro
-            // include whose expansion is unknown): the freshness cannot be
-            // established, so conservatively regenerate.
-            return true;
+        if (treatUnresolvedAsStale) {
+            if (options?.previousUnresolvedIncludes === undefined) {
+                // No set recorded from a previous successful compilation:
+                // any unresolved include makes the freshness unknowable.
+                if (scan.unresolvedIncludes.length > 0) {
+                    return true;
+                }
+            } else if (unresolvedIncludeSetKey(scan.unresolvedIncludes)
+                !== unresolvedIncludeSetKey(options.previousUnresolvedIncludes)) {
+                // The set of unresolved includes changed since the last
+                // successful compilation (e.g. a new `#include <vector>` in
+                // the global module fragment): the compilation inputs
+                // differ. A stable set -- typically system headers, whose
+                // directories are the compiler's built-in paths -- does not
+                // force a recompile of an otherwise current unit.
+                return true;
+            }
         }
         if (options?.previousDependencies !== undefined) {
             // The resolved dependency identities changed since the last
@@ -1061,6 +1137,12 @@ export interface ModuleFileGenerationResult {
 /** The metadata file name used to track the generation configuration. */
 const metadataFileName: string = ".cpptools-module-generation.json";
 
+/** The identity of a produced module interface file (its size and mtime). */
+interface OutputIdentity {
+    size: number;
+    mtimeMs: number;
+}
+
 /** The record of a unit's last successful generation. */
 interface ModuleUnitGenerationRecord {
     /** The .eifc file name in the target directory. */
@@ -1078,6 +1160,23 @@ interface ModuleUnitGenerationRecord {
      * outputs are not reused on the strength of modification times alone.
      */
     fingerprint?: string;
+    /**
+     * The includes that were unresolved at the last successful compilation
+     * (e.g. system headers, whose directories are the compiler's built-in
+     * paths): a unit with unresolved includes is not permanently stale --
+     * only a CHANGE in the set makes it stale, so a `#include <vector>` in
+     * the global module fragment does not force a recompile of an otherwise
+     * current unit on every run.
+     */
+    unresolvedIncludes?: string[];
+    /**
+     * The identity (size and mtime) of the produced module interface file:
+     * outputs are named only by module name, so a file rewritten by a
+     * different generator (another workspace sharing the directory, with
+     * the same module name) must not be mistaken for this unit's output --
+     * an identity mismatch makes the unit stale.
+     */
+    outputIdentity?: OutputIdentity;
 }
 
 /** Metadata tracking the state of the last generation, per interface source. */
@@ -1146,7 +1245,15 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
                 dependencies: Array.isArray(rawRecord.dependencies)
                     ? (rawRecord.dependencies as unknown[]).filter((dependency: unknown): boolean => typeof dependency === "string") as string[]
                     : [],
-                fingerprint: typeof rawRecord.fingerprint === "string" ? rawRecord.fingerprint : undefined
+                fingerprint: typeof rawRecord.fingerprint === "string" ? rawRecord.fingerprint : undefined,
+                unresolvedIncludes: Array.isArray(rawRecord.unresolvedIncludes)
+                    ? (rawRecord.unresolvedIncludes as unknown[]).filter((includeName: unknown): boolean => typeof includeName === "string") as string[]
+                    : undefined,
+                outputIdentity: rawRecord.outputIdentity !== null && typeof rawRecord.outputIdentity === "object"
+                    && typeof (rawRecord.outputIdentity as Record<string, unknown>).size === "number"
+                    && typeof (rawRecord.outputIdentity as Record<string, unknown>).mtimeMs === "number"
+                    ? rawRecord.outputIdentity as OutputIdentity
+                    : undefined
             };
         }
     }
@@ -1369,6 +1476,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // the staleness check compares against them so a content change cannot
     // be masked by misleading modification times.
     const lastSuccessfulFingerprints: Map<string, string> = new Map<string, string>();
+    // The unresolved include sets of each successful compilation in this
+    // run: a stable set (system headers) does not make the unit stale on
+    // the next run's first check.
+    const lastSuccessfulUnresolvedIncludes: Map<string, string[]> = new Map<string, string[]>();
     // Units whose inputs (source or dependencies) changed while their
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
@@ -1395,6 +1506,37 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         result.lockContended = true;
         return result;
     };
+
+    // Units whose module name is also declared by an earlier unit of this
+    // workspace: the module interface files are named only by module name,
+    // so importing code cannot distinguish the outputs -- the duplicate
+    // units are reported as failures (the first declaration wins) so the
+    // user can see why an importer resolves the wrong module, and they are
+    // not compiled.
+    {
+        const firstUnitOfModuleFile: Map<string, string> = new Map<string, string>();
+        for (const interfaceFilePath of interfaceFilePaths) {
+            const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+            if (moduleFileName === undefined) {
+                continue;
+            }
+            const moduleFile: string = `${moduleFileName}.eifc`;
+            const firstUnit: string | undefined = firstUnitOfModuleFile.get(moduleFile);
+            if (firstUnit === undefined) {
+                firstUnitOfModuleFile.set(moduleFile, interfaceFilePath);
+            } else {
+                const duplicateError: string =
+                    `duplicate module name '${moduleFileName}' (also declared by ${firstUnit}); only the first declaration is generated`;
+                result.failed.push({ file: interfaceFilePath, error: duplicateError });
+                // The lastError entry keeps the unit out of the pending
+                // re-add loop (it must not be compiled in a later pass);
+                // the failure itself is already recorded above.
+                lastError.set(interfaceFilePath, duplicateError);
+                pending.delete(interfaceFilePath);
+                log(`module interface file generation failed for ${interfaceFilePath}: duplicate module name '${moduleFileName}' (also declared by ${firstUnit})`);
+            }
+        }
+    }
 
     for (let pass = 0; pass < maxPasses && pending.size > 0; ++pass) {
         let compiledThisPass = 0;
@@ -1434,15 +1576,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
                     ...scanOptions,
                     unresolvedDependenciesAreStale: !everCompiledThisRun,
-                    // The resolved-identity and content checks compare
-                    // against the inputs of the last SUCCESSFUL
-                    // compilation: the ones this run's snapshot captured,
-                    // falling back to the record from the last generation
-                    // (for the initial check).
+                    // The resolved-identity, content, unresolved-set, and
+                    // output-identity checks compare against the state of
+                    // the last SUCCESSFUL compilation: the ones this run's
+                    // snapshot captured, falling back to the record from
+                    // the last generation (for the initial check).
                     previousDependencies: lastSuccessfulDependencies.get(interfaceFilePath)
                         ?? (everCompiledThisRun ? undefined : previousRecord?.dependencies),
                     previousFingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
-                        ?? (everCompiledThisRun ? undefined : previousRecord?.fingerprint)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.fingerprint),
+                    previousUnresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.unresolvedIncludes),
+                    previousOutputIdentity: everCompiledThisRun ? undefined : previousRecord?.outputIdentity
                 });
             if (!needsCompilation) {
                 pending.delete(interfaceFilePath);
@@ -1474,7 +1619,6 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
             const outputStatBefore: fs.Stats | undefined = expectedOutput
                 ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
-            const invocationStartTime: number = Date.now();
             const spawned: CompilerInvocationResult = await invokeCompiler(
                 options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
                 // While the compiler runs, the generation lock ownership is
@@ -1499,16 +1643,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // that exits successfully without writing must not pass on a
                 // pre-existing file -- especially after a configuration
                 // change, the stale file must not be recorded as the new
-                // configuration's output. The file counts as written when
-                // the invocation created it, changed its timestamp, or
-                // wrote it at or after the invocation start (the latter
-                // covers same-timestamp rewrites on coarse filesystems).
+                // configuration's output. The file counts as written only
+                // when the invocation CREATED it or CHANGED it (mtime or
+                // size): a pre-existing file -- even one whose mtime is in
+                // the future (clock skew, copied or extracted files), which
+                // would satisfy a naive "mtime >= invocation start" check --
+                // is not this invocation's output.
                 const outputStat: fs.Stats | undefined = expectedOutput
                     ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
                 const producedByThisInvocation: boolean = outputStat !== undefined
                     && (outputStatBefore === undefined
                         || outputStat.mtimeMs !== outputStatBefore.mtimeMs
-                        || outputStat.mtimeMs >= invocationStartTime);
+                        || outputStat.size !== outputStatBefore.size);
                 if (expectedOutput && !producedByThisInvocation) {
                     lastError.set(interfaceFilePath, "compiler exited successfully but did not produce the expected module interface file");
                     log(`module interface file generation failed for ${interfaceFilePath}: compiler exited successfully but did not produce ${path.basename(expectedOutput)}`);
@@ -1522,6 +1668,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // them.
                     lastSuccessfulDependencies.set(interfaceFilePath, inputSnapshot.dependencies);
                     lastSuccessfulFingerprints.set(interfaceFilePath, inputSnapshot.fingerprint);
+                    lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, inputSnapshot.unresolvedIncludes);
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -1673,6 +1820,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
         const failed: boolean = result.failed.some(failure => failure.file === interfaceFilePath);
         if (moduleFileName && !failed) {
+            // The identity of the output this run produced (stat'ed now,
+            // while the lock is held): a mismatch on the next run's check
+            // means a different generator rewrote the file. Units skipped as
+            // up to date keep the identity of the previous record (the
+            // staleness check verified it still matches).
+            const outputIdentity: OutputIdentity | undefined = everCompiled.has(interfaceFilePath)
+                ? await statOutputIdentity(path.join(targetDir, `${moduleFileName}.eifc`))
+                : metadata?.units?.[interfaceFilePath]?.outputIdentity;
             units[interfaceFilePath] = {
                 file: `${moduleFileName}.eifc`,
                 compilerPath: options.compilerPath,
@@ -1682,7 +1837,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ?? metadata?.units?.[interfaceFilePath]?.dependencies
                     ?? [],
                 fingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
-                    ?? metadata?.units?.[interfaceFilePath]?.fingerprint
+                    ?? metadata?.units?.[interfaceFilePath]?.fingerprint,
+                unresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.unresolvedIncludes,
+                outputIdentity
             };
         } else if (failed) {
             // A failed rebuild: retain the last successful record while its

@@ -420,46 +420,51 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // A watched module edit (the geometry module's interface unit)
         // triggers the regeneration: the module interface file is restored
         // and the IntelliSense refresh re-evaluates the open documents.
+        // The checked-in asset is modified for the duration of the edit:
+        // restore it in a finally block, so a failed assertion or timeout
+        // in between does not leave it modified for the remaining tests
+        // and for local runs.
         const geometrySource: string = path.join(workspacePath(), "math.ixx");
         const originalContent: string = await util.readFileText(geometrySource);
-        await util.writeFileText(geometrySource, originalContent + "\n// watched module edit\n");
+        try {
+            await util.writeFileText(geometrySource, originalContent + "\n// watched module edit\n");
 
-        const restoredDeadline: number = Date.now() + testHelpers.defaultTimeout;
-        while (Date.now() < restoredDeadline && !util.checkFileExistsSync(geometryModuleFile)) {
-            await testHelpers.delay(500);
-        }
-        assert.ok(util.checkFileExistsSync(geometryModuleFile), `expected restored module interface file: ${geometryModuleFile}`);
+            const restoredDeadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < restoredDeadline && !util.checkFileExistsSync(geometryModuleFile)) {
+                await testHelpers.delay(500);
+            }
+            assert.ok(util.checkFileExistsSync(geometryModuleFile), `expected restored module interface file: ${geometryModuleFile}`);
 
-        // Give the diagnostics time to settle after the refresh's re-parse,
-        // then apply the same fixture-format compatibility guard as the
-        // import resolution test: when the language server cannot READ the
-        // checked-in module interface files (module file format version
-        // churn), the restoration still succeeds but the semantic
-        // assertions can never pass -- dynamically skip them (the
-        // missing-file diagnostics above still fail, and the modified
-        // source is restored).
-        await testHelpers.delay(5000);
-        const moduleFileUnreadable: vscode.Diagnostic[] = moduleFileUnreadableDiagnostics(document);
-        if (moduleFileUnreadable.length > 0) {
-            console.warn("    Dynamically skipping module semantic assertions: " + moduleFileUnreadable.map(d => d.message).join("; "));
+            // Give the diagnostics time to settle after the refresh's re-parse,
+            // then apply the same fixture-format compatibility guard as the
+            // import resolution test: when the language server cannot READ the
+            // checked-in module interface files (module file format version
+            // churn), the restoration still succeeds but the semantic
+            // assertions can never pass -- dynamically skip them (the
+            // missing-file diagnostics above still fail, and the modified
+            // source is restored).
+            await testHelpers.delay(5000);
+            const moduleFileUnreadable: vscode.Diagnostic[] = moduleFileUnreadableDiagnostics(document);
+            if (moduleFileUnreadable.length > 0) {
+                console.warn("    Dynamically skipping module semantic assertions: " + moduleFileUnreadable.map(d => d.message).join("; "));
+                return;
+            }
+
+            // The already-open document recovered without being reopened and
+            // without changing its configuration: the generation's refresh
+            // explicitly restarts IntelliSense for the open documents, so the
+            // hover on the geometry symbol resolves...
+            await assertHoverResolves(document, "return square_area(3);", "square_area");
+            // ...and the missing-module diagnostic cleared.
+            const clearedDeadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < clearedDeadline && missingModuleDiagnostic()) {
+                await testHelpers.delay(500);
+            }
+            assert.ok(!missingModuleDiagnostic(), "expected the 'could not find module file' diagnostic to clear after the regeneration");
+        } finally {
+            // Restore the source content for the remaining tests.
             await util.writeFileText(geometrySource, originalContent);
-            return;
         }
-
-        // The already-open document recovered without being reopened and
-        // without changing its configuration: the generation's refresh
-        // explicitly restarts IntelliSense for the open documents, so the
-        // hover on the geometry symbol resolves...
-        await assertHoverResolves(document, "return square_area(3);", "square_area");
-        // ...and the missing-module diagnostic cleared.
-        const clearedDeadline: number = Date.now() + testHelpers.defaultTimeout;
-        while (Date.now() < clearedDeadline && missingModuleDiagnostic()) {
-            await testHelpers.delay(500);
-        }
-        assert.ok(!missingModuleDiagnostic(), "expected the 'could not find module file' diagnostic to clear after the regeneration");
-
-        // Restore the source content for the remaining tests.
-        await util.writeFileText(geometrySource, originalContent);
     });
 
     test("module interface files are generated and module imports resolve (main.cpp)", async function(): Promise<void> {
