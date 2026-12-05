@@ -1,0 +1,2091 @@
+/* --------------------------------------------------------------------------------------------
+ * Copyright (c) Microsoft Corporation. All Rights Reserved.
+ * See 'LICENSE' in the project root for license information.
+ * ------------------------------------------------------------------------------------------ */
+
+import { createHash } from 'crypto';
+import { ChildProcess, spawn } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+
+/**
+ * Generation of module interface files (.eifc) for IntelliSense import
+ * resolution, using the open-source EDG front end
+ * (https://github.com/edgcpp/compiler).
+ *
+ * The IntelliSense engine can read .eifc module interface files in every
+ * IntelliSense mode, but no mainstream compiler or build system produces them.
+ * When the user configures "C_Cpp.intelliSenseModuleCompilerPath" with an EDG
+ * front end command (an "eccp" from a build of the open-source EDG project),
+ * the extension compiles the workspace's module interface units into a
+ * directory on the module search path (see moduleSearchPath.ts), so that
+ * `import` directives resolve without any manual per-module setup.
+ *
+ * See https://github.com/microsoft/vscode-cpptools/issues/6302.
+ */
+
+/**
+ * File extensions that (by convention) hold module interface units. Only
+ * the extensions the "eccp" driver accepts for module interface units are
+ * listed (its suffix handling accepts .ixx/.cppm and rejects other source
+ * file arguments): advertising .ccm here would make those units fail
+ * generation instead of resolving. ".ccm" can be added when the driver
+ * accepts it.
+ */
+export const moduleInterfaceExtensions: readonly string[] = ['.cppm', '.ixx'];
+
+/** Header file extensions watched for changes that affect module interfaces. */
+export const headerFileExtensions: readonly string[] =
+    ['.h', '.hpp', '.hh', '.hxx', '.h++', '.hp', '.inl', '.ipp', '.tcc', '.txx', '.tpp'];
+
+/** The glob used to find module interface units in a workspace folder. */
+export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx}';
+
+/**
+ * The glob used to find the header files watched for changes: a header
+ * included by a module interface unit affects its module interface file, so
+ * regeneration is scheduled when any of them changes.
+ */
+export const headerFileGlob: string = `**/*{${headerFileExtensions.map(ext => ext.substring(1)).join(",")}}`;
+
+/** Compiler invocation timeouts in milliseconds (overridable in tests). */
+export const compilerInvocationTimeouts: { timeoutMs: number; killGraceMs: number; killToolTimeoutMs: number; lockMonitorIntervalMs: number } = {
+    /** Per-file compilation timeout. */
+    timeoutMs: 30000,
+    /** Grace period after a timed-out compilation is killed before settling. */
+    killGraceMs: 2000,
+    /**
+     * How long to wait for a kill tool (taskkill, the PowerShell orphan
+     * pass) to exit: the invocation must not settle -- and the generation
+     * lock must not be released -- while a descendant of a timed-out
+     * compiler can still be writing outputs (the next generation could
+     * then write concurrently).
+     */
+    killToolTimeoutMs: 5000,
+    /**
+     * How often a running compilation re-checks the generation lock
+     * ownership: when the lock was taken over mid-invocation, the compiler
+     * is killed promptly instead of running (and writing) to completion.
+     */
+    lockMonitorIntervalMs: 5000
+};
+
+/** Maximum recursion depth when collecting the dependencies of a unit. */
+const maxDependencyDepth: number = 32;
+
+export function isModuleInterfaceFileName(filePath: string): boolean {
+    return moduleInterfaceExtensions.some(ext => filePath.toLowerCase().endsWith(ext));
+}
+
+/**
+ * Strip C++ comments from the given source text so that lexical scanning
+ * (e.g. for module declarations or #include directives) does not match
+ * inside them. The scanning is literal-aware: comment delimiters inside
+ * string, character, and raw string literals do not start or end comments
+ * (e.g. a "/*" inside a string), and comments cannot contain the closing
+ * quote of a literal. Comments and raw string bodies are blanked out,
+ * preserving line breaks so line-anchored patterns still see the original
+ * structure; ordinary string and character literals are kept (the include
+ * directives need their quotes).
+ */
+function stripComments(source: string): string {
+    let result: string = "";
+    let i: number = 0;
+    const n: number = source.length;
+    while (i < n) {
+        const c: string = source[i];
+        // Raw string literals: R"delim( ... )delim". The prefix (encoding
+        // prefixes, e.g. u8R") is copied as plain code before R. The raw
+        // literal is MASKED (its body could otherwise be interpreted as
+        // directives -- e.g. a "#if 0" line inside a multiline raw string
+        // would remove subsequent real includes from the dependency scan,
+        // or a "#include" line inside it would introduce a false one);
+        // line breaks are preserved so the line structure is unchanged.
+        if ((c === "R" || c === "r") && i + 1 < n && source[i + 1] === '"') {
+            const delimiterStart: number = i + 2;
+            const openParen: number = source.indexOf("(", delimiterStart);
+            if (openParen !== -1) {
+                const delimiter: string = source.substring(delimiterStart, openParen);
+                if (/^[^ ()\\\t\v\f\n\r]{0,16}$/.test(delimiter)) {
+                    const closing: string = `)${delimiter}"`;
+                    const closeIndex: number = source.indexOf(closing, openParen + 1);
+                    const end: number = closeIndex === -1 ? n : closeIndex + closing.length;
+                    result += source.substring(i, end).replace(/[^\n]/g, " ");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if (c === "'" && i > 0 && /[0-9A-Za-z_]/.test(source[i - 1])) {
+            // A digit separator (C++14, e.g. 1'000), not a character
+            // literal: it cannot start a literal.
+            result += c;
+            ++i;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            // Ordinary string or character literal: consume it verbatim,
+            // including escape sequences, until the matching unescaped
+            // quote, the end of the line, or the end of the file.
+            const quote: string = c;
+            let j: number = i + 1;
+            while (j < n && source[j] !== quote && source[j] !== "\n") {
+                j += source[j] === "\\" ? 2 : 1;
+            }
+            const end: number = Math.min(j + 1, n);
+            result += source.substring(i, end);
+            i = end;
+            continue;
+        }
+        if (c === "/" && i + 1 < n) {
+            if (source[i + 1] === "/") {
+                // Line comment: blank it out, preserving the line break.
+                let j: number = i;
+                while (j < n && source[j] !== "\n") {
+                    ++j;
+                }
+                result += " ".repeat(j - i);
+                i = j;
+                continue;
+            }
+            if (source[i + 1] === "*") {
+                // Block comment: blank it out, preserving line breaks.
+                let j: number = source.indexOf("*/", i + 2);
+                j = j === -1 ? n : j + 2;
+                result += source.substring(i, j).replace(/[^\n]/g, " ");
+                i = j;
+                continue;
+            }
+        }
+        result += c;
+        ++i;
+    }
+    return result;
+}
+
+/**
+ * Strip string and character literals from the given source text so that
+ * lexical scanning does not match inside them (e.g. an "export module
+ * decoy;" example inside a documentation string).
+ */
+function stripStringLiterals(source: string): string {
+    return source.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, "\"\"");
+}
+
+/**
+ * Strip the contents of inactive preprocessor regions: lines inside a
+ * known-inactive conditional branch are removed. Conditionals that cannot
+ * be evaluated (unknown macros) are conservatively treated as active;
+ * directives themselves are removed from the output (they cannot contain
+ * declarations). The approximation handles nested conditionals and
+ * #if/#elif/#else chains: whether a branch is active accounts for whether
+ * an earlier branch of the same chain was already selected.
+ */
+function stripInactivePreprocessorRegions(source: string): string {
+    const lines: string[] = source.split("\n");
+    // Per open conditional, two tri-states: 1 = known active/taken, -1 =
+    // known inactive/not taken, 0 = unknown (conservatively active). The
+    // branch state describes the current branch; the taken state records
+    // whether an earlier branch of the chain is known to have been
+    // selected (the #else branch is active exactly when none was).
+    const branchStates: number[] = [];
+    const takenStates: number[] = [];
+    const evaluateCondition: (condition: string) => number = (condition): number =>
+        condition === "0" ? -1 : condition === "1" ? 1 : 0;
+    const orTriState: (a: number, b: number) => number = (a, b): number => {
+        if (a === 1 || b === 1) {
+            return 1;
+        }
+        return a === -1 && b === -1 ? -1 : 0;
+    };
+    return lines.map((line: string) => {
+        const directiveMatch: RegExpMatchArray | null = line.match(/^\s*#\s*(\w+)(.*)$/);
+        if (directiveMatch) {
+            const directive: string = directiveMatch[1];
+            const condition: string = (directiveMatch[2] || "").trim();
+            if (directive === "if" || directive === "ifdef" || directive === "ifndef") {
+                const state: number = directive === "if" ? evaluateCondition(condition) : 0;
+                branchStates.push(state);
+                takenStates.push(state);
+                return "";
+            }
+            if (directive === "else" || directive === "elif") {
+                if (branchStates.length > 0) {
+                    const taken: number = takenStates[takenStates.length - 1];
+                    if (directive === "elif") {
+                        // This branch is active only when no earlier branch
+                        // of the chain was selected and its own condition
+                        // holds.
+                        const evaluated: number = evaluateCondition(condition);
+                        branchStates[branchStates.length - 1] =
+                            taken === 1 ? -1
+                            : evaluated === -1 ? -1
+                            : (evaluated === 1 && taken === -1) ? 1
+                            : 0;
+                        takenStates[takenStates.length - 1] = orTriState(taken, evaluated);
+                    } else {
+                        // The #else branch is active exactly when no earlier
+                        // branch of the chain was selected.
+                        branchStates[branchStates.length - 1] =
+                            taken === 1 ? -1 : taken === -1 ? 1 : 0;
+                    }
+                }
+                return "";
+            }
+            if (directive === "endif") {
+                branchStates.pop();
+                takenStates.pop();
+                return "";
+            }
+            // Other directives (#include, #define, ...) are kept when
+            // their region is active.
+        }
+        // A line is inactive when any open conditional is known inactive.
+        return branchStates.some((state: number) => state === -1) ? "" : line;
+    }).join("\n");
+}
+
+/**
+ * The pattern of a module name: an identifier, optionally followed by more
+ * identifiers separated by "." or ":" (module partitions). Whitespace
+ * around the separators is allowed ("export module math : parts;" and
+ * "import std . io;" are valid) and is removed when the name is
+ * normalized.
+ */
+const moduleNamePattern: string = "[A-Za-z0-9_][A-Za-z0-9_]*(?:\\s*[.:]\\s*[A-Za-z0-9_][A-Za-z0-9_]*)*";
+
+/**
+ * Normalize a module name: whitespace between the name's tokens (around
+ * the "." and ":" separators) is removed.
+ */
+function normalizeModuleName(name: string): string {
+    return name.replace(/\s*([.:])\s*/g, "$1");
+}
+
+/**
+ * Blank out preprocessor logical lines: a directive line and its
+ * line-continued continuations (e.g. a multi-line macro definition). Their
+ * bodies can contain arbitrary tokens -- an unused
+ * "#define EXAMPLE export module decoy;" would otherwise shadow the real
+ * module declaration. Line breaks are preserved.
+ */
+function stripPreprocessorLogicalLines(source: string): string {
+    const lines: string[] = source.split("\n");
+    let inDirective: boolean = false;
+    return lines.map((line: string): string => {
+        const isDirective: boolean = inDirective || /^\s*#/.test(line);
+        // A directive continues onto the next line when it ends with a
+        // backslash.
+        inDirective = isDirective && /\\\s*$/.test(line);
+        return isDirective ? "" : line;
+    }).join("\n");
+}
+
+/**
+ * The name of the module declared by the given module interface source, e.g.
+ * "math" for "export module math;". Comments, string literals, inactive
+ * preprocessor regions, and preprocessor directive bodies (including
+ * continued macro definitions) are excluded so that decoy declarations
+ * inside them do not shadow the real declaration (a decoy would make the
+ * output verification expect the decoy's module file and reject a
+ * successful compilation of the actual module). Whitespace around the
+ * name's "." and ":" separators is allowed ("export module math :
+ * parts;") and removed. Returns undefined when no module declaration is
+ * found.
+ */
+export function parseModuleName(source: string): string | undefined {
+    const code: string = stripPreprocessorLogicalLines(
+        stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source))));
+    const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`));
+    return match ? normalizeModuleName(match[1]) : undefined;
+}
+
+/**
+ * The name under which the engine looks up the module interface file of the
+ * given module interface source. Module partitions ("export module m:p;")
+ * map to the "m-p" spelling the engine uses for their module interface
+ * files. Returns undefined when no module declaration is found.
+ */
+export function parseModuleFileName(source: string): string | undefined {
+    const fullName: string | undefined = parseModuleName(source);
+    if (!fullName) {
+        return undefined;
+    }
+    const colonIndex: number = fullName.indexOf(':');
+    if (colonIndex > 0) {
+        return `${fullName.substring(0, colonIndex)}-${fullName.substring(colonIndex + 1)}`;
+    }
+    return fullName;
+}
+
+/**
+ * The "--c++NN" arguments to pass to the front end, derived from the C++
+ * standard of the workspace. Both the "c++" and "gnu++" spellings of the
+ * setting are accepted (modules require C++20 or later).
+ */
+export function getEdgStandardArgs(cppStandard: string | undefined): string[] {
+    switch (cppStandard) {
+        case "c++23":
+        case "gnu++23":
+            return ["--c++23"];
+        case "c++26":
+        case "gnu++26":
+            return ["--c++26"];
+        default:
+            // "c++20", "gnu++20", and anything older (modules require
+            // C++20 or later, so the floor is C++20).
+            return ["--c++20"];
+    }
+}
+
+/**
+ * Extract the include directories from front-end-compatible compiler
+ * arguments: "--include_directory <dir>", "--sys_include <dir>", and the
+ * short "-I<dir>" spelling (both the attached "-Idir" and the separate
+ * "-I dir" forms).
+ */
+export function extractIncludeDirs(extraArgs: string[]): string[] {
+    const dirs: string[] = [];
+    for (let i = 0; i < extraArgs.length; ++i) {
+        const arg: string = extraArgs[i];
+        if ((arg === "--include_directory" || arg === "--sys_include" || arg === "-I") && i + 1 < extraArgs.length) {
+            dirs.push(extraArgs[i + 1]);
+        } else if (arg.startsWith("--include_directory=") || arg.startsWith("--sys_include=")) {
+            dirs.push(arg.substring(arg.indexOf("=") + 1));
+        } else if (arg.startsWith("-I") && arg.length > 2) {
+            dirs.push(arg.substring(2));
+        }
+    }
+    return dirs;
+}
+
+/**
+ * Extract the forced include files from front-end-compatible compiler
+ * arguments: "--preinclude <file>" and "--preinclude_macros <file>" (and
+ * their "--preinclude=<file>" forms). These files are inputs of every
+ * compilation.
+ */
+export function extractPreincludeFiles(extraArgs: string[]): string[] {
+    const files: string[] = [];
+    for (let i = 0; i < extraArgs.length; ++i) {
+        const arg: string = extraArgs[i];
+        if ((arg === "--preinclude" || arg === "--preinclude_macros") && i + 1 < extraArgs.length) {
+            files.push(extraArgs[i + 1]);
+        } else if (arg.startsWith("--preinclude=") || arg.startsWith("--preinclude_macros=")) {
+            files.push(arg.substring(arg.indexOf("=") + 1));
+        }
+    }
+    return files;
+}
+
+/** Options controlling the dependency scan of module interface units. */
+export interface ModuleDependencyScanOptions {
+    /** Include directories, from "--include_directory", "--sys_include", and "-I" compiler arguments. */
+    includeDirs?: string[];
+    /** Forced include files, from "--preinclude" and "--preinclude_macros" compiler arguments. */
+    preincludeFiles?: string[];
+}
+
+/**
+ * The local dependency files whose changes make the module interface files
+ * of the given units stale (see collectLocalDependencies): the resolved,
+ * recursively included headers and forced include files, plus the watched
+ * candidate paths (the higher-priority candidates of resolved includes and
+ * the candidates of unresolved includes, so that a header (re)appearing
+ * there triggers a regeneration -- e.g. a deleted and restored preferred
+ * header), and the imported module interface files that this set of units
+ * does not itself produce (user-supplied or generated by another workspace
+ * sharing the directory). Imported module interface files produced by the
+ * given units are not reported (they are outputs, not inputs). Callers use
+ * this to watch dependencies that their workspace watcher does not cover
+ * (e.g. headers resolved through include directories outside the
+ * workspace, or files with extensions the workspace watcher does not
+ * watch).
+ */
+export async function collectTrackedDependencies(interfaceFilePaths: string[], targetDir: string, scanOptions?: ModuleDependencyScanOptions): Promise<string[]> {
+    // The module interface files this set of units produces. Imported .eifc
+    // dependencies that are NOT among them are inputs to watch: they can be
+    // user-supplied or generated by another workspace sharing the
+    // directory, and replacing them must trigger a regeneration (the
+    // workspace watcher excludes .eifc). This generator's own outputs are
+    // excluded (they are produced, not consumed, by the generation).
+    const ownOutputs: Set<string> = new Set<string>();
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
+        const moduleFileName: string | undefined = parseModuleFileName(source);
+        if (moduleFileName) {
+            ownOutputs.add(path.join(targetDir, `${moduleFileName}.eifc`));
+        }
+    }
+    const dependencies: Set<string> = new Set<string>();
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const scan: LocalDependencyScan = await collectLocalDependencies(
+            interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? []);
+        for (const dependency of scan.dependencies) {
+            if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === targetDir) {
+                if (ownOutputs.has(dependency)) {
+                    // This generator's own output: not an input to watch.
+                    continue;
+                }
+                // A user-supplied or other-workspace module interface
+                // file: watch it so its replacement triggers a
+                // regeneration.
+                dependencies.add(dependency);
+                continue;
+            }
+            dependencies.add(dependency);
+        }
+        for (const candidate of scan.watchedCandidates) {
+            dependencies.add(candidate);
+        }
+    }
+    return Array.from(dependencies);
+}
+
+/**
+ * A recorded input revision of a unit about to be compiled: the file's
+ * mtime at the time of the snapshot (-1 when it does not exist).
+ */
+interface InputRevision {
+    path: string;
+    mtimeMs: number;
+}
+
+/**
+ * A snapshot of a unit's input state before a compiler invocation: the
+ * revisions to re-check after the invocation (so a change made while the
+ * compiler runs is detected), the resolved dependency identities the
+ * compiler is about to consume (retained as the identities of the
+ * successful compilation: later resolution changes -- e.g. a preferred
+ * header deleted in favor of a fallback while other units compile -- are
+ * detected against them in subsequent checks and recorded in the
+ * metadata), the input fingerprint (a content hash over the source and
+ * the resolved inputs, recorded so staleness does not have to trust
+ * modification times alone), and the set of unresolved includes (recorded
+ * so a stable set -- system headers -- does not make the unit stale on
+ * every run).
+ */
+interface InputSnapshot {
+    /** The input revisions (source, dependencies, watched candidates). */
+    revisions: InputRevision[];
+    /** The resolved dependencies at snapshot time. */
+    dependencies: string[];
+    /** The input fingerprint at snapshot time. */
+    fingerprint: string;
+    /** The includes that were unresolved at snapshot time. */
+    unresolvedIncludes: string[];
+}
+
+/** The SHA-1 hash of the given file content. */
+function hashContent(content: string): string {
+    return createHash("sha1").update(content).digest("hex");
+}
+
+/**
+ * The comparison key of a set of unresolved include names (sorted and
+ * joined): the staleness check compares the current set with the one
+ * recorded at the last successful compilation.
+ */
+function unresolvedIncludeSetKey(unresolvedIncludes: string[]): string {
+    return [...unresolvedIncludes].sort().join("\0");
+}
+
+/**
+ * The identity (size and mtime) of the module interface file at the given
+ * path, or undefined when it does not exist.
+ */
+async function statOutputIdentity(moduleFile: string): Promise<OutputIdentity | undefined> {
+    const stat: fs.Stats | undefined = await fs.promises.stat(moduleFile).catch(() => undefined);
+    return stat === undefined ? undefined : { size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+/**
+ * The input fingerprint of a unit: a SHA-1 over the (path, content hash)
+ * pairs of the source and its resolved, scanned inputs. Unlike modification
+ * times, the fingerprint cannot be spoofed by clock skew or copied
+ * timestamps, so a stale output whose mtime looks fresh is still detected
+ * (the output was built from different input contents).
+ */
+function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string {
+    const entries: string[] = [];
+    const sourceHash: string | undefined = scan.contentHashes.get(sourcePath);
+    if (sourceHash !== undefined) {
+        entries.push(`${sourcePath}:${sourceHash}`);
+    }
+    for (const dependency of scan.dependencies) {
+        const hash: string | undefined = scan.contentHashes.get(dependency);
+        if (hash !== undefined) {
+            entries.push(`${dependency}:${hash}`);
+        }
+    }
+    entries.sort();
+    return createHash("sha1").update(entries.join("\n")).digest("hex");
+}
+
+/**
+ * Snapshot the revisions of a unit's inputs (its source, its resolved
+ * dependencies, and the watched candidates) before a compiler invocation,
+ * so that a change made while the compiler runs can be detected: the
+ * compiler may have read the old revision and written its result
+ * afterwards, and the output's fresh timestamp would otherwise mask the
+ * change.
+ */
+async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions): Promise<InputSnapshot> {
+    const mtimeOf: (filePath: string) => Promise<number> = async (filePath): Promise<number> => {
+        const stat: fs.Stats | undefined = await fs.promises.stat(filePath).catch(() => undefined);
+        return stat === undefined ? -1 : stat.mtimeMs;
+    };
+    const revisions: InputRevision[] = [{ path: interfaceFilePath, mtimeMs: await mtimeOf(interfaceFilePath) }];
+    const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? []);
+    for (const dependency of scan.dependencies) {
+        revisions.push({ path: dependency, mtimeMs: await mtimeOf(dependency) });
+    }
+    for (const candidate of scan.watchedCandidates) {
+        // The watched candidates do not exist at snapshot time (a resolved
+        // include's higher-priority candidates and unresolved includes'
+        // candidates): mtime -1.
+        revisions.push({ path: candidate, mtimeMs: -1 });
+    }
+    return {
+        revisions,
+        dependencies: scan.dependencies,
+        fingerprint: inputFingerprint(interfaceFilePath, scan),
+        unresolvedIncludes: scan.unresolvedIncludes
+    };
+}
+
+/** Whether any input revision changed since the snapshot (including existence changes). */
+async function inputRevisionsChanged(revisions: InputRevision[]): Promise<boolean> {
+    for (const revision of revisions) {
+        const stat: fs.Stats | undefined = await fs.promises.stat(revision.path).catch(() => undefined);
+        const mtimeMs: number = stat === undefined ? -1 : stat.mtimeMs;
+        if (mtimeMs !== revision.mtimeMs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * The name of the lock directory that coordinates module interface file
+ * generation across extension host processes: two VS Code windows can open
+ * the same workspace (or configure the same module search directory) and
+ * their in-process generation chains cannot see each other.
+ */
+const generationLockDirName: string = ".cpptools-module-generation.lock";
+
+/** The file inside the lock directory identifying the holder ("pid time"). */
+const generationLockOwnerFileName: string = "owner";
+
+/** Generation lock timeouts (overridable in tests). */
+export const generationLockTimeouts: { acquireMs: number; staleMs: number; pollMs: number; deadPidStaleMs: number } = {
+    /** How long to wait for a lock held by another live process. */
+    acquireMs: 60000,
+    /** How long after the last heartbeat a held lock is abandoned (a crashed holder). */
+    staleMs: 600000,
+    /** The polling interval while waiting for a held lock. */
+    pollMs: 250,
+    /**
+     * How stale a heartbeat must be before a dead process id alone is
+     * trusted: `process.kill(pid, 0)` only sees the caller's PID namespace,
+     * so a live holder in another container or on another host sharing the
+     * directory (e.g. a network drive) can look dead. Its heartbeat is
+     * fresh while it is generating, so requiring the heartbeat to age past
+     * this bound (comfortably more than a compilation timeout plus the
+     * per-invocation bookkeeping) keeps such a holder's lock safe.
+     */
+    deadPidStaleMs: 60000
+};
+
+/** The owner of a generation lock: the holder's process id and heartbeat. */
+interface GenerationLockOwner {
+    /** The process id of the holder (-1 when unknown). */
+    pid: number;
+    /** The time of the holder's last heartbeat. */
+    time: number;
+}
+
+/**
+ * Whether the process with the given id is alive: probing with signal 0
+ * only checks liveness (ESRCH means the process is gone; EPERM means it
+ * exists but cannot be signaled).
+ */
+function isProcessAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+}
+
+/**
+ * Whether the given lock owner is abandoned: its last heartbeat is older
+ * than the staleness threshold, or its holder's process id is dead AND the
+ * heartbeat has aged past the dead-pid bound (the pid probe only sees the
+ * caller's PID namespace: a live holder in another namespace sharing the
+ * directory must not be taken over while its heartbeat is fresh).
+ */
+function isLockOwnerAbandoned(owner: GenerationLockOwner): boolean {
+    const heartbeatAge: number = Date.now() - owner.time;
+    return heartbeatAge > generationLockTimeouts.staleMs
+        || (owner.pid !== -1 && !isProcessAlive(owner.pid) && heartbeatAge > generationLockTimeouts.deadPidStaleMs);
+}
+
+/**
+ * Read the owner of a held lock from the owner file, falling back to the
+ * lock directory's mtime when the file is missing or corrupt (e.g. the
+ * holder crashed before writing it; the pid is then unknown). Returns
+ * undefined when the lock directory is gone.
+ */
+async function readGenerationLockOwner(lockPath: string): Promise<GenerationLockOwner | undefined> {
+    try {
+        const content: string = await fs.promises.readFile(path.join(lockPath, generationLockOwnerFileName), "utf8");
+        const parts: string[] = content.trim().split(" ");
+        const pid: number = parseInt(parts[0], 10);
+        const time: number = parseInt(parts[1], 10);
+        if (Number.isFinite(pid) && Number.isFinite(time)) {
+            return { pid, time };
+        }
+    } catch {
+        // No owner file: fall back to the directory's mtime.
+    }
+    const stat: fs.Stats | undefined = await fs.promises.stat(lockPath).catch(() => undefined);
+    return stat === undefined ? undefined : { pid: -1, time: stat.mtimeMs };
+}
+
+/**
+ * Write the lock heartbeat (the current time), but only while this process
+ * still owns the lock: a lock taken over from us (after this process was
+ * considered stale) must not be kept alive by us. Returns whether this
+ * process still owns the lock -- the caller aborts the generation when the
+ * lock was lost, so a taken-over holder stops writing to the directory.
+ * Best effort.
+ */
+async function writeGenerationLockHeartbeat(lockPath: string): Promise<boolean> {
+    const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lockPath);
+    if (owner === undefined || owner.pid !== process.pid) {
+        return false;
+    }
+    await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), `${process.pid} ${Date.now()}`, "utf8")
+        .catch(() => undefined);
+    return true;
+}
+
+/**
+ * Acquire the generation lock of the target directory. The lock is a
+ * directory created atomically (mkdir fails with EEXIST when it already
+ * exists) with an owner file identifying the holder; the holder refreshes
+ * the owner file's timestamp as the generation progresses. A lock whose
+ * holder is dead (probed by process id) or whose heartbeat is older than
+ * the staleness threshold is considered abandoned (a crashed extension
+ * host cannot release it).
+ *
+ * An abandoned lock is taken over with an ownership-checked, atomic rename:
+ * the lock directory is renamed away, the RENAMED directory's owner is
+ * verified to still be the abandoned owner we observed (a concurrent
+ * contender may have taken it over already and created a fresh lock, whose
+ * rename is rolled back), and only then is the renamed directory removed.
+ * Creation errors other than EEXIST (e.g. a read-only output directory)
+ * skip the run instead of retrying forever. Returns the lock directory
+ * path, or undefined when the lock cannot be acquired (the caller skips
+ * the run and retries later: the other process's outputs serve it too).
+ */
+async function acquireGenerationLock(targetDir: string, log: (message: string) => void): Promise<string | undefined> {
+    const lockPath: string = path.join(targetDir, generationLockDirName);
+    const deadline: number = Date.now() + generationLockTimeouts.acquireMs;
+    for (;;) {
+        try {
+            await fs.promises.mkdir(lockPath);
+        } catch (error) {
+            const err: NodeJS.ErrnoException = error as NodeJS.ErrnoException;
+            if (err.code !== "EEXIST") {
+                // The lock cannot be created (e.g. the output directory is
+                // read-only): skip the generation instead of retrying
+                // forever.
+                log(`module interface file generation skipped: the generation lock cannot be created (${err.code ?? err.message})`);
+                return undefined;
+            }
+            const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lockPath);
+            if (owner !== undefined && isLockOwnerAbandoned(owner)) {
+                log("taking over an abandoned module interface file generation lock");
+                // Rename the lock away atomically, then verify that the
+                // renamed directory is still the abandoned lock we
+                // observed: a concurrent contender may have taken it over
+                // and created a fresh lock here. A mismatched rename (of
+                // the fresh lock) is rolled back.
+                const renamedLockPath: string = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+                try {
+                    await fs.promises.rename(lockPath, renamedLockPath);
+                    const renamedOwner: GenerationLockOwner | undefined = await readGenerationLockOwner(renamedLockPath);
+                    if (renamedOwner !== undefined && renamedOwner.pid === owner.pid && renamedOwner.time === owner.time) {
+                        // The observed abandoned lock: it can be removed.
+                        await fs.promises.rm(renamedLockPath, { recursive: true, force: true }).catch(() => undefined);
+                    } else {
+                        // The lock was replaced (a fresh lock): roll the
+                        // rename back and leave the new lock alone.
+                        await fs.promises.rename(renamedLockPath, lockPath).catch(() => undefined);
+                    }
+                } catch {
+                    // Another contender took over, or the rename failed:
+                    // fall through to the retry below.
+                }
+            }
+            if (Date.now() >= deadline) {
+                log(`module interface file generation skipped: waiting for the generation lock timed out (another VS Code window is generating into ${targetDir})`);
+                return undefined;
+            }
+            await new Promise(resolve => setTimeout(resolve, generationLockTimeouts.pollMs));
+            continue;
+        }
+        await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), `${process.pid} ${Date.now()}`, "utf8")
+            .catch(() => undefined);
+        return lockPath;
+    }
+}
+
+/**
+ * Release the generation lock, but only when this process still owns it: a
+ * lock taken over from us (after this process was considered stale) belongs
+ * to its new holder and must not be removed. Best effort.
+ */
+async function releaseGenerationLock(lockPath: string): Promise<void> {
+    const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lockPath);
+    if (owner === undefined || owner.pid !== process.pid) {
+        return;
+    }
+    await fs.promises.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+}
+
+/** The local dependency scan of a module interface unit. */
+interface LocalDependencyScan {
+    /** The resolved, existing dependency files (headers and imported module interface files). */
+    dependencies: string[];
+    /**
+     * The names of includes that could not be resolved (a system header not
+     * on the configured include path, a missing header, or a macro
+     * include). Their freshness cannot be established, so the staleness
+     * check treats them conservatively.
+     */
+    unresolvedIncludes: string[];
+    /**
+     * The candidate paths to watch for includes: the unresolved includes'
+     * candidates (where they would resolve if they existed), plus the
+     * higher-priority candidates of resolved includes (a file appearing
+     * there changes which file the include resolves to, e.g. a restored
+     * preferred header). These paths never exist at scan time.
+     */
+    watchedCandidates: string[];
+    /**
+     * The SHA-1 content hash of each file read during the scan (the source
+     * and the resolved, scanned headers and forced includes): the basis of
+     * the input fingerprint, which validates outputs against their actual
+     * inputs instead of trusting modification times alone.
+     */
+    contentHashes: Map<string, string>;
+}
+
+/**
+ * The local (workspace-visible) dependencies of a module interface unit that
+ * affect its module interface file: the headers it includes (the quoted
+ * form resolved relative to the including file first, then the configured
+ * include directories; the angle-bracket form resolved only through the
+ * include directories, per the include search order of the compiler), the
+ * forced include files ("--preinclude"), and the module interface files of
+ * the modules it imports. Relative include directories and forced include
+ * files are resolved against targetDir, the working directory the compiler
+ * is invoked with. Only files that exist are reported; includes inside
+ * inactive preprocessor regions are not tracked, macro includes
+ * ("#include API_HEADER") are conservatively reported as unresolved (their
+ * actual dependencies are unknown), and dependencies that cannot be
+ * resolved are conservatively handled by the staleness check.
+ */
+async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[], preincludeFiles: string[]): Promise<LocalDependencyScan> {
+    const dependencies: string[] = [];
+    const unresolvedIncludes: string[] = [];
+    const watchedCandidates: string[] = [];
+    const contentHashes: Map<string, string> = new Map<string, string>();
+    const visited: Set<string> = new Set<string>();
+    const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
+    const owningModule: string | undefined = parseModuleName(thisSource);
+    // For "import :p;" (a partition import), the owning module's primary
+    // name (before any ':' of its own partition) is used.
+    const owningModulePrimary: string | undefined = owningModule === undefined ? undefined
+        : owningModule.substring(0, owningModule.indexOf(':') < 0 ? owningModule.length : owningModule.indexOf(':'));
+
+    const includeCandidates: (includeName: string, quoted: boolean, includingDir: string) => string[] =
+        (includeName, quoted, includingDir): string[] => {
+            // Match the compiler's include lookup: quoted includes search
+            // the including file's directory first, then the include
+            // directories; angle includes search ONLY the include
+            // directories (the compiler does not look next to the source
+            // for them). Relative include directories are resolved against
+            // targetDir, the working directory the compiler is invoked
+            // with (NOT the extension host's working directory).
+            const candidates: string[] = [];
+            if (quoted) {
+                candidates.push(path.resolve(includingDir, includeName));
+            }
+            for (const dir of includeDirs) {
+                candidates.push(path.resolve(targetDir, dir, includeName));
+            }
+            return candidates;
+        };
+
+    const scanFile: (filePath: string, depth: number) => Promise<void> = async (filePath: string, depth: number): Promise<void> => {
+        if (depth > maxDependencyDepth) {
+            // The dependency graph is cut off here: the deeper dependencies
+            // are unknown, so the freshness cannot be established. Mark the
+            // cutoff as unresolved (conservative regeneration) instead of
+            // treating the truncated scan as complete.
+            unresolvedIncludes.push(filePath);
+            return;
+        }
+        if (visited.has(filePath)) {
+            return;
+        }
+        visited.add(filePath);
+        let source: string;
+        try {
+            source = await fs.promises.readFile(filePath, "utf8");
+        } catch {
+            return;
+        }
+        contentHashes.set(filePath, hashContent(source));
+        // Comments and inactive preprocessor regions are excluded; string
+        // literals are kept (the include directives need them).
+        const commentFree: string = stripInactivePreprocessorRegions(stripComments(source));
+        // Both include forms are resolved like the compiler resolves them
+        // (see includeCandidates).
+        for (const match of commentFree.matchAll(/^\s*#\s*include\s*([<"])([^">]+)[">]/gm)) {
+            const quoted: boolean = match[1] === '"';
+            const includeName: string = match[2];
+            const candidates: string[] = includeCandidates(includeName, quoted, path.dirname(filePath));
+            const resolvedIndex: number = candidates.findIndex(candidate => fs.existsSync(candidate));
+            if (resolvedIndex !== -1) {
+                const resolved: string = candidates[resolvedIndex];
+                dependencies.push(resolved);
+                // The higher-priority candidates (before the resolved one)
+                // are tracked for watching: a file appearing there changes
+                // which file this include resolves to.
+                watchedCandidates.push(...candidates.slice(0, resolvedIndex));
+                await scanFile(resolved, depth + 1);
+            } else {
+                // The include could not be resolved: track it so the
+                // staleness check can conservatively handle it, and record
+                // the candidate paths so a header appearing there triggers
+                // a regeneration.
+                unresolvedIncludes.push(includeName);
+                watchedCandidates.push(...candidates);
+            }
+        }
+        // Nonliteral includes ("#include API_HEADER"): the macro's expansion
+        // is unknown, so the actual dependencies cannot be established.
+        // Conservatively mark the include unresolved (the staleness check
+        // regenerates); there are no meaningful candidate paths to watch.
+        for (const match of commentFree.matchAll(/^\s*#\s*include\s+([^\s<"]\S*)/gm)) {
+            unresolvedIncludes.push(match[1]);
+        }
+        // Imports of other module units ("import x;", "import :p;", and
+        // their "export import" forms). Imports are scanned at token
+        // boundaries, independent of the line layout ("export module app;
+        // import dep;" and "import a; import b;" are valid), over the
+        // literal-stripped and directive-stripped text (an import inside a
+        // string literal or a macro body must not match). The terminating
+        // semicolon is matched with a lookahead instead of being consumed,
+        // so it remains available as the boundary of the next import on
+        // the same line. Whitespace between the name's tokens (around "."
+        // and ":") is allowed and normalized.
+        const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
+        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gm"))) {
+            let name: string = normalizeModuleName(match[1]);
+            if (name.startsWith(':')) {
+                // A partition import: relative to the module of the importing unit.
+                if (!owningModulePrimary) {
+                    continue;
+                }
+                name = `${owningModulePrimary}:${name.substring(1)}`;
+            }
+            const colonIndex: number = name.indexOf(':');
+            if (colonIndex > 0) {
+                name = `${name.substring(0, colonIndex)}-${name.substring(colonIndex + 1)}`;
+            }
+            dependencies.push(path.join(targetDir, `${name}.eifc`));
+        }
+    };
+
+    await scanFile(sourcePath, 0);
+    // Forced include files ("--preinclude"/"--preinclude_macros") are inputs
+    // of every compilation: EDG searches them on the include search path
+    // (and the working directory for plain relative paths), so they are
+    // resolved like includes, tracked like included headers, and scanned
+    // transitively. A missing forced include file is a candidate (its
+    // creation changes the compilation; the compilation itself fails while
+    // it is missing).
+    for (const preincludeFile of preincludeFiles) {
+        const candidates: string[] = path.isAbsolute(preincludeFile)
+            ? [preincludeFile]
+            : [path.resolve(targetDir, preincludeFile),
+                ...includeDirs.map((dir: string) => path.resolve(targetDir, dir, preincludeFile))];
+        const resolvedIndex: number = candidates.findIndex(candidate => fs.existsSync(candidate));
+        if (resolvedIndex !== -1) {
+            dependencies.push(candidates[resolvedIndex]);
+            // The higher-priority candidates are tracked for watching (a
+            // file appearing there changes which file is used).
+            watchedCandidates.push(...candidates.slice(0, resolvedIndex));
+            await scanFile(candidates[resolvedIndex], 0);
+        } else {
+            watchedCandidates.push(...candidates);
+        }
+    }
+    return { dependencies, unresolvedIncludes, watchedCandidates, contentHashes };
+}
+
+/** Options controlling the staleness check of a module interface file. */
+export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions {
+    /**
+     * Whether unresolved dependencies conservatively make the unit stale
+     * (the default; see moduleFileNeedsRegeneration).
+     */
+    unresolvedDependenciesAreStale?: boolean;
+    /**
+     * The resolved dependencies recorded at the last generation. A change
+     * in the resolved identities -- e.g. a preferred header was deleted and
+     * the include now resolves to an older fallback file, or a new module's
+     * interface file appeared -- makes the unit stale even when every
+     * currently resolved file is older than its module interface file.
+     */
+    previousDependencies?: string[];
+    /**
+     * The input fingerprint recorded at the last generation (a content hash
+     * over the source and its resolved inputs). A mismatch means the output
+     * was built from different input contents than the current ones, even
+     * when every modification time claims otherwise (clock skew, copied or
+     * preserved timestamps): the stale output is regenerated instead of
+     * being reused.
+     */
+    previousFingerprint?: string;
+    /**
+     * The includes that were unresolved at the last successful compilation.
+     * Unresolved includes only make the unit stale when the SET changed
+     * (e.g. a new `#include <vector>` appeared): a stable unresolved set
+     * (system headers) does not force a recompile of an otherwise current
+     * unit on every run.
+     */
+    previousUnresolvedIncludes?: string[];
+    /**
+     * The identity (size and mtime) of the produced module interface file
+     * at the last generation. A mismatch means the output was rewritten by
+     * a different generator (another workspace sharing the directory with
+     * the same module name): the unit is regenerated so its own output is
+     * restored, instead of silently consuming the other module.
+     */
+    previousOutputIdentity?: OutputIdentity;
+}
+
+/**
+ * Determine whether the module interface file for the given interface source
+ * is missing or older than the source or any of its dependencies and
+ * therefore needs to be (re)generated into targetDir. Returns true when the
+ * module name cannot be determined from the source, so the compiler gets the
+ * final say. The scan options provide the include directories and forced
+ * include files (from the module compiler arguments) used to resolve
+ * dependencies; an include that cannot be resolved through the source
+ * directory or the include directories conservatively triggers regeneration.
+ *
+ * unresolvedDependenciesAreStale (default true) controls how dependencies
+ * whose freshness cannot be established are handled: an include that cannot
+ * be resolved to any file, or an imported module interface file that does
+ * not exist. By default such unresolved dependencies conservatively trigger
+ * regeneration (once per run). Callers re-checking a unit that was already
+ * successfully compiled in the same run pass false: an unresolved dependency
+ * cannot become "newer" (there is no file to compare against), so it must
+ * not invalidate the unit again; only actual dependency changes (files newer
+ * than the module interface file) trigger a rebuild. Without this, a unit
+ * with an include inside `#if 0` (which is scanned, not preprocessed) would
+ * be recompiled in every pass of every run.
+ */
+export async function moduleFileNeedsRegeneration(interfaceFilePath: string, targetDir: string, options?: ModuleFileStalenessOptions): Promise<boolean> {
+    const treatUnresolvedAsStale: boolean = options?.unresolvedDependenciesAreStale ?? true;
+    let source: string;
+    try {
+        source = await fs.promises.readFile(interfaceFilePath, "utf8");
+    } catch {
+        return true;
+    }
+    const moduleFileName: string | undefined = parseModuleFileName(source);
+    if (!moduleFileName) {
+        return true;
+    }
+    const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
+    try {
+        const moduleFileStat: fs.Stats = await fs.promises.stat(moduleFile);
+        // The unit is stale when the source or any dependency is newer than
+        // the generated module interface file.
+        const sourceStat: fs.Stats = await fs.promises.stat(interfaceFilePath);
+        if (moduleFileStat.mtimeMs < sourceStat.mtimeMs) {
+            return true;
+        }
+        if (options?.previousOutputIdentity !== undefined
+            && (moduleFileStat.size !== options.previousOutputIdentity.size
+                || moduleFileStat.mtimeMs !== options.previousOutputIdentity.mtimeMs)) {
+            // The output file was rewritten by a different generator (e.g.
+            // another workspace sharing the directory with the same module
+            // name): the file is not the one this unit produced, so the unit
+            // is regenerated to restore its own output.
+            return true;
+        }
+        const scan: LocalDependencyScan = await collectLocalDependencies(
+            interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? []);
+        if (treatUnresolvedAsStale) {
+            if (options?.previousUnresolvedIncludes === undefined) {
+                // No set recorded from a previous successful compilation:
+                // any unresolved include makes the freshness unknowable.
+                if (scan.unresolvedIncludes.length > 0) {
+                    return true;
+                }
+            } else if (unresolvedIncludeSetKey(scan.unresolvedIncludes)
+                !== unresolvedIncludeSetKey(options.previousUnresolvedIncludes)) {
+                // The set of unresolved includes changed since the last
+                // successful compilation (e.g. a new `#include <vector>` in
+                // the global module fragment): the compilation inputs
+                // differ. A stable set -- typically system headers, whose
+                // directories are the compiler's built-in paths -- does not
+                // force a recompile of an otherwise current unit.
+                return true;
+            }
+        }
+        if (options?.previousDependencies !== undefined) {
+            // The resolved dependency identities changed since the last
+            // generation (e.g. a preferred header was deleted and the
+            // include now resolves to a fallback, or an imported module
+            // interface file appeared): the output reflects a different
+            // input set than the current one.
+            const current: string[] = [...scan.dependencies].sort();
+            const previous: string[] = [...options.previousDependencies].sort();
+            if (current.join("\0") !== previous.join("\0")) {
+                return true;
+            }
+        }
+        if (options?.previousFingerprint !== undefined
+            && inputFingerprint(interfaceFilePath, scan) !== options.previousFingerprint) {
+            // The input CONTENTS changed since the last generation: the
+            // output was built from different inputs than the current ones,
+            // whatever the modification times claim (clock skew, copied or
+            // preserved timestamps). Regenerate instead of reusing the
+            // stale output.
+            return true;
+        }
+        for (const dependency of scan.dependencies) {
+            const dependencyStat: fs.Stats | undefined = await fs.promises.stat(dependency).catch(() => undefined);
+            if (dependencyStat === undefined) {
+                // A dependency of the source does not exist yet (e.g. an
+                // imported module that has not been generated): conservatively
+                // regenerate.
+                if (treatUnresolvedAsStale) {
+                    return true;
+                }
+                // The unit was already compiled in this run (so the missing
+                // dependency is not one the compilation needed, e.g. an
+                // import inside `#if 0`): it cannot become newer, so it does
+                // not invalidate the unit.
+                continue;
+            }
+            if (moduleFileStat.mtimeMs < dependencyStat.mtimeMs) {
+                return true;
+            }
+        }
+        return false;
+    } catch {
+        // The module file does not exist (or cannot be stat'ed).
+        return true;
+    }
+}
+
+/** Options controlling the compilation of module interface units. */
+export interface ModuleCompilerOptions {
+    /** Path of the front end command (an "eccp"). */
+    compilerPath: string;
+    /**
+     * Additional front-end-compatible arguments to pass to the compiler
+     * (e.g. include directories and defines, from
+     * "C_Cpp.intelliSenseModuleCompilerArgs").
+     */
+    extraArgs: string[];
+    /** The workspace C++ standard ("c++20", "gnu++23", ...). */
+    cppStandard: string | undefined;
+}
+
+export interface ModuleFileGenerationResult {
+    /** Interface files whose module interface file was (re)generated. */
+    generated: string[];
+    /** Interface files whose module interface file was already up to date. */
+    skipped: string[];
+    /** Interface files whose compilation failed, with the error output. */
+    failed: { file: string; error: string }[];
+    /** Module interface files that were removed (their source was deleted). */
+    removed: string[];
+    /**
+     * Another extension host process owned the generation lock of the
+     * target directory for the whole acquire timeout (or took it over
+     * during this run): the run was skipped or aborted and should be
+     * retried later.
+     */
+    lockContended?: boolean;
+}
+
+/** The metadata file name used to track the generation configuration. */
+const metadataFileName: string = ".cpptools-module-generation.json";
+
+/** The identity of a produced module interface file (its size and mtime). */
+interface OutputIdentity {
+    size: number;
+    mtimeMs: number;
+}
+
+/** The record of a unit's last successful generation. */
+interface ModuleUnitGenerationRecord {
+    /** The .eifc file name in the target directory. */
+    file: string;
+    /** The generation configuration used for the last successful generation of the unit. */
+    compilerPath: string;
+    extraArgs: string[];
+    cppStandard: string | undefined;
+    /** The resolved dependencies at the last successful generation (the resolved-identity check). */
+    dependencies: string[];
+    /**
+     * The input fingerprint at the last successful generation (a content
+     * hash over the source and its resolved inputs): the output is
+     * regenerated when the current inputs hash differently, so stale
+     * outputs are not reused on the strength of modification times alone.
+     */
+    fingerprint?: string;
+    /**
+     * The includes that were unresolved at the last successful compilation
+     * (e.g. system headers, whose directories are the compiler's built-in
+     * paths): a unit with unresolved includes is not permanently stale --
+     * only a CHANGE in the set makes it stale, so a `#include <vector>` in
+     * the global module fragment does not force a recompile of an otherwise
+     * current unit on every run.
+     */
+    unresolvedIncludes?: string[];
+    /**
+     * The identity (size and mtime) of the produced module interface file:
+     * outputs are named only by module name, so a file rewritten by a
+     * different generator (another workspace sharing the directory, with
+     * the same module name) must not be mistaken for this unit's output --
+     * an identity mismatch makes the unit stale.
+     */
+    outputIdentity?: OutputIdentity;
+}
+
+/** Metadata tracking the state of the last generation, per interface source. */
+interface ModuleGenerationMetadata {
+    /**
+     * Per interface source: the record of its last successful generation.
+     * The configuration is tracked per unit (not per directory), so
+     * outputs preserved from another workspace sharing the directory are
+     * re-generated when THIS workspace's configuration changes; and
+     * outputs of other workspaces keep their own records.
+     */
+    units: Record<string, ModuleUnitGenerationRecord>;
+    /**
+     * The interface sources whose compilation failed in the last
+     * generation (empty or absent when the last generation fully
+     * succeeded). The next run retries them even when their record is
+     * current and their module interface file looks fresh: a failed
+     * compilation can leave a partial file behind.
+     */
+    failedSources?: string[];
+}
+
+/**
+ * Whether the given file name is a safe generated module interface file
+ * name: a plain ".eifc" basename. The metadata is read from a configurable
+ * output directory; a workspace-provided entry such as
+ * "../../important.json" must never be used to remove files outside the
+ * module directory.
+ */
+function isValidGeneratedModuleFileName(file: unknown): boolean {
+    return typeof file === "string" && file.length > 0
+        && !file.includes("/") && !file.includes("\\")
+        && file !== "." && file !== ".."
+        && file.toLowerCase().endsWith(".eifc");
+}
+
+/**
+ * Validate the metadata read from the (configurable) output directory:
+ * unit records with an unsafe file name or a non-string source are dropped,
+ * as are records that are not objects. Returns undefined for unparsable
+ * metadata.
+ */
+function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata | undefined {
+    if (parsed === null || typeof parsed !== "object") {
+        return undefined;
+    }
+    const raw: Record<string, unknown> = parsed as Record<string, unknown>;
+    const units: Record<string, ModuleUnitGenerationRecord> = {};
+    const rawUnits: unknown = raw.units;
+    if (rawUnits !== null && typeof rawUnits === "object") {
+        for (const [sourcePath, record] of Object.entries(rawUnits as Record<string, unknown>)) {
+            if (record === null || typeof record !== "object") {
+                continue;
+            }
+            const rawRecord: Record<string, unknown> = record as Record<string, unknown>;
+            if (!isValidGeneratedModuleFileName(rawRecord.file)
+                || typeof rawRecord.compilerPath !== "string"
+                || !Array.isArray(rawRecord.extraArgs)) {
+                continue;
+            }
+            units[sourcePath] = {
+                file: rawRecord.file as string,
+                compilerPath: rawRecord.compilerPath,
+                extraArgs: rawRecord.extraArgs as string[],
+                cppStandard: typeof rawRecord.cppStandard === "string" ? rawRecord.cppStandard : undefined,
+                dependencies: Array.isArray(rawRecord.dependencies)
+                    ? (rawRecord.dependencies as unknown[]).filter((dependency: unknown): boolean => typeof dependency === "string") as string[]
+                    : [],
+                fingerprint: typeof rawRecord.fingerprint === "string" ? rawRecord.fingerprint : undefined,
+                unresolvedIncludes: Array.isArray(rawRecord.unresolvedIncludes)
+                    ? (rawRecord.unresolvedIncludes as unknown[]).filter((includeName: unknown): boolean => typeof includeName === "string") as string[]
+                    : undefined,
+                outputIdentity: rawRecord.outputIdentity !== null && typeof rawRecord.outputIdentity === "object"
+                    && typeof (rawRecord.outputIdentity as Record<string, unknown>).size === "number"
+                    && typeof (rawRecord.outputIdentity as Record<string, unknown>).mtimeMs === "number"
+                    ? rawRecord.outputIdentity as OutputIdentity
+                    : undefined
+            };
+        }
+    }
+    const failedSources: string[] | undefined = Array.isArray(raw.failedSources)
+        ? (raw.failedSources as unknown[]).filter((failed: unknown): boolean => typeof failed === "string") as string[]
+        : undefined;
+    return { units, failedSources };
+}
+
+/**
+ * Read the generation metadata from the target directory. Returns undefined
+ * when no metadata file exists (first generation or user-supplied files).
+ */
+async function readGenerationMetadata(targetDir: string): Promise<ModuleGenerationMetadata | undefined> {
+    try {
+        const content: string = await fs.promises.readFile(path.join(targetDir, metadataFileName), "utf8");
+        return sanitizeGenerationMetadata(JSON.parse(content));
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Write the generation metadata to the target directory.
+ */
+async function writeGenerationMetadata(targetDir: string, metadata: ModuleGenerationMetadata): Promise<void> {
+    await fs.promises.writeFile(path.join(targetDir, metadataFileName), JSON.stringify(metadata, null, 2), "utf8");
+}
+
+/**
+ * Determine whether the given unit record was produced with the current
+ * generation configuration. When it does not, the unit is stale (it was
+ * produced with a different compiler, arguments, or standard).
+ */
+function unitConfigMatches(record: ModuleUnitGenerationRecord, options: ModuleCompilerOptions): boolean {
+    return record.compilerPath === options.compilerPath
+        && JSON.stringify(record.extraArgs) === JSON.stringify(options.extraArgs)
+        && record.cppStandard === options.cppStandard;
+}
+
+/**
+ * Remove the module interface files whose owning sources were actually
+ * removed. Only files that were generated by this extension (tracked in the
+ * metadata, with their owning source) are considered: an output is removed
+ * when its recorded source no longer exists, or when the source belongs to
+ * this workspace's interface units and no longer produces that module (the
+ * module was renamed or removed). Outputs of another workspace sharing the
+ * same directory are preserved (their sources still exist), as are module
+ * interface files supplied by the user (never tracked). The recorded file
+ * names are validated ".eifc" basenames (see
+ * sanitizeGenerationMetadata), so a workspace-provided metadata entry can
+ * never reach a path outside the module directory.
+ */
+async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>, interfaceFilePaths: Set<string>,
+    metadata: ModuleGenerationMetadata | undefined, log: (message: string) => void): Promise<string[]> {
+    const removed: string[] = [];
+    if (!metadata) {
+        return removed;
+    }
+    for (const [sourcePath, record] of Object.entries(metadata.units)) {
+        let orphaned: boolean = false;
+        if (!fs.existsSync(sourcePath)) {
+            orphaned = true;
+        } else if (interfaceFilePaths.has(sourcePath) && !currentModuleFileNames.has(record.file)) {
+            // The source is one of this workspace's units but no longer
+            // produces this module.
+            orphaned = true;
+        }
+        if (orphaned) {
+            const filePath: string = path.join(targetDir, record.file);
+            try {
+                await fs.promises.unlink(filePath);
+                removed.push(filePath);
+                log(`removed orphaned module interface file: ${record.file} (its source no longer exists)`);
+            } catch {
+                // The file may already be gone; nothing to do.
+            }
+        }
+    }
+    return removed;
+}
+
+/**
+ * Compile the given module interface units with the front end described by
+ * options, writing the .eifc module interface files into targetDir (which
+ * must be on the module search path). Files whose module interface file is
+ * already up to date are skipped. Runs the compilations sequentially; each
+ * compilation is subject to a timeout.
+ *
+ * Cache invalidation covers the interface sources, their dependencies
+ * (included headers and imported module files), and the generation
+ * configuration (compiler, arguments, and standard): when the configuration
+ * changes, all module interface files are regenerated. The forced staleness
+ * applies only until each unit is first compiled with the new configuration;
+ * normal dependency-based freshness checks resume for subsequently compiled
+ * units. Units whose compilation failed are retried on the next run (tracked
+ * in the metadata) even when the configuration matches, because a failed
+ * compilation can leave a partial module interface file whose fresh
+ * timestamp would otherwise make the unit look up to date; partial outputs
+ * written by a failed compilation are removed.
+ *
+ * Units are compiled in multiple passes: a unit whose imported module has not
+ * been generated yet fails in an earlier pass and is retried once other units
+ * have been compiled (missing module files are fatal for the front end), so
+ * the passes continue while compilations succeed. All units (both up-to-date
+ * and already generated ones) are re-checked after each pass in which
+ * something was regenerated, because a regenerated dependency makes them
+ * stale again. The re-checks only rebuild units whose actual dependencies
+ * changed: the conservative regeneration for unresolved dependencies (an
+ * include that resolves to no file, or an imported module interface file that
+ * does not exist) applies once per run, so a unit that was already compiled
+ * in the run is not recompiled again just because its freshness cannot be
+ * fully established (e.g. an include inside `#if 0`).
+ *
+ * Module interface files whose sources no longer exist are removed (only
+ * those previously generated by this extension; user-supplied files are
+ * preserved). The metadata tracks ownership: only files that were
+ * successfully compiled by this extension are claimed, so user-supplied
+ * module interface files are never deleted by orphan cleanup.
+ *
+ * The generation is coordinated across extension host processes with a lock
+ * directory in the target directory: when another live VS Code window is
+ * generating into the same directory, the run is skipped (its outputs serve
+ * both windows), and an abandoned lock (a crashed holder) is taken over.
+ */
+export async function generateModuleFiles(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
+    log: (message: string) => void): Promise<ModuleFileGenerationResult> {
+
+    await fs.promises.mkdir(targetDir, { recursive: true });
+    // Coordinate the writers across extension host processes: two VS Code
+    // windows can open the same workspace (or configure the same module
+    // search directory), and their in-process generation chains cannot see
+    // each other. Within a process, the caller serializes the runs; across
+    // processes, this lock does.
+    const lockPath: string | undefined = await acquireGenerationLock(targetDir, log);
+    if (lockPath === undefined) {
+        // Another live process is generating into the same directory: skip
+        // this run (its outputs serve this workspace too) and retry later.
+        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true };
+    }
+    try {
+        return await runGeneration(options, interfaceFilePaths, targetDir, log, lockPath);
+    } finally {
+        await releaseGenerationLock(lockPath);
+    }
+}
+
+/**
+ * The actual generation, run while holding the generation lock (see
+ * generateModuleFiles). lockPath is the held lock directory, refreshed as
+ * the generation progresses.
+ */
+async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
+    log: (message: string) => void, lockPath: string): Promise<ModuleFileGenerationResult> {
+
+    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
+    const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
+    // Units whose compilation failed in the last generation: they are
+    // invalid until they compile successfully, because a failed
+    // compilation can leave a newly written or partial module interface
+    // file whose fresh timestamp would otherwise make the unit look up
+    // to date.
+    const failedPreviously: Set<string> = new Set<string>(metadata?.failedSources ?? []);
+
+    // Collect the module names of the current interface units (used for
+    // orphan cleanup).
+    const currentModuleFileNames: Set<string> = new Set<string>();
+    const moduleFileNames: Map<string, string> = new Map<string, string>();
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
+        const moduleFileName: string | undefined = parseModuleFileName(source);
+        if (moduleFileName) {
+            currentModuleFileNames.add(`${moduleFileName}.eifc`);
+            moduleFileNames.set(interfaceFilePath, moduleFileName);
+        }
+    }
+
+    // Remove module interface files whose owning sources were actually
+    // removed (outputs of another workspace sharing the directory are
+    // preserved).
+    result.removed = await removeOrphanedModuleFiles(
+        targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, log);
+
+    // The generation configuration is tracked per unit: a unit whose record
+    // was produced with a different configuration (compiler, arguments, or
+    // standard) is stale. This also covers outputs preserved from another
+    // workspace sharing the directory when this workspace's configuration
+    // later matches the other's last writer: the unit's own record still
+    // reflects the configuration it was actually built with. The forced
+    // staleness only applies to units that have not yet been compiled with
+    // the current configuration: after a successful compilation, normal
+    // dependency-based freshness checks resume for that unit.
+    let configChangedCount: number = 0;
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const record: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+        if (record !== undefined && !unitConfigMatches(record, options)) {
+            ++configChangedCount;
+        }
+    }
+    if (configChangedCount > 0) {
+        log(`module interface file generation configuration changed; regenerating ${configChangedCount} module interface file(s)`);
+    }
+
+    const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", ...options.extraArgs];
+    const scanOptions: ModuleDependencyScanOptions = {
+        includeDirs: extractIncludeDirs(options.extraArgs),
+        preincludeFiles: extractPreincludeFiles(options.extraArgs)
+    };
+    const everCompiled: Set<string> = new Set<string>();
+    const pending: Set<string> = new Set(interfaceFilePaths);
+    const lastError: Map<string, string> = new Map<string, string>();
+    // The resolved dependency identities used by each successful
+    // compilation in this run: subsequent re-checks and the metadata
+    // compare against them, so a resolution change after a unit's
+    // compilation (e.g. its preferred header deleted in favor of a
+    // fallback while other units compile) still rebuilds it and is not
+    // silently recorded.
+    const lastSuccessfulDependencies: Map<string, string[]> = new Map<string, string[]>();
+    // The input fingerprints of each successful compilation in this run:
+    // the staleness check compares against them so a content change cannot
+    // be masked by misleading modification times.
+    const lastSuccessfulFingerprints: Map<string, string> = new Map<string, string>();
+    // The unresolved include sets of each successful compilation in this
+    // run: a stable set (system headers) does not make the unit stale on
+    // the next run's first check.
+    const lastSuccessfulUnresolvedIncludes: Map<string, string[]> = new Map<string, string[]>();
+    // Units whose inputs (source or dependencies) changed while their
+    // compiler was running: their output (if any) was produced from the old
+    // inputs and must be recompiled.
+    const inputsChanged: Set<string> = new Set<string>();
+    // Record the start of the compilation loop: only files whose mtime is
+    // at or after this time are considered produced by this run.
+    const compilationStartTime: number = Date.now();
+    // Each pass must compile at least one unit for another pass to run.
+    const maxPasses: number = interfaceFilePaths.length + 1;
+
+    // The abort result for a run whose generation lock was taken over: the
+    // units compiled so far are reported, the remaining ones are skipped
+    // (not failed -- they were preempted, not broken), the result is marked
+    // as contended so the caller retries, and no metadata is written (the
+    // lock's new owner owns the directory now).
+    const abortOnLostLock: () => ModuleFileGenerationResult = (): ModuleFileGenerationResult => {
+        log("module interface file generation aborted: the generation lock was taken over by another process");
+        result.generated = Array.from(everCompiled);
+        for (const pendingUnit of pending) {
+            if (!everCompiled.has(pendingUnit) && !lastError.has(pendingUnit)) {
+                result.skipped.push(pendingUnit);
+            }
+        }
+        result.lockContended = true;
+        return result;
+    };
+
+    // Units whose module name is also declared by an earlier unit of this
+    // workspace: the module interface files are named only by module name,
+    // so importing code cannot distinguish the outputs -- the duplicate
+    // units are reported as failures (the first declaration wins) so the
+    // user can see why an importer resolves the wrong module, and they are
+    // not compiled.
+    {
+        const firstUnitOfModuleFile: Map<string, string> = new Map<string, string>();
+        for (const interfaceFilePath of interfaceFilePaths) {
+            const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+            if (moduleFileName === undefined) {
+                continue;
+            }
+            const moduleFile: string = `${moduleFileName}.eifc`;
+            const firstUnit: string | undefined = firstUnitOfModuleFile.get(moduleFile);
+            if (firstUnit === undefined) {
+                firstUnitOfModuleFile.set(moduleFile, interfaceFilePath);
+            } else {
+                const duplicateError: string =
+                    `duplicate module name '${moduleFileName}' (also declared by ${firstUnit}); only the first declaration is generated`;
+                result.failed.push({ file: interfaceFilePath, error: duplicateError });
+                // The lastError entry keeps the unit out of the pending
+                // re-add loop (it must not be compiled in a later pass);
+                // the failure itself is already recorded above.
+                lastError.set(interfaceFilePath, duplicateError);
+                pending.delete(interfaceFilePath);
+                log(`module interface file generation failed for ${interfaceFilePath}: duplicate module name '${moduleFileName}' (also declared by ${firstUnit})`);
+            }
+        }
+    }
+
+    for (let pass = 0; pass < maxPasses && pending.size > 0; ++pass) {
+        let compiledThisPass = 0;
+
+        for (const interfaceFilePath of interfaceFilePaths) {
+            if (!pending.has(interfaceFilePath)) {
+                continue;
+            }
+            // A unit needs compilation when its own record's configuration
+            // changed or it has no record (nothing known produced its
+            // current output), or when its module file needs regeneration
+            // based on timestamps. Once a unit has been successfully
+            // compiled, the configuration-based staleness no longer applies
+            // to it, and unresolved dependencies (an include that resolves
+            // to no file, or an imported module interface file that does
+            // not exist) no longer invalidate it: the conservative
+            // unresolved-dependency regeneration applies once per run, so
+            // the re-checks performed after a pass only rebuild a unit when
+            // an actual dependency changed (a file newer than its module
+            // interface file). This keeps a pass from recompiling units
+            // whose freshness cannot be established (e.g. an include inside
+            // `#if 0`) over and over again.
+            //
+            // A unit whose most recent compilation attempt failed (in this
+            // run or in the previous one) always needs compilation: the
+            // failed compiler may have left a partial module interface file
+            // whose fresh timestamp must not make the unit look up to date
+            // (which would drop the recorded failure and skip the retry).
+            const everCompiledThisRun: boolean = everCompiled.has(interfaceFilePath);
+            const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+            const needsCompilation: boolean =
+                lastError.has(interfaceFilePath)
+                || inputsChanged.has(interfaceFilePath)
+                || (previousRecord === undefined && !everCompiledThisRun)
+                || (previousRecord !== undefined && !unitConfigMatches(previousRecord, options) && !everCompiledThisRun)
+                || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
+                || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
+                    ...scanOptions,
+                    unresolvedDependenciesAreStale: !everCompiledThisRun,
+                    // The resolved-identity, content, unresolved-set, and
+                    // output-identity checks compare against the state of
+                    // the last SUCCESSFUL compilation: the ones this run's
+                    // snapshot captured, falling back to the record from
+                    // the last generation (for the initial check).
+                    previousDependencies: lastSuccessfulDependencies.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.dependencies),
+                    previousFingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.fingerprint),
+                    previousUnresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
+                        ?? (everCompiledThisRun ? undefined : previousRecord?.unresolvedIncludes),
+                    previousOutputIdentity: everCompiledThisRun ? undefined : previousRecord?.outputIdentity
+                });
+            if (!needsCompilation) {
+                pending.delete(interfaceFilePath);
+                if (!everCompiled.has(interfaceFilePath)) {
+                    result.skipped.push(interfaceFilePath);
+                }
+                continue;
+            }
+            // Verify the lock ownership BEFORE each invocation (in addition
+            // to the check after it): a takeover that happened while another
+            // unit compiled must not let this run write anything further.
+            if (!await writeGenerationLockHeartbeat(lockPath)) {
+                return abortOnLostLock();
+            }
+            // Snapshot the input revisions before the invocation: a save
+            // made while the compiler runs produces an output that does
+            // not reflect the current source, and the output's fresh
+            // timestamp would otherwise mask the change (the staleness
+            // check compares mtimes). The unit is retried in that case.
+            const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
+            inputsChanged.delete(interfaceFilePath);
+            // The state of the expected output file BEFORE the invocation:
+            // comparing it with the state afterwards shows whether THIS
+            // invocation wrote the file (a pre-existing file with a future
+            // mtime -- e.g. from a clock-skewed filesystem -- must never be
+            // mistaken for an output of this compilation, not even when
+            // spawning the compiler fails).
+            const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+            const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
+            const outputStatBefore: fs.Stats | undefined = expectedOutput
+                ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
+            const spawned: CompilerInvocationResult = await invokeCompiler(
+                options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
+                // While the compiler runs, the generation lock ownership is
+                // re-checked (and the heartbeat refreshed) periodically: a
+                // takeover mid-invocation kills the compiler instead of
+                // letting it write to a directory owned by another process.
+                (): Promise<boolean> => writeGenerationLockHeartbeat(lockPath).then((owned: boolean) => !owned));
+            // Verify the lock ownership BEFORE processing the invocation's
+            // result: a takeover during the invocation means this run no
+            // longer owns the directory. Its output -- freshly written or
+            // partial -- belongs to the new owner's timeline now: it must
+            // not be recorded as this run's output, and the failure cleanup
+            // must not delete it (the new owner may already have rewritten
+            // it; mistaking that file for this run's partial output would
+            // delete the new owner's output).
+            if (!await writeGenerationLockHeartbeat(lockPath)) {
+                return abortOnLostLock();
+            }
+            if (spawned.error === undefined) {
+                // Verify that the expected module interface file was actually
+                // (re)written by THIS invocation: a compiler (or wrapper)
+                // that exits successfully without writing must not pass on a
+                // pre-existing file -- especially after a configuration
+                // change, the stale file must not be recorded as the new
+                // configuration's output. The file counts as written only
+                // when the invocation CREATED it or CHANGED it (mtime or
+                // size): a pre-existing file -- even one whose mtime is in
+                // the future (clock skew, copied or extracted files), which
+                // would satisfy a naive "mtime >= invocation start" check --
+                // is not this invocation's output.
+                const outputStat: fs.Stats | undefined = expectedOutput
+                    ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
+                const producedByThisInvocation: boolean = outputStat !== undefined
+                    && (outputStatBefore === undefined
+                        || outputStat.mtimeMs !== outputStatBefore.mtimeMs
+                        || outputStat.size !== outputStatBefore.size);
+                if (expectedOutput && !producedByThisInvocation) {
+                    lastError.set(interfaceFilePath, "compiler exited successfully but did not produce the expected module interface file");
+                    log(`module interface file generation failed for ${interfaceFilePath}: compiler exited successfully but did not produce ${path.basename(expectedOutput)}`);
+                } else {
+                    pending.delete(interfaceFilePath);
+                    lastError.delete(interfaceFilePath);
+                    everCompiled.add(interfaceFilePath);
+                    // Retain the dependency identities and the input
+                    // fingerprint this successful compilation consumed:
+                    // subsequent re-checks and the metadata compare against
+                    // them.
+                    lastSuccessfulDependencies.set(interfaceFilePath, inputSnapshot.dependencies);
+                    lastSuccessfulFingerprints.set(interfaceFilePath, inputSnapshot.fingerprint);
+                    lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, inputSnapshot.unresolvedIncludes);
+                    if (spawned.output) {
+                        log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
+                    }
+                    ++compiledThisPass;
+                }
+            } else {
+                // The compilation failed: the compiler may have left a newly
+                // written or partial module interface file behind (e.g. it
+                // crashed mid-write or was killed by a timeout). Remove it
+                // so the engine never sees a partial output and the unit
+                // cannot look up to date. Only files this invocation
+                // CHANGED are removed (created, or timestamp-modified): a
+                // pre-existing file -- even one with a future mtime from a
+                // clock-skewed filesystem -- was not written by this
+                // compilation and is left alone (older files are either
+                // previously generated, retried via the failedSources
+                // metadata, or user-supplied).
+                if (moduleFileName) {
+                    const moduleFileStat: fs.Stats | undefined = expectedOutput
+                        ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
+                    const writtenByThisInvocation: boolean = moduleFileStat !== undefined
+                        && (outputStatBefore === undefined || moduleFileStat.mtimeMs !== outputStatBefore.mtimeMs);
+                    if (writtenByThisInvocation) {
+                        await fs.promises.unlink(expectedOutput).catch(() => undefined);
+                        log(`removed the partial module interface file of the failed compilation: ${moduleFileName}.eifc`);
+                    }
+                }
+                lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
+                log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
+            }
+            if (await inputRevisionsChanged(inputSnapshot.revisions)) {
+                // The source or a dependency changed while the compiler was
+                // running: force a recompilation of this unit.
+                inputsChanged.add(interfaceFilePath);
+            }
+            // Keep the lock heartbeat fresh so other processes do not
+            // consider the lock abandoned while a legitimately long
+            // generation is in progress -- and detect that the lock was
+            // taken over from this run (a contender considered it
+            // abandoned): the run aborts so that the two generators never
+            // write outputs or metadata concurrently.
+            const stillOwnsLock: boolean = await writeGenerationLockHeartbeat(lockPath);
+            if (!stillOwnsLock) {
+                // Do not write the metadata: another process owns the
+                // directory now.
+                return abortOnLostLock();
+            }
+        }
+        if (compiledThisPass === 0) {
+            // No unit compiled in this pass: the remaining pending units
+            // cannot make progress (e.g. a genuinely broken unit or a
+            // missing dependency outside the workspace).
+            break;
+        }
+        // All units (both up-to-date and already generated ones) are put
+        // back into the pending set for re-checking in the next pass: a
+        // dependency regenerated later in this pass may have made them
+        // stale. Their staleness is re-evaluated at the start of the next
+        // pass.
+        for (const interfaceFilePath of interfaceFilePaths) {
+            if (!pending.has(interfaceFilePath) && !lastError.has(interfaceFilePath)) {
+                pending.add(interfaceFilePath);
+                const skippedIndex: number = result.skipped.indexOf(interfaceFilePath);
+                if (skippedIndex !== -1) {
+                    result.skipped.splice(skippedIndex, 1);
+                }
+            }
+        }
+    }
+    result.generated = Array.from(everCompiled);
+    for (const interfaceFilePath of pending) {
+        if (lastError.has(interfaceFilePath)) {
+            // The latest compilation attempt failed (even if an earlier
+            // pass succeeded before a dependency was rebuilt: the unit's
+            // most recent state is what matters).
+            result.failed.push({ file: interfaceFilePath, error: lastError.get(interfaceFilePath) ?? "not generated" });
+        } else if (inputsChanged.has(interfaceFilePath)) {
+            // The unit's inputs changed during its last compilation and it
+            // was not recompiled (the pass limit was reached): the output
+            // does not reflect the current source. Record the failure so
+            // the next run retries.
+            result.failed.push({ file: interfaceFilePath, error: "the source or a dependency changed during compilation" });
+        } else if (!everCompiled.has(interfaceFilePath)) {
+            // The unit was never successfully compiled.
+            result.failed.push({ file: interfaceFilePath, error: "not generated" });
+        }
+        // else: the unit was compiled successfully, was re-added for
+        // dependency re-checking, and the pass limit was reached before the
+        // re-check completed: not a failure.
+    }
+
+    // Determine the module interface files this extension owns (with their
+    // owning sources and generation configuration), for the next run's
+    // orphan cleanup and per-unit staleness checks.
+    const ownedFiles: Record<string, string> = {};
+    // Files from this run's successful compilations: only files that were
+    // actually written by the compiler (mtime updated during this run) are
+    // claimed -- a compilation that exits successfully without producing the
+    // output does not claim a pre-existing user-supplied file.
+    for (const interfaceFilePath of everCompiled) {
+        const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+        if (moduleFileName) {
+            const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
+            try {
+                const stat: fs.Stats = await fs.promises.stat(moduleFile);
+                if (stat.mtimeMs >= compilationStartTime) {
+                    ownedFiles[`${moduleFileName}.eifc`] = interfaceFilePath;
+                }
+            } catch {
+                // The file does not exist: the compilation did not produce
+                // it (the module file is not claimed).
+            }
+        }
+    }
+    // Files from the previous metadata that are still current: their owning
+    // source still exists, and the entry was not orphaned in this run (the
+    // source is not one of this workspace's units, or it still produces
+    // this module). This preserves the outputs of another workspace
+    // sharing the directory.
+    const interfaceFilePathSet: Set<string> = new Set<string>(interfaceFilePaths);
+    if (metadata) {
+        for (const [sourcePath, record] of Object.entries(metadata.units)) {
+            if (record.file in ownedFiles) {
+                continue;
+            }
+            const filePath: string = path.join(targetDir, record.file);
+            if (!fs.existsSync(filePath) || !fs.existsSync(sourcePath)) {
+                continue;
+            }
+            if (!interfaceFilePathSet.has(sourcePath) || currentModuleFileNames.has(record.file)) {
+                ownedFiles[record.file] = sourcePath;
+            }
+        }
+    }
+    // Write the metadata for the next run's staleness, failure retry, and
+    // orphan checks. A unit that compiled successfully (or was skipped as
+    // up to date) gets a record with the CURRENT configuration and the
+    // dependency identities of its last successful compilation (this
+    // run's snapshot, or the previous record when it was skipped -- the
+    // identity check matched, so they are equivalent). A unit whose
+    // rebuild FAILED retains its last successful record while its output
+    // still exists (the output may predate this run): the failedSources
+    // list drives the retry, and the retained record keeps the obsolete
+    // output owned, so orphan cleanup removes it when its source is
+    // deleted. Units of other workspaces sharing the directory keep their
+    // own records.
+    const units: Record<string, ModuleUnitGenerationRecord> = {};
+    for (const interfaceFilePath of interfaceFilePaths) {
+        const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+        const failed: boolean = result.failed.some(failure => failure.file === interfaceFilePath);
+        if (moduleFileName && !failed) {
+            // The identity of the output this run produced (stat'ed now,
+            // while the lock is held): a mismatch on the next run's check
+            // means a different generator rewrote the file. Units skipped as
+            // up to date keep the identity of the previous record (the
+            // staleness check verified it still matches).
+            const outputIdentity: OutputIdentity | undefined = everCompiled.has(interfaceFilePath)
+                ? await statOutputIdentity(path.join(targetDir, `${moduleFileName}.eifc`))
+                : metadata?.units?.[interfaceFilePath]?.outputIdentity;
+            units[interfaceFilePath] = {
+                file: `${moduleFileName}.eifc`,
+                compilerPath: options.compilerPath,
+                extraArgs: options.extraArgs,
+                cppStandard: options.cppStandard,
+                dependencies: lastSuccessfulDependencies.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.dependencies
+                    ?? [],
+                fingerprint: lastSuccessfulFingerprints.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.fingerprint,
+                unresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
+                    ?? metadata?.units?.[interfaceFilePath]?.unresolvedIncludes,
+                outputIdentity
+            };
+        } else if (failed) {
+            // A failed rebuild: retain the last successful record while its
+            // output still exists, so the obsolete module interface file
+            // remains owned (and is removed by orphan cleanup when its
+            // source goes away).
+            const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+            if (previousRecord !== undefined && fs.existsSync(path.join(targetDir, previousRecord.file))) {
+                units[interfaceFilePath] = previousRecord;
+            }
+        }
+    }
+    for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
+        if (units[sourcePath] !== undefined) {
+            continue;
+        }
+        // Another workspace's unit: preserve its record when its output and
+        // source still exist and it was not orphaned in this run. (This
+        // run's failed units were handled above; other units of this
+        // workspace that were not recorded keep no stale record.)
+        if (!interfaceFilePathSet.has(sourcePath)
+            && fs.existsSync(path.join(targetDir, record.file)) && fs.existsSync(sourcePath)) {
+            units[sourcePath] = record;
+        }
+    }
+    const metadataToWrite: ModuleGenerationMetadata = {
+        units,
+        failedSources: result.failed.map(failure => failure.file)
+    };
+    await writeGenerationMetadata(targetDir, metadataToWrite);
+    return result;
+}
+
+interface CompilerInvocationResult {
+    /** The error, in case the compiler could not be run at all. */
+    error: Error | undefined;
+    /** The captured stdout/stderr output. */
+    output: string;
+}
+
+function quoteForCmd(arg: string): string {
+    // cmd.exe quoting: quote arguments that could contain spaces or
+    // characters that cmd interprets.
+    if (/[ &|<>^"%,;]/.test(arg) || arg.includes(' ')) {
+        return `"${arg.replace(/"/g, '""')}"`;
+    }
+    return arg;
+}
+
+/**
+ * Wait (bounded) for a spawned kill tool (taskkill, PowerShell) to exit: a
+ * hung tool must not block the invocation's settlement forever.
+ */
+function waitForSpawnExit(child: ChildProcess): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+        let settled: boolean = false;
+        const finish: () => void = (): void => {
+            if (!settled) {
+                settled = true;
+                resolve();
+            }
+        };
+        const bound: NodeJS.Timeout = setTimeout(finish, compilerInvocationTimeouts.killToolTimeoutMs);
+        const finishAndClear: () => void = (): void => {
+            clearTimeout(bound);
+            finish();
+        };
+        child.on('error', finishAndClear);
+        child.on('close', finishAndClear);
+    });
+}
+
+async function killProcessTree(child: ChildProcess): Promise<void> {
+    if (child.pid === undefined) {
+        return;
+    }
+    if (process.platform === "win32") {
+        // Terminate the whole process tree: compiler wrapper commands spawn
+        // descendants that do not die with the direct child. taskkill /T
+        // works while the root process still exists; a wrapper that already
+        // exited (e.g. while a descendant keeps its output pipes open)
+        // leaves its descendants orphaned -- Windows keeps their original
+        // parent process id -- so they are additionally enumerated by
+        // parent id and terminated explicitly. Otherwise such a descendant
+        // would outlive the invocation and could overwrite outputs during a
+        // later generation.
+        const killer: ChildProcess = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+        const orphanKillerScript: string = [
+            "$tree = New-Object System.Collections.Generic.List[int]",
+            `$tree.Add(${child.pid})`,
+            "for ($i = 0; $i -lt $tree.Count; ++$i) {",
+            "  Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($tree[$i])\" -ErrorAction SilentlyContinue |",
+            "    ForEach-Object { $tree.Add([int]$_.ProcessId) }",
+            "  Stop-Process -Id $tree[$i] -Force -ErrorAction SilentlyContinue",
+            "}"
+        ].join("\n");
+        const orphanKiller: ChildProcess = spawn("powershell.exe", ["-NoProfile", "-Command", orphanKillerScript], { stdio: "ignore" });
+        // The kill tools are AWAITED (bounded): the invocation settles --
+        // and the generation lock is released -- only after they finished,
+        // so a descendant that is still being terminated cannot overlap
+        // with the next generation's writes.
+        await Promise.all([waitForSpawnExit(killer), waitForSpawnExit(orphanKiller)]);
+    } else {
+        // The compiler was started in its own process group; signal the group.
+        try {
+            process.kill(-child.pid, "SIGKILL");
+        } catch {
+            try {
+                child.kill("SIGKILL");
+            } catch {
+                /* best effort */
+            }
+        }
+    }
+}
+
+async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
+    lockLost?: () => Promise<boolean>): Promise<CompilerInvocationResult> {
+    return new Promise<CompilerInvocationResult>((resolve) => {
+        let output: string = "";
+        const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
+            output += chunk.toString();
+            // Bound the captured output.
+            if (output.length > 16384) {
+                output = output.substring(0, 16384);
+            }
+        };
+
+        let child: ChildProcess;
+        const isCmdScript: boolean = process.platform === "win32" && /\.(cmd|bat)$/i.test(compilerPath);
+        if (isCmdScript) {
+            // cmd scripts cannot be spawned directly on Windows. The
+            // command is already cmd.exe-quoted (quoteForCmd), so it is
+            // passed VERBATIM -- Node's Windows argument quoting would
+            // backslash-escape the quotes, which cmd.exe does not
+            // understand (a compiler path containing spaces, e.g.
+            // "C:\Program Files\tools\compiler.cmd", would fail to launch).
+            // With /s, cmd.exe strips the outermost quotes of the string
+            // after /c and executes the rest verbatim.
+            const command: string = [compilerPath, ...args].map(quoteForCmd).join(" ");
+            child = spawn(process.env.comspec ?? "cmd.exe", ["/d", "/s", "/c", `"${command}"`],
+                { cwd, windowsVerbatimArguments: true });
+        } else {
+            // On non-Windows platforms the compiler runs in its own process
+            // group so that a timeout can kill the whole tree.
+            child = spawn(compilerPath, args, { cwd, detached: process.platform !== "win32" });
+        }
+
+        let settled: boolean = false;
+        let timedOut: boolean = false;
+        let lockLostDuringInvocation: boolean = false;
+        let lockMonitorTimer: NodeJS.Timeout | undefined;
+        let graceTimer: NodeJS.Timeout | undefined;
+        // The pending process-tree termination (started by the timeout or
+        // the lock monitor): the invocation settles only after it finished,
+        // so the direct child exiting early (closing the output pipes)
+        // cannot settle the invocation while descendants are still being
+        // terminated -- the generation lock must not be released while they
+        // can still write.
+        let termination: Promise<void> | undefined;
+        const terminateTree: () => void = (): void => {
+            termination = killProcessTree(child);
+        };
+        const settle: (result: CompilerInvocationResult) => void = (result: CompilerInvocationResult) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timeoutTimer);
+                clearTimeout(graceTimer);
+                if (lockMonitorTimer !== undefined) {
+                    clearInterval(lockMonitorTimer);
+                    lockMonitorTimer = undefined;
+                }
+                resolve(result);
+            }
+        };
+        if (lockLost !== undefined) {
+            // While the compiler runs, keep checking that this process still
+            // owns the generation lock (and refresh the heartbeat): when the
+            // lock was taken over, the compiler is killed promptly instead
+            // of running (and writing) to completion -- concurrent writes
+            // from two generations are bounded to the monitoring interval.
+            lockMonitorTimer = setInterval(() => {
+                void lockLost().then((lost: boolean) => {
+                    if (lost && !settled && !lockLostDuringInvocation) {
+                        lockLostDuringInvocation = true;
+                        output += "\n(generation lock lost)";
+                        terminateTree();
+                    }
+                }).catch(() => undefined);
+            }, compilerInvocationTimeouts.lockMonitorIntervalMs);
+        }
+        const timeoutTimer: NodeJS.Timeout = setTimeout(() => {
+            timedOut = true;
+            output += "\n(timeout)";
+            // Kill the process tree first (bounded, awaited): the invocation
+            // must not settle -- and the generation lock must not be
+            // released -- while a descendant of the timed-out compiler can
+            // still be writing outputs.
+            terminateTree();
+            void termination?.then(() => {
+                // Do not rely on the "close" event alone: a descendant
+                // retaining the stdout/stderr pipes would keep it from
+                // firing. Destroy the streams and settle after a grace
+                // period regardless.
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+                graceTimer = setTimeout(() => {
+                    settle({ error: new Error("timed out"), output });
+                }, compilerInvocationTimeouts.killGraceMs);
+            });
+        }, compilerInvocationTimeouts.timeoutMs);
+
+        child.stdout?.on('data', appendOutput);
+        child.stderr?.on('data', appendOutput);
+        child.on('error', (err: Error) => {
+            settle({ error: err, output });
+        });
+        child.on('close', (code: number | null) => {
+            const settleWithResult: () => void = (): void => {
+                if (lockLostDuringInvocation) {
+                    // The compiler was killed because the generation lock was
+                    // taken over: the output (if any) was written by a run that
+                    // no longer owns the directory.
+                    settle({ error: new Error("the generation lock was lost"), output });
+                } else if (timedOut) {
+                    // The invocation was killed by the timeout: a wrapper can
+                    // exit with code 0 while a descendant kept the output pipes
+                    // open until it was killed. The timeout must override the
+                    // successful exit code -- the output may be partial.
+                    settle({ error: new Error("timed out"), output });
+                } else if (code === 0) {
+                    settle({ error: undefined, output });
+                } else {
+                    settle({ error: new Error(`exited with code ${code}`), output });
+                }
+            };
+            if (termination !== undefined && (timedOut || lockLostDuringInvocation)) {
+                // A process-tree termination is in flight: the direct child
+                // exiting (closing the output pipes) must not settle the
+                // invocation before the whole tree -- including descendants
+                // that can still write -- is terminated.
+                void termination.then(settleWithResult);
+            } else {
+                settleWithResult();
+            }
+        });
+    });
+}
