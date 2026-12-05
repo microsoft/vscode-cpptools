@@ -3133,6 +3133,7 @@ export class DefaultClient implements Client {
             }
         }
         // Watch the newly tracked dependencies.
+        const targetDir: string = path.resolve(generationSettings.targetDir);
         for (const dependency of wanted) {
             if (this.moduleFileDependencyWatchers.has(dependency)) {
                 continue;
@@ -3154,7 +3155,25 @@ export class DefaultClient implements Client {
                     false /* ignoreCreateEvents */,
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */);
-            const scheduleRegeneration: () => void = () => this.scheduleModuleFileRegeneration();
+            const scheduleRegeneration: (uri?: vscode.Uri) => void = (uri?: vscode.Uri): void => {
+                if (isDirectory && uri !== undefined) {
+                    // The recursive watcher of a configured include directory
+                    // may cover the generation's own output directory (e.g.
+                    // an include directory of ${workspaceFolder} with an
+                    // in-workspace output directory): the generation's own
+                    // writes -- module interface files, the metadata, the
+                    // lock -- must not schedule another run (units with
+                    // unknowable dependencies recompile on every run, so
+                    // this would be an endless compile/refresh loop).
+                    const relativePath: string = path.relative(targetDir, path.resolve(uri.fsPath));
+                    const insideTargetDir: boolean = relativePath === ""
+                        || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+                    if (insideTargetDir) {
+                        return;
+                    }
+                }
+                this.scheduleModuleFileRegeneration();
+            };
             watcher.onDidCreate(scheduleRegeneration);
             watcher.onDidChange(scheduleRegeneration);
             watcher.onDidDelete(scheduleRegeneration);

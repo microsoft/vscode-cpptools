@@ -304,13 +304,15 @@ export function parseModuleName(source: string): string | undefined {
 }
 
 /**
- * All module names declared by the given module interface source in
- * potentially-active preprocessor regions, in order of appearance, without
- * duplicates. A source with a single declaration yields one name; a source
- * whose declaration is conditional (`#ifdef A / export module x; / #else /
- * export module y; / #endif`) yields both -- the scanner cannot know which
- * branch the compiler's preprocessing configuration selects, so the actual
- * output name is resolved from what the compiler PRODUCES (see the output
+ * All module interface FILE names declared by the given module interface
+ * source in potentially-active preprocessor regions, in order of
+ * appearance, without duplicates -- in the file-name spelling
+ * (partitions map to the "m-p" form, like parseModuleFileName). A source
+ * with a single declaration yields one name; a source whose declaration is
+ * conditional (`#ifdef A / export module x; / #else / export module y; /
+ * #endif`) yields both -- the scanner cannot know which branch the
+ * compiler's preprocessing configuration selects, so the actual output
+ * name is resolved from what the compiler PRODUCES (see the output
  * adoption in generateModuleFiles) rather than by picking a candidate.
  */
 export function parseModuleFileCandidates(source: string): string[] {
@@ -318,12 +320,24 @@ export function parseModuleFileCandidates(source: string): string[] {
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(source))));
     const candidates: string[] = [];
     for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "g"))) {
-        const name: string = normalizeModuleName(match[1]);
-        if (!candidates.includes(name)) {
-            candidates.push(name);
+        const fileName: string = moduleFileSpelling(normalizeModuleName(match[1]));
+        if (!candidates.includes(fileName)) {
+            candidates.push(fileName);
         }
     }
     return candidates;
+}
+
+/**
+ * The file-name spelling of a module name: module partitions ("m:p") map
+ * to the "m-p" spelling the engine uses for their module interface files.
+ */
+function moduleFileSpelling(fullName: string): string {
+    const colonIndex: number = fullName.indexOf(':');
+    if (colonIndex > 0) {
+        return `${fullName.substring(0, colonIndex)}-${fullName.substring(colonIndex + 1)}`;
+    }
+    return fullName;
 }
 
 /**
@@ -337,11 +351,7 @@ export function parseModuleFileName(source: string): string | undefined {
     if (!fullName) {
         return undefined;
     }
-    const colonIndex: number = fullName.indexOf(':');
-    if (colonIndex > 0) {
-        return `${fullName.substring(0, colonIndex)}-${fullName.substring(colonIndex + 1)}`;
-    }
-    return fullName;
+    return moduleFileSpelling(fullName);
 }
 
 /**
@@ -449,12 +459,23 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     // directory, and replacing them must trigger a regeneration (the
     // workspace watcher excludes .eifc). This generator's own outputs are
     // excluded (they are produced, not consumed, by the generation).
+    //
+    // A unit's own outputs are ALL the file names its declaration could
+    // produce (every candidate of a conditionally ambiguous declaration,
+    // not only the first -- the recorded/adopted output is among them) plus
+    // the recorded output's name: watching the generator's own output would
+    // make every regeneration schedule another run (an endless loop for a
+    // unit with a macro include, which recompiles on every run).
+    const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     const ownOutputs: Set<string> = new Set<string>();
     for (const interfaceFilePath of interfaceFilePaths) {
         const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
-        const moduleFileName: string | undefined = parseModuleFileName(source);
-        if (moduleFileName) {
-            ownOutputs.add(path.join(targetDir, `${moduleFileName}.eifc`));
+        for (const candidate of parseModuleFileCandidates(source)) {
+            ownOutputs.add(path.join(targetDir, `${candidate}.eifc`));
+        }
+        const recordedFile: string | undefined = metadata?.units?.[interfaceFilePath]?.file;
+        if (recordedFile !== undefined) {
+            ownOutputs.add(path.join(targetDir, recordedFile));
         }
     }
     const dependencies: Set<string> = new Set<string>();
@@ -1685,6 +1706,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // actual output.
     const currentModuleFileNames: Set<string> = new Set<string>();
     const moduleFileNames: Map<string, string> = new Map<string, string>();
+    // All the module interface file names each unit's declaration could
+    // produce (every candidate, in file-name spelling): the output
+    // verification, the output adoption, and the failure cleanup consider
+    // all of them, not only the predicted one.
+    const moduleCandidates: Map<string, string[]> = new Map<string, string[]>();
     const ambiguousModuleUnits: Set<string> = new Set<string>();
     for (const interfaceFilePath of interfaceFilePaths) {
         const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
@@ -1692,6 +1718,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         if (candidates.length === 0) {
             continue;
         }
+        moduleCandidates.set(interfaceFilePath, candidates);
         let moduleFileName: string = candidates[0];
         if (candidates.length > 1) {
             ambiguousModuleUnits.add(interfaceFilePath);
@@ -1889,17 +1916,22 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // check compares mtimes). The unit is retried in that case.
             const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
             inputsChanged.delete(interfaceFilePath);
-            // The state of the expected output file BEFORE the invocation:
-            // comparing it with the state afterwards shows whether THIS
-            // invocation wrote the file (a pre-existing file with a future
-            // mtime -- e.g. from a clock-skewed filesystem -- must never be
-            // mistaken for an output of this compilation, not even when
-            // spawning the compiler fails).
+            // The states of ALL the unit's candidate output files BEFORE the
+            // invocation: comparing them with the states afterwards shows
+            // which files THIS invocation wrote (a pre-existing file with a
+            // future mtime -- e.g. from a clock-skewed filesystem -- must
+            // never be mistaken for an output of this compilation, not even
+            // when spawning the compiler fails).
+            const candidates: string[] = moduleCandidates.get(interfaceFilePath) ?? [];
+            const candidateOutputsBefore: Map<string, fs.Stats | undefined> = new Map<string, fs.Stats | undefined>();
+            for (const candidate of candidates) {
+                const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
+                candidateOutputsBefore.set(candidateFile, await fs.promises.stat(candidateFile).catch(() => undefined));
+            }
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
             const outputStatBefore: fs.Stats | undefined = expectedOutput
-                ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
-            const invocationStartTime: number = Date.now();
+                ? candidateOutputsBefore.get(expectedOutput) : undefined;
             const spawned: CompilerInvocationResult = await invokeCompiler(
                 options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
                 // While the compiler runs, the generation lock ownership is
@@ -1917,6 +1949,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // delete the new owner's output).
             if (!await writeGenerationLockHeartbeat(lock)) {
                 return abortOnLostLock();
+            }
+            // The candidate files this invocation CHANGED (created, or
+            // with a different mtime or size than before the invocation).
+            const changedCandidateFiles: string[] = [];
+            for (const [candidateFile, statBefore] of candidateOutputsBefore) {
+                const statAfter: fs.Stats | undefined = await fs.promises.stat(candidateFile).catch(() => undefined);
+                if (statAfter !== undefined
+                    && (statBefore === undefined
+                        || statAfter.mtimeMs !== statBefore.mtimeMs
+                        || statAfter.size !== statBefore.size)) {
+                    changedCandidateFiles.push(candidateFile);
+                }
             }
             if (spawned.error === undefined) {
                 // Verify that the expected module interface file was actually
@@ -1941,17 +1985,44 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // ambiguous and the compiler did not produce the
                     // PREDICTED candidate's file: the compiler's
                     // preprocessing configuration selected a different
-                    // branch. Adopt the file this invocation actually
-                    // produced (compilations are sequential, so a freshly
-                    // written .eifc in the target directory is this unit's
-                    // output) as the unit's module file from now on.
-                    const adoptedModuleFileName: string | undefined = await findFreshlyProducedModuleFile(
-                        targetDir, invocationStartTime, currentModuleFileNames, moduleFileNames);
-                    if (adoptedModuleFileName !== undefined) {
-                        moduleFileNames.set(interfaceFilePath, adoptedModuleFileName);
-                        currentModuleFileNames.add(`${adoptedModuleFileName}.eifc`);
-                        log(`module interface file for ${path.basename(interfaceFilePath)} resolves to branch candidate '${adoptedModuleFileName}'`);
-                        producedByThisInvocation = true;
+                    // branch. Adopt the candidate file this invocation
+                    // actually CHANGED (verified against the pre-invocation
+                    // snapshot -- a recent timestamp alone does not
+                    // establish that this invocation produced a file, and
+                    // only the source's parsed candidates are eligible, so
+                    // an unrelated user-supplied file is never adopted).
+                    // Compilations are sequential and the lock excludes
+                    // other processes, so a changed candidate is this
+                    // unit's output.
+                    for (const candidate of candidates) {
+                        const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
+                        if (candidateFile !== expectedOutput && changedCandidateFiles.includes(candidateFile)) {
+                            const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+                            moduleFileNames.set(interfaceFilePath, candidate);
+                            currentModuleFileNames.add(`${candidate}.eifc`);
+                            log(`module interface file for ${path.basename(interfaceFilePath)} resolves to branch candidate '${candidate}'`);
+                            producedByThisInvocation = true;
+                            // A branch switch (e.g. compiler arguments changed
+                            // so the other branch is selected) leaves the
+                            // PREVIOUSLY owned output behind: orphan cleanup
+                            // already retained its record (the source still
+                            // exists) and the adoption replaces that record.
+                            // Remove the superseded output -- but only when it
+                            // still matches its recorded identity (not
+                            // replaced by the user or another workspace) and
+                            // no other source owns it.
+                            if (previousRecord !== undefined && previousRecord.file !== `${candidate}.eifc`
+                                && !isOwnedByOtherUnit(previousRecord.file, interfaceFilePath, metadata, moduleFileNames)) {
+                                const supersededFile: string = path.join(targetDir, previousRecord.file);
+                                const supersededIdentityMatches: boolean = previousRecord.outputIdentity === undefined
+                                    || await outputIdentityMatches(supersededFile, previousRecord.outputIdentity);
+                                if (supersededIdentityMatches) {
+                                    await fs.promises.unlink(supersededFile).catch(() => undefined);
+                                    log(`removed the superseded module interface file of the switched branch: ${previousRecord.file}`);
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
                 if (expectedOutput && !producedByThisInvocation) {
@@ -1974,28 +2045,23 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ++compiledThisPass;
                 }
             } else {
-                // The compilation failed: the compiler may have left a newly
-                // written or partial module interface file behind (e.g. it
-                // crashed mid-write or was killed by a timeout). Remove it
-                // so the engine never sees a partial output and the unit
-                // cannot look up to date. Only files this invocation
-                // CHANGED are removed (created, or timestamp-modified): a
-                // pre-existing file -- even one with a future mtime from a
-                // clock-skewed filesystem -- was not written by this
-                // compilation and is left alone (older files are either
-                // previously generated, retried via the failedSources
-                // metadata, or user-supplied).
-                if (moduleFileName) {
-                    const moduleFileStat: fs.Stats | undefined = expectedOutput
-                        ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
-                    const writtenByThisInvocation: boolean = moduleFileStat !== undefined
-                        && (outputStatBefore === undefined
-                            || moduleFileStat.mtimeMs !== outputStatBefore.mtimeMs
-                            || moduleFileStat.size !== outputStatBefore.size);
-                    if (writtenByThisInvocation) {
-                        await fs.promises.unlink(expectedOutput).catch(() => undefined);
-                        log(`removed the partial module interface file of the failed compilation: ${moduleFileName}.eifc`);
-                    }
+                // The compilation failed: the compiler may have left newly
+                // written or partial module interface files behind (e.g. it
+                // crashed mid-write or was killed by a timeout). Remove
+                // every CANDIDATE file this invocation changed -- for a
+                // conditionally ambiguous declaration, the failed compiler
+                // may have written a partial file for a different branch's
+                // candidate than the predicted one -- so the engine never
+                // sees a partial output and the unit cannot look up to
+                // date. Only files this invocation CHANGED are removed
+                // (created, or timestamp/size-modified): a pre-existing
+                // file -- even one with a future mtime from a clock-skewed
+                // filesystem -- was not written by this compilation and is
+                // left alone (older files are either previously generated,
+                // retried via the failedSources metadata, or user-supplied).
+                for (const changedFile of changedCandidateFiles) {
+                    await fs.promises.unlink(changedFile).catch(() => undefined);
+                    log(`removed the partial module interface file of the failed compilation: ${path.basename(changedFile)}`);
                 }
                 lastError.set(interfaceFilePath, spawned.output || spawned.error.message);
                 log(`module interface file generation failed for ${interfaceFilePath}: ${spawned.output || spawned.error}`);
@@ -2192,37 +2258,25 @@ function quoteForCmd(arg: string): string {
 }
 
 /**
- * A freshly produced module interface file in the target directory (mtime
- * at or after the given time), other than the files already predicted for
- * the run's units. Used for the output adoption of units whose module
- * declaration is conditionally ambiguous: the compiler produced a
- * different branch candidate's file than predicted, and that fresh file
- * (compilations are sequential, and the lock excludes other processes, so
- * anything fresh is this invocation's output) is adopted as the unit's
- * module file.
+ * Whether a module interface file name is owned by a unit OTHER than the
+ * given one: recorded in the last generation's metadata (including other
+ * workspaces' records) or predicted as an output by another unit of this
+ * run. A superseded output that another source still owns must not be
+ * removed.
  */
-async function findFreshlyProducedModuleFile(targetDir: string, sinceTime: number,
-    currentModuleFileNames: Set<string>, moduleFileNames: Map<string, string>): Promise<string | undefined> {
-    let entries: string[];
-    try {
-        entries = await fs.promises.readdir(targetDir);
-    } catch {
-        return undefined;
-    }
-    const otherPredictedFiles: Set<string> = new Set<string>(currentModuleFileNames);
-    for (const predictedName of moduleFileNames.values()) {
-        otherPredictedFiles.add(`${predictedName}.eifc`);
-    }
-    for (const entry of entries) {
-        if (!entry.toLowerCase().endsWith(".eifc") || otherPredictedFiles.has(entry)) {
-            continue;
-        }
-        const stat: fs.Stats | undefined = await fs.promises.stat(path.join(targetDir, entry)).catch(() => undefined);
-        if (stat !== undefined && stat.mtimeMs >= sinceTime) {
-            return entry.substring(0, entry.length - 5);
+function isOwnedByOtherUnit(moduleFile: string, interfaceFilePath: string,
+    metadata: ModuleGenerationMetadata | undefined, moduleFileNames: Map<string, string>): boolean {
+    for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
+        if (sourcePath !== interfaceFilePath && record.file === moduleFile) {
+            return true;
         }
     }
-    return undefined;
+    for (const [sourcePath, predictedName] of moduleFileNames) {
+        if (sourcePath !== interfaceFilePath && `${predictedName}.eifc` === moduleFile) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**

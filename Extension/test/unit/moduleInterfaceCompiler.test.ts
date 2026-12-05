@@ -173,6 +173,9 @@ describe('module name parsing', () => {
         strictEqual(candidates[1], "actual");
         // A single declaration yields one candidate.
         strictEqual(parseModuleFileCandidates("export module math;\n").length, 1);
+        // Candidates use the file-name spelling: partitions map to the
+        // "m-p" form, like parseModuleFileName.
+        strictEqual(parseModuleFileCandidates("export module math:parts;\n")[0], "math-parts");
     });
 });
 
@@ -985,6 +988,124 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { units: Record<string, { file: string }> } = JSON.parse(metadataContent);
         strictEqual(metadata.units[source]?.file, "actual.eifc");
+    });
+
+    it('never adopts a non-candidate file, even with a future timestamp', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        // An unrelated, user-supplied module interface file with a FUTURE
+        // mtime, and a compiler that exits successfully without writing
+        // anything: the file is not one of the source's candidates and was
+        // not changed by the invocation, so it must not be adopted (and its
+        // ownership must not be recorded).
+        const foreignFile: string = path.join(dir, "foreign.eifc");
+        fs.writeFileSync(foreignFile, "user-supplied");
+        const futureTime: Date = new Date(Date.now() + 60000);
+        fs.utimesSync(foreignFile, futureTime, futureTime);
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "noopCompiler.cmd" : "noopCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.generated.length, 0);
+        strictEqual(result.failed.length, 1);
+        strictEqual(fs.existsSync(foreignFile), true);
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        strictEqual(metadataContent.includes("foreign.eifc"), false);
+    });
+
+    it('removes the superseded output when a conditional declaration switches branches', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        // First configuration: the compiler selects "actual".
+        const actualCompiler: string = writeFakeCompiler(dir, "actual");
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: actualCompiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        strictEqual(fs.existsSync(path.join(dir, "actual.eifc")), true);
+        // Compiler arguments change so the other branch is selected: the
+        // previously owned output ("actual.eifc") is removed after the new
+        // output ("alternate.eifc") is verified -- it would otherwise stay
+        // importable and untrackable (the adoption replaces its record).
+        const alternateCompiler: string = writeFakeCompiler(dir, "alternate");
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: alternateCompiler, extraArgs: ["--define_macro", "USE_ALTERNATE"], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 1);
+        strictEqual(fs.existsSync(path.join(dir, "alternate.eifc")), true);
+        strictEqual(fs.existsSync(path.join(dir, "actual.eifc")), false);
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { units: Record<string, { file: string }> } = JSON.parse(metadataContent);
+        strictEqual(metadata.units[source]?.file, "alternate.eifc");
+    });
+
+    it('keeps a superseded output that was replaced by the user', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        const actualCompiler: string = writeFakeCompiler(dir, "actual");
+        await generateModuleFiles(
+            { compilerPath: actualCompiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        // The previously owned output is replaced by the user (a different
+        // identity) before the branch switch: the superseded output is NOT
+        // removed -- only a file still matching its recorded identity is.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(path.join(dir, "actual.eifc"), "replaced by the user");
+        const alternateCompiler: string = writeFakeCompiler(dir, "alternate");
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: alternateCompiler, extraArgs: ["--define_macro", "USE_ALTERNATE"], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.failed.length, 0);
+        strictEqual(fs.readFileSync(path.join(dir, "actual.eifc"), "utf8"), "replaced by the user");
+    });
+
+    it('removes a changed non-predicted candidate after a failed compilation', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // Predicting "alternate" (the first candidate) while the compiler
+        // writes a partial "actual.eifc" and exits nonzero: the partial
+        // file must be removed by the failure cleanup.
+        fs.writeFileSync(source, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "partialActualCompiler.cmd" : "partialActualCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\necho partial > actual.eifc\r\nexit /b 1\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\necho partial > actual.eifc\nexit 1\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(fs.existsSync(path.join(dir, "actual.eifc")), false);
+    });
+
+    it('excludes every candidate output from the dependency watches', async () => {
+        const dir: string = makeTempDir();
+        const producer: string = path.join(dir, "producer.cppm");
+        const importer: string = path.join(dir, "importer.cppm");
+        // The producer's declaration is conditionally ambiguous and its
+        // adopted output is "actual.eifc" (not the first candidate): an
+        // importer of "actual" must not watch the generator's own output.
+        fs.writeFileSync(producer, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        fs.writeFileSync(importer, "export module importer;\nimport actual;\n");
+        const compiler: string = writeFakeCompiler(dir, "actual");
+        await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [producer], dir, () => {});
+        const tracked = await collectTrackedDependencies([producer, importer], dir);
+        strictEqual(tracked.dependencies.includes(path.join(dir, "actual.eifc")), false);
+        strictEqual(tracked.dependencies.includes(path.join(dir, "alternate.eifc")), false);
     });
 
     it('regenerates when the output was replaced with different contents preserving size and mtime', async () => {
