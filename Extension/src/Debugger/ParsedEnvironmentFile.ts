@@ -91,6 +91,17 @@ export class ParsedEnvironmentFile {
                     value = ParsedEnvironmentFile.resolveReferences(value, (name: string) => ParsedEnvironmentFile.lookup(name, env));
                 }
 
+                // On Windows the name is case-insensitive, so a file that defines PATH has to
+                // replace a Path that came from the initial environment instead of sitting next
+                // to it: a later ${Path} would otherwise read the old value.
+                if (process.platform === "win32") {
+                    const folded: string = key.toLowerCase();
+                    for (const existing of [...env.keys()]) {
+                        if (existing !== key && existing.toLowerCase() === folded) {
+                            env.delete(existing);
+                        }
+                    }
+                }
                 env.set(key, value);
             } else {
                 // Blank lines and lines starting with # are no parse errors

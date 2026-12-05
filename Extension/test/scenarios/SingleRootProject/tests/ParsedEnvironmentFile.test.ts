@@ -280,6 +280,18 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "BIN", "tools\\" + reference);
     });
 
+    test("Replace a differently cased name the file defines on Windows", () => {
+        // The initial environment can carry Path while the file writes PATH. On Windows those are
+        // the same variable, so ${Path} afterwards has to see the file's value, not the old one.
+        const content: string = "PATH=C:\\file\nCOPY=${Path}";
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(
+            content, "TestEnvFileName", [{ name: "Path", value: "C:\\initial" }]);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        const expected: string = process.platform === "win32" ? "C:\\file" : "C:\\initial";
+        assertEnvironmentEqual(result.Env, "COPY", expected);
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the
