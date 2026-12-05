@@ -536,18 +536,76 @@ export async function getOwnModuleOutputFiles(interfaceFilePaths: string[], targ
 }
 
 /**
- * Whether the given path is one of the generator's own artifacts in the
- * target directory: a module interface file the generator produces (from
- * the given own-output set), the generation metadata file, or anything
- * inside a generation lock directory (including its renamed takeover and
- * release variants). Callers exclude these from the events that schedule a
- * regeneration, so the generation's own writes cannot trigger another run;
- * every other file under the target directory (e.g. a compilation input
- * such as a macro-included header living there) still triggers one.
+ * The by-products the module interface compiler leaves in its working
+ * directory (the output directory) for a unit. They are named after the
+ * SOURCE file -- unlike the module interface file, which is named after the
+ * module: the intermediate file the front-end-only invocation keeps
+ * (".int.c"), the template instantiation information (".ti"), and the object
+ * file a driver that ignores the front-end-only request would still produce
+ * (".o", ".obj"). None of them is an input of the generation or has a use
+ * for IntelliSense: the generator removes the ones its invocations write
+ * (see runGeneration), and the directory watchers do not treat them as
+ * inputs.
  */
-export function isGeneratorArtifact(filePath: string, targetDir: string, ownOutputFiles: Set<string>): boolean {
+export const compilerByProductSuffixes: readonly string[] = [".int.c", ".ti", ".o", ".obj"];
+
+/**
+ * The by-products the module interface compiler may leave in the output
+ * directory for the given module interface unit: one per by-product suffix,
+ * named after the source file.
+ */
+export function getCompilerByProductFiles(interfaceFilePath: string, targetDir: string): string[] {
+    const sourceBaseName: string = path.basename(interfaceFilePath, path.extname(interfaceFilePath));
+    return compilerByProductSuffixes.map((suffix: string): string => path.resolve(targetDir, sourceBaseName + suffix));
+}
+
+/**
+ * The key of a path in the generator's artifact set. Paths are compared with
+ * the platform's native path semantics: VS Code reports file paths with a
+ * lower-case drive letter on Windows (Uri.fsPath), while a configured search
+ * path keeps the spelling of the setting -- an exact string comparison would
+ * not recognize the generator's own outputs then, and a watched output
+ * directory would feed them back into the generation.
+ */
+function artifactPathKey(filePath: string): string {
     const resolvedPath: string = path.resolve(filePath);
-    if (ownOutputFiles.has(resolvedPath)) {
+    return process.platform === "win32" ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
+/**
+ * The files in the output directory that belong to the generator for the
+ * given units, as keys for isGeneratorArtifact: its module interface files
+ * (see getOwnModuleOutputFiles) and the compiler by-products of each unit
+ * (see getCompilerByProductFiles). The metadata and lock files are
+ * recognized by name there.
+ */
+export async function getGeneratorArtifactFiles(interfaceFilePaths: string[], targetDir: string): Promise<Set<string>> {
+    const artifactFiles: Set<string> = new Set<string>();
+    for (const ownOutputFile of await getOwnModuleOutputFiles(interfaceFilePaths, targetDir)) {
+        artifactFiles.add(artifactPathKey(ownOutputFile));
+    }
+    for (const interfaceFilePath of interfaceFilePaths) {
+        for (const byProduct of getCompilerByProductFiles(interfaceFilePath, targetDir)) {
+            artifactFiles.add(artifactPathKey(byProduct));
+        }
+    }
+    return artifactFiles;
+}
+
+/**
+ * Whether the given path is one of the generator's own artifacts in the
+ * target directory: a file from the given artifact set (a module interface
+ * file the generator produces, or a compiler by-product of one of its
+ * units), the generation metadata file, or anything inside a generation
+ * lock directory (including its renamed takeover and release variants).
+ * Callers exclude these from the events that schedule a regeneration, so
+ * the generation's own writes cannot trigger another run; every other file
+ * under the target directory (e.g. a compilation input such as a
+ * macro-included header living there) still triggers one.
+ */
+export function isGeneratorArtifact(filePath: string, targetDir: string, generatorArtifactFiles: Set<string>): boolean {
+    const resolvedPath: string = path.resolve(filePath);
+    if (generatorArtifactFiles.has(artifactPathKey(filePath))) {
         return true;
     }
     const relativePath: string = path.relative(path.resolve(targetDir), resolvedPath);
@@ -1835,7 +1893,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         log(`module interface file generation configuration changed; regenerating ${configChangedCount} module interface file(s)`);
     }
 
-    const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", ...options.extraArgs];
+    // "--cpfe_only" runs the front end only. The module interface file is
+    // written by the front end, so stopping there leaves its contents
+    // unchanged -- the files were verified to be byte-identical to a full
+    // compilation's for a range of interfaces -- while skipping the back
+    // end, which has no use for IntelliSense, and with it the object file
+    // the back end would leave in the output directory (named after the
+    // source) on every compilation. "--no_code_gen" is deliberately NOT
+    // used: it skips the lowering inside the front end too, and that
+    // changes the written interface for some constructs. The by-products
+    // that remain (the kept intermediate file, the template instantiation
+    // information) are removed after each invocation (see runGeneration).
+    const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", "--cpfe_only", ...options.extraArgs];
     const scanOptions: ModuleDependencyScanOptions = {
         includeDirs: extractIncludeDirs(options.extraArgs),
         preincludeFiles: extractPreincludeFiles(options.extraArgs)
@@ -2030,6 +2099,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
                 candidateOutputsBefore.set(candidateFile, await statOutputIdentity(candidateFile));
             }
+            // The compiler by-products (see getCompilerByProductFiles) BEFORE
+            // the invocation: the ones the invocation writes are removed
+            // afterwards. Only the stat fields are recorded -- a by-product
+            // is not an input, so there is no need to hash it.
+            const byProductsBefore: Map<string, fs.Stats | undefined> = new Map<string, fs.Stats | undefined>();
+            for (const byProduct of getCompilerByProductFiles(interfaceFilePath, targetDir)) {
+                byProductsBefore.set(byProduct, await fs.promises.stat(byProduct).catch(() => undefined));
+            }
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
             const outputIdentityBefore: OutputIdentity | undefined = expectedOutput
@@ -2059,6 +2136,29 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 if (await outputFileChanged(candidateFile, identityBefore)) {
                     changedCandidateFiles.push(candidateFile);
                 }
+            }
+            // Remove the compiler by-products this invocation CREATED or
+            // CHANGED (see getCompilerByProductFiles): they have no use for
+            // IntelliSense, they would accumulate in the output directory,
+            // and -- when a watched directory covers it -- their rewrite
+            // would schedule another generation after every run (a unit with
+            // unknowable dependencies recompiles on every run). A by-product
+            // that already existed was overwritten by this compilation when
+            // it changed, so removing it loses nothing; one that did not
+            // change was not written and is left alone.
+            const writtenByProducts: string[] = [];
+            for (const [byProduct, statBefore] of byProductsBefore) {
+                const statAfter: fs.Stats | undefined = await fs.promises.stat(byProduct).catch(() => undefined);
+                if (statAfter !== undefined
+                    && (statBefore === undefined
+                        || statAfter.mtimeMs !== statBefore.mtimeMs
+                        || statAfter.size !== statBefore.size)) {
+                    writtenByProducts.push(byProduct);
+                    await fs.promises.unlink(byProduct).catch(() => undefined);
+                }
+            }
+            if (writtenByProducts.length > 0) {
+                log(`removed the compiler by-products of ${path.basename(interfaceFilePath)}: ${writtenByProducts.map((byProduct: string): string => path.basename(byProduct)).join(", ")}`);
             }
             if (spawned.error === undefined) {
                 // Verify that the expected module interface file was actually

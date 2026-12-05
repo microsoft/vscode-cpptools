@@ -16,7 +16,8 @@ import {
     generateModuleFiles,
     generationLockTimeouts,
     getEdgStandardArgs,
-    getOwnModuleOutputFiles,
+    getCompilerByProductFiles,
+    getGeneratorArtifactFiles,
     isGeneratorArtifact,
     isModuleInterfaceFileName,
     ModuleCompilerOptions,
@@ -1158,23 +1159,134 @@ describe('module file generation configuration invalidation', () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
-        const ownOutputs: Set<string> = await getOwnModuleOutputFiles([source], dir);
-        // The generator's own output, the metadata, and the lock
-        // directories (including the renamed takeover/release variants).
-        strictEqual(isGeneratorArtifact(path.join(dir, "math.eifc"), dir, ownOutputs), true);
-        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.json"), dir, ownOutputs), true);
-        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock"), dir, ownOutputs), true);
-        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock", "owner"), dir, ownOutputs), true);
-        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock.stale.1.2"), dir, ownOutputs), true);
+        const artifactFiles: Set<string> = await getGeneratorArtifactFiles([source], dir);
+        // The generator's own output and its compiler by-products, the
+        // metadata, and the lock directories (including the renamed
+        // takeover/release variants).
+        strictEqual(isGeneratorArtifact(path.join(dir, "math.eifc"), dir, artifactFiles), true);
+        for (const byProduct of ["math.int.c", "math.ti", "math.o", "math.obj"]) {
+            strictEqual(isGeneratorArtifact(path.join(dir, byProduct), dir, artifactFiles), true, byProduct);
+        }
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.json"), dir, artifactFiles), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock"), dir, artifactFiles), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock", "owner"), dir, artifactFiles), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock.stale.1.2"), dir, artifactFiles), true);
         // Any other file under the output directory is a compilation
         // input (e.g. a macro-included header living there), and anything
         // outside the directory is unrelated: neither is an artifact.
-        strictEqual(isGeneratorArtifact(path.join(dir, "api.inc"), dir, ownOutputs), false);
-        strictEqual(isGeneratorArtifact(path.join(dir, "sub", "values.h"), dir, ownOutputs), false);
-        strictEqual(isGeneratorArtifact(path.join(dir, "..", "elsewhere.h"), dir, ownOutputs), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "api.inc"), dir, artifactFiles), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "sub", "values.h"), dir, artifactFiles), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "..", "elsewhere.h"), dir, artifactFiles), false);
         // A user-supplied module interface file the generator does not
-        // produce is NOT an artifact (its replacement must schedule a run).
-        strictEqual(isGeneratorArtifact(path.join(dir, "foreign.eifc"), dir, ownOutputs), false);
+        // produce is NOT an artifact (its replacement must schedule a run)
+        // -- and neither is a by-product named after a source that is not
+        // one of the generator's units.
+        strictEqual(isGeneratorArtifact(path.join(dir, "foreign.eifc"), dir, artifactFiles), false);
+        strictEqual(isGeneratorArtifact(path.join(dir, "foreign.o"), dir, artifactFiles), false);
+    });
+
+    it('recognizes the generator\'s own artifacts whatever the casing of the reported path on Windows', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const artifactFiles: Set<string> = await getGeneratorArtifactFiles([source], dir);
+        // VS Code reports paths with a lower-case drive letter on Windows
+        // (Uri.fsPath), while the configured paths keep the setting's
+        // spelling: an exact string comparison would not recognize the
+        // generator's own outputs there. The same path in another casing is
+        // the same file only on Windows.
+        const differentlyCased: string = path.join(dir, "math.eifc").toUpperCase();
+        strictEqual(isGeneratorArtifact(differentlyCased, dir, artifactFiles), process.platform === "win32");
+        strictEqual(isGeneratorArtifact(path.join(dir, "MATH.O"), dir, artifactFiles), process.platform === "win32");
+    });
+
+    it('names the compiler by-products after the source file', () => {
+        const dir: string = makeTempDir();
+        // The module interface file is named after the MODULE, the
+        // compiler's by-products after the SOURCE file (only the last
+        // extension is dropped).
+        const byProducts: string[] = getCompilerByProductFiles(path.join(dir, "alpha.part.cppm"), dir);
+        strictEqual(byProducts.map((byProduct: string): string => path.basename(byProduct)).join("|"), "alpha.part.int.c|alpha.part.ti|alpha.part.o|alpha.part.obj");
+    });
+
+    /**
+     * A fake compiler that produces math.eifc and leaves the by-products a
+     * module interface compilation leaves (named after the source file) in
+     * its working directory.
+     */
+    function writeByProductCompiler(dir: string, exitCode: number): string {
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "byProductCompiler.cmd" : "byProductCompiler.sh");
+        const files: [string, string][] = [["math.eifc", "fake"], ["math.o", "object"], ["math.ti", "instantiations"], ["math.int.c", "intermediate"]];
+        const lines: string[] = files.map(([name, content]: [string, string]): string => `echo ${content} > ${name}`);
+        lines.push(`exit ${exitCode}`);
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\n${lines.join("\r\n")}\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\n${lines.join("\n")}\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        return scriptPath;
+    }
+
+    it('removes the compiler by-products its invocations write, and leaves the ones it does not', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A by-product-looking file the invocation does not write (e.g. a
+        // real build's object file in a shared directory) must survive.
+        fs.writeFileSync(path.join(dir, "math.obj"), "the user's object file");
+        const compiler: string = writeByProductCompiler(dir, 0);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        strictEqual(result.generated.length, 1);
+        // The module interface file is kept; the by-products the invocation
+        // wrote are removed, so the output directory holds nothing the
+        // IntelliSense cannot use -- and no file is left whose rewrite
+        // would schedule another generation.
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+        for (const byProduct of ["math.o", "math.ti", "math.int.c"]) {
+            strictEqual(fs.existsSync(path.join(dir, byProduct)), false, byProduct);
+        }
+        strictEqual(fs.readFileSync(path.join(dir, "math.obj"), "utf8"), "the user's object file");
+    });
+
+    it('removes the compiler by-products of a failed compilation', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: writeByProductCompiler(dir, 1), extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        for (const file of ["math.eifc", "math.o", "math.ti", "math.int.c"]) {
+            strictEqual(fs.existsSync(path.join(dir, file)), false, file);
+        }
+    });
+
+    it('requests a front-end-only compilation', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // A fake compiler that records its arguments instead of compiling.
+        const argsLog: string = path.join(dir, "compilerArgs.txt");
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "argRecorder.cmd" : "argRecorder.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\n:next\r\nif "%~1"=="" exit /b 0\r\necho %~1 >> "${argsLog}"\r\nshift\r\ngoto next\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nfor arg in "$@"; do echo "$arg" >> "${argsLog}"; done\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: ["--define_macro", "REBUILD"], cppStandard: "c++23" }, [source], dir, () => {});
+        strictEqual(fs.existsSync(argsLog), true, "expected the compiler to be invoked");
+        const args: string[] = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).map((arg: string): string => arg.trim()).filter((arg: string): boolean => arg !== "");
+        // The front-end-only request travels with the module interface
+        // options, ahead of the configured arguments and the source.
+        const expectedPrefix: string[] = ["--c++23", "--modules", "--module_interface", "--cpfe_only", "--define_macro", "REBUILD"];
+        strictEqual(args.slice(0, expectedPrefix.length).join(" "), expectedPrefix.join(" "));
+        strictEqual(args.length, expectedPrefix.length + 1);
+        // Not the front-end option that also skips the lowering: it changes
+        // the written module interface file.
+        strictEqual(args.includes("--no_code_gen"), false);
     });
 
     /**
@@ -1496,28 +1608,34 @@ describe('module file generation configuration invalidation', () => {
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
         const compiler: string = writeFakeCompiler(dir, "math");
-        // A module interface file that looks up to date (newer than the
-        // source) but is the partial output of a previous failed
-        // compilation, and a metadata recording that failure with the same
-        // configuration.
-        await new Promise(r => setTimeout(r, 10));
-        fs.writeFileSync(path.join(dir, "math.eifc"), "partial");
-        fs.writeFileSync(path.join(dir, ".cpptools-module-generation.json"), JSON.stringify({
-            units: {},
-            failedSources: [source]
-        }));
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: [], cppStandard: undefined };
+        // Establish a successful generation FIRST: the unit then has a
+        // record with the current configuration and an output that is fully
+        // up to date, so nothing but a recorded failure can make it compile
+        // again. (Without the record, the unit would be compiled for that
+        // reason alone, and the test could not tell whether the
+        // previous-failure retry works.)
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        const metadataPath: string = path.join(dir, ".cpptools-module-generation.json");
+        const metadata: { units: Record<string, { file: string }>; failedSources: string[] } = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+        strictEqual(metadata.units[source]?.file, "math.eifc", "expected the successful generation's record");
+        strictEqual(metadata.failedSources.length, 0);
+        // Mark the UNCHANGED unit as failed while retaining its record (as
+        // the metadata looks after a run whose rebuild of a previously
+        // generated unit failed): the configuration and the output identity
+        // of the record still match.
+        metadata.failedSources = [source];
+        fs.writeFileSync(metadataPath, JSON.stringify(metadata));
 
-        const result: ModuleFileGenerationResult = await generateModuleFiles(
-            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
-            [source], dir, () => {});
-        // The unit is recompiled despite the fresh-looking module interface
-        // file and the matching configuration.
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        // The unit is recompiled although its configuration and its output
+        // are up to date: only the recorded failure requires it.
         strictEqual(result.generated.length, 1);
         strictEqual(result.failed.length, 0);
         // The failure record is cleared after the successful compilation.
-        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
-        const metadata: { failedSources: string[] } = JSON.parse(metadataContent);
-        strictEqual(metadata.failedSources.length, 0);
+        const metadataAfter: { failedSources: string[] } = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+        strictEqual(metadataAfter.failedSources.length, 0);
     });
 
     it('rejects a successful compilation that did not rewrite the module interface file', async () => {

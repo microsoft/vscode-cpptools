@@ -41,6 +41,7 @@
 
 import * as assert from 'assert';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import { suite } from 'mocha';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -253,7 +254,7 @@ function generatedModulesDir(): string {
 // requires each output to have been (re)written by the invocation.
 async function writeFakeModuleCompiler(): Promise<string> {
     const fixturesDir: string = moduleFilesDir();
-    const scriptPath: string = path.join(workspacePath(), 'build', process.platform === 'win32' ? 'fakeModuleCompiler.cmd' : 'fakeModuleCompiler.sh');
+    const scriptPath: string = fakeModuleCompilerPath();
     if (process.platform === 'win32') {
         await util.writeFileText(scriptPath, `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\n`);
     } else {
@@ -261,6 +262,65 @@ async function writeFakeModuleCompiler(): Promise<string> {
         await util.chmodAsync(scriptPath, '755');
     }
     return scriptPath;
+}
+
+function fakeModuleCompilerPath(): string {
+    return path.join(workspacePath(), 'build', process.platform === 'win32' ? 'fakeModuleCompiler.cmd' : 'fakeModuleCompiler.sh');
+}
+
+/* **************************************************************************** */
+
+// Wait for a generation in progress (or debounced) to become QUIESCENT: the
+// generation is asynchronous and debounced, and the fake compiler rewrites
+// the module interface files on every invocation, so a test that returns
+// while a generation is still pending can see its files recreated or its
+// predecessor's generation interfere with it. Quiescence is observed as the
+// output file's timestamp staying unchanged for longer than the generation
+// debounce: an output rewritten by a pending generation resets the
+// observation.
+async function awaitGenerationQuiescence(moduleFile: string, context: string): Promise<void> {
+    const deadline: number = Date.now() + testHelpers.defaultTimeout;
+    let lastMtime: number = -1;
+    let stableSince: number = Date.now();
+    while (Date.now() < deadline) {
+        const mtime: number = fs.statSync(moduleFile).mtimeMs;
+        if (mtime !== lastMtime) {
+            lastMtime = mtime;
+            stableSince = Date.now();
+        }
+        if (Date.now() - stableSince > 3000) {
+            return;
+        }
+        await testHelpers.delay(500);
+    }
+    assert.fail(`module interface file generation did not become quiescent ${context}: ${moduleFile}`);
+}
+
+// Wait for the generation to be IDLE: no run in progress and none pending.
+// A run holds its lock directory (in the output directory) from its start to
+// its end, and a pending run starts within the regeneration debounce, so the
+// lock directory -- or one of its renamed variants -- staying absent for
+// longer than the debounce means that no run is in progress and that none
+// will start. Unlike an output file's timestamp (awaitGenerationQuiescence),
+// this does not depend on the compiler rewriting the output: the
+// IntelliSense engine keeps the module interface files it has read open.
+async function awaitGenerationIdle(context: string): Promise<void> {
+    const lockDirPrefix: string = ".cpptools-module-generation.lock";
+    const debounceMs: number = 2000;
+    const deadline: number = Date.now() + testHelpers.defaultTimeout;
+    let idleSince: number | undefined;
+    while (Date.now() < deadline) {
+        const lockHeld: boolean = fs.readdirSync(generatedModulesDir()).some((name: string): boolean => name.startsWith(lockDirPrefix));
+        if (lockHeld) {
+            idleSince = undefined;
+        } else if (idleSince === undefined) {
+            idleSince = Date.now();
+        } else if (Date.now() - idleSince > debounceMs + 1500) {
+            return;
+        }
+        await testHelpers.delay(250);
+    }
+    assert.fail(`module interface file generation did not become idle ${context}`);
 }
 
 /* **************************************************************************** */
@@ -283,20 +343,7 @@ async function awaitStartupGeneration(): Promise<void> {
         await testHelpers.delay(500);
     }
     assert.ok(util.checkFileExistsSync(mathModuleFile), `expected generated module interface file: ${mathModuleFile}`);
-    let lastMtime: number = -1;
-    let stableSince: number = Date.now();
-    while (Date.now() < deadline) {
-        const mtime: number = fs.statSync(mathModuleFile).mtimeMs;
-        if (mtime !== lastMtime) {
-            lastMtime = mtime;
-            stableSince = Date.now();
-        }
-        if (Date.now() - stableSince > 3000) {
-            return;
-        }
-        await testHelpers.delay(500);
-    }
-    assert.fail(`startup module interface file generation did not become quiescent: ${mathModuleFile}`);
+    await awaitGenerationQuiescence(mathModuleFile, "at startup");
 }
 
 suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", function(): void {
@@ -351,6 +398,106 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         await util.deleteFile(path.join(workspacePath(), '.vscode', 'settings.json'));
     });
 
+    test("generation does not feed on its own writes when a watched directory covers the output directory", async function(): Promise<void> {
+        // The feedback loop this guards against: a unit with UNKNOWABLE
+        // dependencies (a macro include) recompiles on EVERY run, and the
+        // directories searched for quoted includes -- here the workspace
+        // root, where the interface sources live -- are then watched
+        // recursively. That watcher covers the output directory
+        // (generatedModules/, inside the workspace), so every file a
+        // generation writes there -- its module interface files, the
+        // metadata, the lock, and the compiler's by-products -- raises an
+        // event that must NOT schedule another generation. If any of them
+        // did, each run would schedule the next one forever. The fake
+        // compiler below counts its invocations (in a file outside the
+        // watched tree) and leaves such by-products behind.
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const probeHeader: string = path.join(workspacePath(), "math_generation_probe.inc");
+        const counterFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-generation-count.txt");
+        const byProducts: string[] = ["math.o", "math.ti"];
+        const invocationCount: () => number = (): number => {
+            try {
+                return fs.readFileSync(counterFile, "utf8").split(/\r?\n/).filter((line: string): boolean => line.trim() !== "").length;
+            } catch {
+                return 0;
+            }
+        };
+        // Waits for the generation a change triggers: until the compiler has
+        // been invoked again, and until the generation is idle afterwards.
+        // Returns the invocation count once idle.
+        const awaitTriggeredGeneration: (context: string) => Promise<number> = async (context: string): Promise<number> => {
+            const invocationsBefore: number = invocationCount();
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && invocationCount() <= invocationsBefore) {
+                await testHelpers.delay(250);
+            }
+            assert.ok(invocationCount() > invocationsBefore, `expected the module interface compiler to be invoked ${context}`);
+            await awaitGenerationIdle(context);
+            return invocationCount();
+        };
+        const originalSource: string = await util.readFileText(mathSource);
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        try {
+            fs.writeFileSync(counterFile, "");
+            const fixturesDir: string = moduleFilesDir();
+            // The by-products stay on disk for a moment, as a real
+            // compilation's do: a file created and deleted within the same
+            // watcher event batch is coalesced away before the extension
+            // sees either event, which would hide the very loop this test
+            // must detect.
+            if (process.platform === "win32") {
+                await util.writeFileText(compilerScript,
+                    `@echo off\r\necho invoked>>"${counterFile}"\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\necho object>"%CD%\\math.o"\r\necho instantiations>"%CD%\\math.ti"\r\nping -n 3 127.0.0.1 >nul\r\n`);
+            } else {
+                await util.writeFileText(compilerScript,
+                    `#!/bin/sh\necho invoked>>"${counterFile}"\ncp "${fixturesDir}"/*.eifc "$PWD/"\ntouch "$PWD"/*.eifc\necho object>"$PWD/math.o"\necho instantiations>"$PWD/math.ti"\nsleep 2\n`);
+                await util.chmodAsync(compilerScript, '755');
+            }
+
+            // Give the unit a macro-included header: the dependency is
+            // unknowable, so the unit recompiles on every run and the
+            // workspace root is watched recursively from now on.
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            await util.writeFileText(mathSource,
+                `module;\n#define MATH_GENERATION_PROBE_HEADER "math_generation_probe.inc"\n#include MATH_GENERATION_PROBE_HEADER\n\n${originalSource}`);
+
+            // The source change triggers a generation...
+            await awaitTriggeredGeneration("after the interface source changed");
+            // ...whose by-products do not linger in the output directory.
+            for (const byProduct of byProducts) {
+                assert.ok(!util.checkFileExistsSync(path.join(generatedModulesDir(), byProduct)), `expected the generator to remove its compiler by-product: ${byProduct}`);
+            }
+
+            // Editing the macro-included header schedules a regeneration,
+            // through the recursive watcher of the source directory...
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test (edited)\n");
+            const settledInvocations: number = await awaitTriggeredGeneration("after the macro-included header changed");
+
+            // ...and NOTHING schedules another one: the generation's own
+            // writes into the watched output directory are ignored. Observe
+            // the compiler for longer than several regeneration debounces
+            // (the idle wait above has already spanned one).
+            await testHelpers.delay(4000);
+            assert.strictEqual(invocationCount(), settledInvocations,
+                "the generation fed on its own writes into the watched output directory (module interface files, metadata, lock, or compiler by-products)");
+        } finally {
+            // Restore the sources and the compiler for the remaining tests,
+            // and let the regeneration the restores trigger run to
+            // completion before the test returns.
+            await util.writeFileText(mathSource, originalSource);
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== "win32") {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.deleteFile(probeHeader);
+            for (const byProduct of byProducts) {
+                await util.deleteFile(path.join(generatedModulesDir(), byProduct));
+            }
+            await util.deleteFile(counterFile);
+            await awaitGenerationIdle("after the sources of the self-triggering test were restored");
+        }
+    });
     test("module interface files are regenerated when a module interface unit changes", async function(): Promise<void> {
         // Delete a generated module interface file, then change the interface
         // source: the extension regenerates the file through the module file
@@ -381,24 +528,8 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // rewrites both fixture files on every invocation, so a later
         // invocation of the still-running generation could recreate the
         // file the NEXT test deletes (its missing-module precondition),
-        // causing intermittent failures. Quiescence is observed as the
-        // output file's timestamp staying unchanged for longer than the
-        // generation debounce (see awaitStartupGeneration).
-        let lastMtime: number = -1;
-        let stableSince: number = Date.now();
-        const quiescenceDeadline: number = Date.now() + testHelpers.defaultTimeout;
-        while (Date.now() < quiescenceDeadline) {
-            const mtime: number = fs.statSync(mathModuleFile).mtimeMs;
-            if (mtime !== lastMtime) {
-                lastMtime = mtime;
-                stableSince = Date.now();
-            }
-            if (Date.now() - stableSince > 3000) {
-                return;
-            }
-            await testHelpers.delay(500);
-        }
-        assert.fail(`module interface file generation did not become quiescent after the interface source changed: ${mathModuleFile}`);
+        // causing intermittent failures.
+        await awaitGenerationQuiescence(mathModuleFile, "after the interface source changed");
     });
 
     test("generation restores a missing module file and refreshes the already-open importer", async function(): Promise<void> {
@@ -533,6 +664,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
         await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "k_answer");
     });
+
 });
 
 /* **************************************************************************** */

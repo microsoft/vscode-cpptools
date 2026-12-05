@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getOwnModuleOutputFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -941,6 +941,19 @@ export class DefaultClient implements Client {
      * after each generation.
      */
     private moduleFileDependencyWatchers: Map<string, vscode.FileSystemWatcher> = new Map<string, vscode.FileSystemWatcher>();
+    /**
+     * The generator's own files in the module output directory -- its module
+     * interface files and the compiler by-products of its units, as the keys
+     * isGeneratorArtifact expects (the metadata and the lock directories are
+     * recognized by name there). The DIRECTORY watchers consult this set
+     * when an event arrives, and it is refreshed in place before and after
+     * every generation: a watcher retained from an earlier generation
+     * filters with the CURRENT set, so a module added or renamed later has
+     * its outputs recognized from their very first write. With a set
+     * captured when the watcher was created, every rebuild of such a module
+     * would schedule another one, for as long as its outputs are rebuilt.
+     */
+    private readonly moduleFileGeneratorArtifacts: Set<string> = new Set<string>();
     private static moduleFileGenerationChain: Promise<void> = Promise.resolve();
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
@@ -3061,6 +3074,11 @@ export class DefaultClient implements Client {
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
+            // Recognize the files this run is about to write -- the outputs
+            // of a module added or renamed since the last generation -- from
+            // their very first event: the events of the run's own writes can
+            // arrive before the run has completed and refreshed the set.
+            await this.refreshModuleFileGeneratorArtifacts(generationSettings, interfaceFiles);
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
@@ -3089,11 +3107,6 @@ export class DefaultClient implements Client {
         }
         let dependencies: string[];
         let hasUnknownDependencies: boolean = false;
-        // The generator's own artifacts (its module interface files, the
-        // metadata, the lock directories) never schedule a regeneration:
-        // a recursive directory watcher that covers the output directory
-        // would otherwise feed the generation's own writes back into it.
-        let ownOutputFiles: Set<string> = new Set<string>();
         try {
             const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
             const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
@@ -3105,13 +3118,10 @@ export class DefaultClient implements Client {
             // The dependency scan failed: keep the current watchers.
             return;
         }
-        try {
-            // Best effort: without the set, only the metadata and lock
-            // artifacts are filtered.
-            ownOutputFiles = await getOwnModuleOutputFiles(interfaceFiles, generationSettings.targetDir);
-        } catch {
-            // See above.
-        }
+        // Refresh the generator's artifact set (see
+        // refreshModuleFileGeneratorArtifacts): from now on it also covers
+        // the outputs this generation adopted or recorded.
+        await this.refreshModuleFileGeneratorArtifacts(generationSettings, interfaceFiles);
         // The client may have been disposed while the scans were awaited
         // (dispose clears this.moduleFileGeneration): do not recreate
         // watchers on the disposed client.
@@ -3159,8 +3169,11 @@ export class DefaultClient implements Client {
                 this.moduleFileDependencyWatchers.delete(dependency);
             }
         }
-        // Watch the newly tracked dependencies.
-        const targetDir: string = path.resolve(generationSettings.targetDir);
+        // Watch the newly tracked dependencies. The generator's own writes
+        // into the output directory never schedule a regeneration (see
+        // isModuleFileGeneratorArtifact): a recursive directory watcher that
+        // covers the output directory would otherwise feed them back into
+        // the generation.
         for (const dependency of wanted) {
             if (this.moduleFileDependencyWatchers.has(dependency)) {
                 continue;
@@ -3183,21 +3196,23 @@ export class DefaultClient implements Client {
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */);
             const scheduleRegeneration: (uri?: vscode.Uri) => void = (uri?: vscode.Uri): void => {
-                if (isDirectory && uri !== undefined) {
+                if (isDirectory && uri !== undefined
+                    && this.isModuleFileGeneratorArtifact(uri.fsPath)) {
                     // The recursive watcher of a searched directory may
-                    // cover the generation's own output directory (e.g. an
-                    // include directory of ${workspaceFolder} with an
+                    // cover the generation's own output directory (e.g. the
+                    // directory of the interface sources, with an
                     // in-workspace output directory): the generation's own
-                    // artifacts -- its module interface files, the metadata,
-                    // the lock directories -- must not schedule another run
-                    // (units with unknowable dependencies recompile on every
-                    // run, so this would be an endless compile/refresh
-                    // loop). Every OTHER file under the output directory
-                    // (e.g. a compilation input such as a macro-included
-                    // header living there) still schedules one.
-                    if (isGeneratorArtifact(uri.fsPath, targetDir, ownOutputFiles)) {
-                        return;
-                    }
+                    // writes -- its module interface files, the compiler
+                    // by-products, the metadata, the lock directories --
+                    // must not schedule another run (units with unknowable
+                    // dependencies recompile on every run, so this would be
+                    // an endless compile/refresh loop). Every OTHER file
+                    // under the output directory (e.g. a compilation input
+                    // such as a macro-included header living there) still
+                    // schedules one. The decision uses the client's CURRENT
+                    // artifact set (moduleFileGeneratorArtifacts), not a
+                    // snapshot taken when this watcher was created.
+                    return;
                 }
                 this.scheduleModuleFileRegeneration();
             };
@@ -3206,6 +3221,47 @@ export class DefaultClient implements Client {
             watcher.onDidDelete(scheduleRegeneration);
             this.moduleFileDependencyWatchers.set(dependency, watcher);
         }
+    }
+
+    /**
+     * Refresh the generator's artifact set (moduleFileGeneratorArtifacts)
+     * for the given units. Called before a generation -- so the files the
+     * run is about to write are recognized from their first event -- and
+     * after it (from updateModuleFileDependencyWatchers) -- so the outputs
+     * the run adopted or recorded are included. When the settings were
+     * superseded while the files were being read (dispose clears
+     * moduleFileGeneration), the current set is left alone.
+     */
+    private async refreshModuleFileGeneratorArtifacts(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[]): Promise<void> {
+        let artifactFiles: Set<string>;
+        try {
+            artifactFiles = await getGeneratorArtifactFiles(interfaceFiles, generationSettings.targetDir);
+        } catch {
+            // Best effort: without the set, only the metadata and the lock
+            // artifacts are filtered.
+            return;
+        }
+        if (this.moduleFileGeneration !== generationSettings) {
+            return;
+        }
+        this.moduleFileGeneratorArtifacts.clear();
+        for (const artifactFile of artifactFiles) {
+            this.moduleFileGeneratorArtifacts.add(artifactFile);
+        }
+    }
+
+    /**
+     * Whether a change to the given file is one of the generator's own
+     * writes into the module output directory (see isGeneratorArtifact): the
+     * directory watchers ignore these, so the generation cannot feed on its
+     * own output. Uses the client's current settings and artifact set.
+     */
+    private isModuleFileGeneratorArtifact(filePath: string): boolean {
+        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
+        if (!generationSettings) {
+            return false;
+        }
+        return isGeneratorArtifact(filePath, generationSettings.targetDir, this.moduleFileGeneratorArtifacts);
     }
 
     /**
@@ -4880,6 +4936,7 @@ export class DefaultClient implements Client {
         this.moduleFileGenerationMetadataHash = undefined;
         this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
         this.moduleFileDependencyWatchers.clear();
+        this.moduleFileGeneratorArtifacts.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());
         this.inactiveRegionsDecorations.clear();
         this.pendingTagParsingCalls.forEach(pendingCall => {
