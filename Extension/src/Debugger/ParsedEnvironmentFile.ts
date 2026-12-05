@@ -82,10 +82,11 @@ export class ParsedEnvironmentFile {
                 //
                 // A single-quoted value is protected as a whole, and that covers every ${ in it,
                 // not just the dotenv-style names -- expansion also rewrites ${env:...} and runs
-                // ${command:...}, both matched on anything up to the closing brace. ${dollar}{...}
-                // written by hand is already in the protected form, so it is left as it is.
+                // ${command:...}, both matched on anything up to the closing brace. A ${dollar}{...
+                // typed inside the quotes is protected as well: expansion collapses one marker at
+                // the end, so it comes out as typed instead of collapsing to ${USER}.
                 if (singleQuoted) {
-                    value = value.replace(/\$\{(?!dollar\}\{)/g, "${dollar}{");
+                    value = value.replace(/\$\{/g, "${dollar}{");
                 } else {
                     value = ParsedEnvironmentFile.resolveReferences(value, (name: string) => ParsedEnvironmentFile.lookup(name, env));
                 }

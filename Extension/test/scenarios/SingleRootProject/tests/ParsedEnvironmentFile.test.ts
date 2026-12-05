@@ -158,6 +158,17 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "EMAIL", "${dollar}{USER}@example.org");
     });
 
+    test("Protect a marker typed by hand inside a single-quoted value", () => {
+        // The quotes make the whole value text, so a ${dollar}{...} written inside them has to
+        // reach the debuggee as written. It gets one marker of its own, and the collapse at the
+        // end of the launch expansion removes exactly one.
+        const content: string = `USER=admin\nVALUE='\${dollar}{USER}'`;
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "VALUE", "${dollar}{dollar}{USER}");
+    });
+
     test("Treat a backslash in front of a reference as an ordinary character", () => {
         // A backslash separates path segments, it does not escape a reference. A value that has
         // to stay literal is written ${dollar}{...} or single-quoted instead.
@@ -361,7 +372,8 @@ EMAIL=\${USER}@example.org`;
                 `SUFFIX=tools-\\\${env:${name}}\\bin`,
                 `UNICODE=工具\\\${env:${name}}\\bin`,
                 `LIT='\${env:${name}}'`,
-                `INLINE=\${dollar}{env:${name}}`
+                `INLINE=\${dollar}{env:${name}}`,
+                `LIT_HAND='\${dollar}{env:${name}}'`
             ].join("\n");
             const parsed: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(content, "TestEnvFileName", []);
             assert(!parsed.Warning, `Failed to assert that Warning was empty: ${parsed.Warning}`);
@@ -380,6 +392,10 @@ EMAIL=\${USER}@example.org`;
             const literal: string = "${env:" + name + "}";
             assert.strictEqual(expanded["LIT"], literal);
             assert.strictEqual(expanded["INLINE"], literal);
+
+            // A marker typed by hand inside the quotes is text, not a marker: it has to survive
+            // the collapse, so the debuggee gets what was written between the quotes.
+            assert.strictEqual(expanded["LIT_HAND"], "${dollar}{env:" + name + "}");
         } finally {
             if (previous === undefined) {
                 delete process.env[name];
