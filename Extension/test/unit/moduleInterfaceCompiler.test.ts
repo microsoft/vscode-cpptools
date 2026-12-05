@@ -865,6 +865,121 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result2.skipped.includes(source), true);
     });
 
+    it('recompiles a unit with a macro include on every run', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // A macro include: the actual dependency ("api.h") is invisible to
+        // the scanner, so the unit is conservatively stale on the first
+        // check of EVERY run (a stable recorded set must not hide edits to
+        // the macro's header).
+        fs.writeFileSync(source, "module;\n#define API_HEADER \"api.h\"\n#include API_HEADER\nexport module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+
+        // Nothing changed, but the macro include's dependency is unknown:
+        // the unit is regenerated on the next run too.
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.generated.length, 1);
+        strictEqual(result2.failed.length, 0);
+    });
+
+    it('regenerates an importer whose imported module file content changed without a timestamp change', async () => {
+        const dir: string = makeTempDir();
+        const appSource: string = path.join(dir, "app.cppm");
+        const depSource: string = path.join(dir, "dep.cppm");
+        const importedModuleFile: string = path.join(dir, "dep.eifc");
+        fs.writeFileSync(appSource, "export module app;\nimport dep;\n");
+        fs.writeFileSync(depSource, "export module dep;\n");
+        fs.writeFileSync(importedModuleFile, "user-supplied");
+        const compiler: string = writeFakeCompiler(dir, "app");
+        // The first generation compiles the importer, whose input
+        // fingerprint covers the imported module file's CONTENT.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [appSource], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+
+        // The imported module file is replaced with DIFFERENT content whose
+        // mtime is preserved (older than the importer's output): the
+        // fingerprint mismatch makes the importer regenerate.
+        const preservedTime: Date = new Date(Date.now() - 60000);
+        fs.writeFileSync(importedModuleFile, "replaced");
+        fs.utimesSync(importedModuleFile, preservedTime, preservedTime);
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [appSource], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 1);
+    });
+
+    it('removes a partial output whose size changed while its timestamp was preserved', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // A pre-existing module interface file...
+        fs.writeFileSync(moduleFile, "user-supplied-with-a-longer-content");
+        const preservedTime: Date = new Date(Date.now() - 60000);
+        fs.utimesSync(moduleFile, preservedTime, preservedTime);
+        // ...and a failing compiler that replaces it with a DIFFERENT SIZE
+        // while preserving the timestamp (Windows `copy` and POSIX `cp -p`
+        // preserve the source's mtime): the size comparison must still
+        // recognize the invocation's output and remove it.
+        const partialFixture: string = path.join(dir, "partial.math.eifc");
+        fs.writeFileSync(partialFixture, "partial");
+        fs.utimesSync(partialFixture, preservedTime, preservedTime);
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "timestampPreservingCompiler.cmd" : "timestampPreservingCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\ncopy /Y "${partialFixture}" "${moduleFile}" >nul\r\nexit /b 1\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\ncp -p "${partialFixture}" "${moduleFile}"\nexit 1\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(fs.existsSync(moduleFile), false);
+    });
+
+    it('does not delete a replaced orphan output', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        // A successful generation records the output's identity.
+        await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        const moduleFile: string = path.join(dir, "math.eifc");
+
+        // The source is deleted and the output is REPLACED (by the user or
+        // another workspace): the file no longer matches the recorded
+        // identity. The obsolete ownership record is discarded, but the
+        // replacement file must be left alone.
+        fs.unlinkSync(source);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "a replacement with a different size");
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [], dir, () => {});
+        strictEqual(fs.existsSync(moduleFile), true);
+        strictEqual(result.removed.length, 0);
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), "a replacement with a different size");
+        // The ownership record was discarded: the metadata no longer claims
+        // the file.
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { units: Record<string, unknown> } = JSON.parse(metadataContent);
+        strictEqual(metadata.units[source], undefined);
+    });
+
     it('retries a unit that failed in a previous run even when the configuration matches', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -935,12 +1050,14 @@ describe('module file generation configuration invalidation', () => {
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
         const compiler: string = writeFakeCompiler(dir, "math");
-        // A lock directory, held by another process, whose heartbeat is
-        // older than the staleness threshold: the holder crashed and cannot
-        // release it.
+        // A lock directory, held by another process, whose heartbeat (the
+        // owner file's modification time) is older than the staleness
+        // threshold: the holder crashed and cannot release it.
         const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
         fs.mkdirSync(lockPath);
-        fs.writeFileSync(path.join(lockPath, "owner"), `123456 ${Date.now() - generationLockTimeouts.staleMs - 1000}`);
+        const abandonedTime: Date = new Date(Date.now() - generationLockTimeouts.staleMs - 1000);
+        fs.writeFileSync(path.join(lockPath, "owner"), `123456 ${abandonedTime.getTime()}`);
+        fs.utimesSync(path.join(lockPath, "owner"), abandonedTime, abandonedTime);
 
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
@@ -1164,8 +1281,9 @@ describe('module file generation configuration invalidation', () => {
         const deadPid: number = 2147483647;
         const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
         fs.mkdirSync(lockPath);
-        fs.writeFileSync(path.join(lockPath, "owner"),
-            `${deadPid} ${Date.now() - generationLockTimeouts.deadPidStaleMs - 1000}`);
+        const agingTime: Date = new Date(Date.now() - generationLockTimeouts.deadPidStaleMs - 1000);
+        fs.writeFileSync(path.join(lockPath, "owner"), `${deadPid} ${agingTime.getTime()}`);
+        fs.utimesSync(path.join(lockPath, "owner"), agingTime, agingTime);
 
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },

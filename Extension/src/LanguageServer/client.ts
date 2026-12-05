@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -924,6 +924,13 @@ export class DefaultClient implements Client {
     private moduleFileGenerationDirty: boolean = false;
     /** The effective C++ standard used by the last module file generation. */
     private moduleFileGenerationStandard?: string;
+    /**
+     * The generation metadata content hash observed after the last
+     * generation run: a change on the next run (with a zero compile count)
+     * means another process completed a generation, and the open documents
+     * are refreshed even though this run compiled nothing.
+     */
+    private moduleFileGenerationMetadataHash: string | undefined;
     /** Whether a module file generation has been started by this client. */
     private moduleFileGenerationStarted: boolean = false;
     /**
@@ -2923,8 +2930,10 @@ export class DefaultClient implements Client {
         }
         // A single flat brace pattern (nested braces like {a{b},c{d}} are not
         // supported by the glob matcher): the module interface extensions
-        // and the header extensions are combined into one alternation.
-        const watchedGlob: string = `**/*{${[...moduleInterfaceExtensions, ...headerFileExtensions].map(ext => ext.substring(1)).join(",")}}`;
+        // and the header extensions are combined into one alternation. The
+        // dots are kept in the alternatives: without them the pattern would
+        // also match arbitrary filenames merely ending in "h", "hp", etc.
+        const watchedGlob: string = `**/*{${[...moduleInterfaceExtensions, ...headerFileExtensions].join(",")}}`;
         const relativePattern: vscode.RelativePattern = new vscode.RelativePattern(this.rootFolder, watchedGlob);
         this.moduleFileWatcher = vscode.workspace.createFileSystemWatcher(
             relativePattern,
@@ -2967,7 +2976,7 @@ export class DefaultClient implements Client {
             // which may be restarting, so it stays OUTSIDE the chain: it does
             // not block the next queued generation.
             this.generateModuleInterfaceFilesOnChain()
-                .then((generationResult: ModuleFileGenerationResult) => {
+                .then(async (generationResult: ModuleFileGenerationResult) => {
                     if (generationResult.lockContended === true) {
                         // Another extension host process owned the target
                         // directory (the lock wait timed out or the lock was
@@ -2975,13 +2984,30 @@ export class DefaultClient implements Client {
                         // dropping it for the rest of the session.
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
+                    // Detect an EXTERNALLY completed generation: another
+                    // window may have generated the modules while this run
+                    // waited for the lock, leaving this run with nothing to
+                    // compile. The metadata content hash changes whenever
+                    // outputs or records change (an all-skip run writes back
+                    // an identical content), so a changed hash means the
+                    // other window's outputs arrived -- the open documents
+                    // must be refreshed even though this run compiled
+                    // nothing.
+                    const targetDir: string | undefined = this.moduleFileGeneration?.targetDir;
+                    let outputsChangedExternally: boolean = false;
+                    if (targetDir !== undefined) {
+                        const metadataHash: string = await getGenerationMetadataHash(targetDir);
+                        outputsChangedExternally = metadataHash !== this.moduleFileGenerationMetadataHash;
+                        this.moduleFileGenerationMetadataHash = metadataHash;
+                    }
                     return this.refreshIntelliSenseAfterModuleFileGeneration(
                         this.moduleFileGeneration,
                         // Failures also change what the open documents see
                         // (a failed rebuild can delete a previously loaded
                         // module interface file), so they trigger the
                         // refresh too.
-                        generationResult.generated.length + generationResult.removed.length + generationResult.failed.length);
+                        generationResult.generated.length + generationResult.removed.length + generationResult.failed.length,
+                        outputsChangedExternally);
                 })
                 .catch(logAndReturn.undefined)
                 .finally(() => {
@@ -3188,10 +3214,16 @@ export class DefaultClient implements Client {
      * changes.
      */
     private async refreshIntelliSenseAfterModuleFileGeneration(generationSettings: ModuleFileGenerationSettings | undefined,
-        changedCount: number): Promise<void> {
-        if (!generationSettings || changedCount === 0) {
+        changedCount: number, outputsChangedExternally: boolean): Promise<void> {
+        if (!generationSettings || (changedCount === 0 && !outputsChangedExternally)) {
             return;
         }
+        // The extension's hover provider caches the last hover content for
+        // Copilot re-invocations at the same document/position: the cached
+        // content predates the restarted parses, so it must be discarded
+        // before the restart -- otherwise an unchanged importer keeps
+        // showing the old signature after its module changed.
+        this.hoverProvider?.invalidateCachedContent();
         // Explicitly restart IntelliSense for the open C++ documents served
         // by the language server: re-sending unchanged configurations does
         // not reliably re-parse an already-open document, so importers
@@ -4773,6 +4805,7 @@ export class DefaultClient implements Client {
         this.moduleFileGenerationStarted = false;
         this.moduleFileGenerationInFlight = false;
         this.moduleFileGenerationDirty = false;
+        this.moduleFileGenerationMetadataHash = undefined;
         this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
         this.moduleFileDependencyWatchers.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());

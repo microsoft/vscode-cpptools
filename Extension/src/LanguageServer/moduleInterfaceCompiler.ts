@@ -44,9 +44,12 @@ export const moduleInterfaceGlob: string = '**/*{.cppm,.ixx}';
 /**
  * The glob used to find the header files watched for changes: a header
  * included by a module interface unit affects its module interface file, so
- * regeneration is scheduled when any of them changes.
+ * regeneration is scheduled when any of them changes. The dots are kept in
+ * the brace alternatives (like moduleInterfaceGlob): without them the
+ * pattern would also match arbitrary filenames merely ending in "h", "hp",
+ * etc.
  */
-export const headerFileGlob: string = `**/*{${headerFileExtensions.map(ext => ext.substring(1)).join(",")}}`;
+export const headerFileGlob: string = `**/*{${headerFileExtensions.join(",")}}`;
 
 /** Compiler invocation timeouts in milliseconds (overridable in tests). */
 export const compilerInvocationTimeouts: { timeoutMs: number; killGraceMs: number; killToolTimeoutMs: number; lockMonitorIntervalMs: number } = {
@@ -597,12 +600,30 @@ export const generationLockTimeouts: { acquireMs: number; staleMs: number; pollM
     deadPidStaleMs: 60000
 };
 
-/** The owner of a generation lock: the holder's process id and heartbeat. */
+/** The owner of a generation lock, as recorded in the owner file. */
 interface GenerationLockOwner {
     /** The process id of the holder (-1 when unknown). */
     pid: number;
-    /** The time of the holder's last heartbeat. */
-    time: number;
+    /** The holder's acquisition time (from the owner file content). */
+    acquiredAt: number;
+    /** The time of the holder's last heartbeat (the owner file's mtime). */
+    heartbeatTime: number;
+}
+
+/**
+ * An ACQUIRED generation lock instance: the holder's identity is bound to
+ * the specific acquisition (pid + acquisition time), so heartbeat updates
+ * and the release only ever act on THIS instance -- a stale holder that
+ * resumes after a takeover cannot overwrite a replacement owner's identity
+ * or delete a replacement lock.
+ */
+interface GenerationLock {
+    /** The lock directory path. */
+    lockPath: string;
+    /** The holder's process id. */
+    pid: number;
+    /** The acquisition time recorded in the owner file. */
+    acquiredAt: number;
 }
 
 /**
@@ -627,59 +648,80 @@ function isProcessAlive(pid: number): boolean {
  * directory must not be taken over while its heartbeat is fresh).
  */
 function isLockOwnerAbandoned(owner: GenerationLockOwner): boolean {
-    const heartbeatAge: number = Date.now() - owner.time;
+    const heartbeatAge: number = Date.now() - owner.heartbeatTime;
     return heartbeatAge > generationLockTimeouts.staleMs
         || (owner.pid !== -1 && !isProcessAlive(owner.pid) && heartbeatAge > generationLockTimeouts.deadPidStaleMs);
 }
 
-/**
- * Read the owner of a held lock from the owner file, falling back to the
- * lock directory's mtime when the file is missing or corrupt (e.g. the
- * holder crashed before writing it; the pid is then unknown). Returns
- * undefined when the lock directory is gone.
- */
-async function readGenerationLockOwner(lockPath: string): Promise<GenerationLockOwner | undefined> {
-    try {
-        const content: string = await fs.promises.readFile(path.join(lockPath, generationLockOwnerFileName), "utf8");
-        const parts: string[] = content.trim().split(" ");
-        const pid: number = parseInt(parts[0], 10);
-        const time: number = parseInt(parts[1], 10);
-        if (Number.isFinite(pid) && Number.isFinite(time)) {
-            return { pid, time };
-        }
-    } catch {
-        // No owner file: fall back to the directory's mtime.
-    }
-    const stat: fs.Stats | undefined = await fs.promises.stat(lockPath).catch(() => undefined);
-    return stat === undefined ? undefined : { pid: -1, time: stat.mtimeMs };
+/** Whether the given owner is the given lock instance (pid and acquisition). */
+function isLockInstanceOwner(owner: GenerationLockOwner | undefined, lock: GenerationLock): boolean {
+    return owner !== undefined && owner.pid === lock.pid && owner.acquiredAt === lock.acquiredAt;
 }
 
 /**
- * Write the lock heartbeat (the current time), but only while this process
- * still owns the lock: a lock taken over from us (after this process was
- * considered stale) must not be kept alive by us. Returns whether this
- * process still owns the lock -- the caller aborts the generation when the
- * lock was lost, so a taken-over holder stops writing to the directory.
- * Best effort.
+ * Read the owner of a held lock: the pid and acquisition time come from the
+ * owner file's content ("pid acquiredAt"), the heartbeat time is the owner
+ * FILE's modification time (the heartbeat updates it without touching the
+ * content). Falls back to the lock directory's mtime when the file is
+ * missing or corrupt (e.g. the holder crashed before writing it; the pid is
+ * then unknown). Returns undefined when the lock directory is gone.
  */
-async function writeGenerationLockHeartbeat(lockPath: string): Promise<boolean> {
-    const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lockPath);
-    if (owner === undefined || owner.pid !== process.pid) {
+async function readGenerationLockOwner(lockPath: string): Promise<GenerationLockOwner | undefined> {
+    try {
+        const ownerFile: string = path.join(lockPath, generationLockOwnerFileName);
+        const content: string = await fs.promises.readFile(ownerFile, "utf8");
+        const parts: string[] = content.trim().split(" ");
+        const pid: number = parseInt(parts[0], 10);
+        const acquiredAt: number = parseInt(parts[1], 10);
+        if (Number.isFinite(pid) && Number.isFinite(acquiredAt)) {
+            const stat: fs.Stats = await fs.promises.stat(ownerFile);
+            return { pid, acquiredAt, heartbeatTime: stat.mtimeMs };
+        }
+    } catch {
+        // No owner file (or it is corrupt): fall back to the directory's
+        // mtime.
+    }
+    const stat: fs.Stats | undefined = await fs.promises.stat(lockPath).catch(() => undefined);
+    return stat === undefined ? undefined : { pid: -1, acquiredAt: -1, heartbeatTime: stat.mtimeMs };
+}
+
+/**
+ * Refresh the heartbeat of the given ACQUIRED lock instance -- but only
+ * while THIS instance still owns the lock: the ownership is verified
+ * against the owner file's content (pid AND acquisition time), and the
+ * refresh updates only the file's modification time, never its content. A
+ * stale holder that resumes after a takeover therefore cannot overwrite a
+ * replacement owner's identity: the worst a raced refresh can do is make
+ * the replacement's lock look fresher (which only delays an abandonment
+ * takeover -- the safe direction). Returns whether this instance still
+ * owns the lock -- the caller aborts the generation when it was lost.
+ */
+async function writeGenerationLockHeartbeat(lock: GenerationLock): Promise<boolean> {
+    const ownerFile: string = path.join(lock.lockPath, generationLockOwnerFileName);
+    const content: string = await fs.promises.readFile(ownerFile, "utf8").catch(() => "");
+    if (content.trim() !== `${lock.pid} ${lock.acquiredAt}`) {
         return false;
     }
-    await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), `${process.pid} ${Date.now()}`, "utf8")
-        .catch(() => undefined);
+    const now: Date = new Date();
+    try {
+        await fs.promises.utimes(ownerFile, now, now);
+    } catch {
+        // The lock directory (or the owner file) is gone: the lock was
+        // taken over.
+        return false;
+    }
     return true;
 }
 
 /**
  * Acquire the generation lock of the target directory. The lock is a
  * directory created atomically (mkdir fails with EEXIST when it already
- * exists) with an owner file identifying the holder; the holder refreshes
- * the owner file's timestamp as the generation progresses. A lock whose
- * holder is dead (probed by process id) or whose heartbeat is older than
- * the staleness threshold is considered abandoned (a crashed extension
- * host cannot release it).
+ * exists) with an owner file identifying the holder ("pid acquiredAt",
+ * unique per acquisition); the holder refreshes the owner file's
+ * modification time as the heartbeat. A lock whose holder is dead (probed
+ * by process id, gated on an aged heartbeat) or whose heartbeat is older
+ * than the staleness threshold is considered abandoned (a crashed
+ * extension host cannot release it).
  *
  * An abandoned lock is taken over with an ownership-checked, atomic rename:
  * the lock directory is renamed away, the RENAMED directory's owner is
@@ -687,11 +729,12 @@ async function writeGenerationLockHeartbeat(lockPath: string): Promise<boolean> 
  * contender may have taken it over already and created a fresh lock, whose
  * rename is rolled back), and only then is the renamed directory removed.
  * Creation errors other than EEXIST (e.g. a read-only output directory)
- * skip the run instead of retrying forever. Returns the lock directory
- * path, or undefined when the lock cannot be acquired (the caller skips
+ * skip the run instead of retrying forever. Returns the acquired lock
+ * INSTANCE (the identity that heartbeat updates and the release are bound
+ * to), or undefined when the lock cannot be acquired (the caller skips
  * the run and retries later: the other process's outputs serve it too).
  */
-async function acquireGenerationLock(targetDir: string, log: (message: string) => void): Promise<string | undefined> {
+async function acquireGenerationLock(targetDir: string, log: (message: string) => void): Promise<GenerationLock | undefined> {
     const lockPath: string = path.join(targetDir, generationLockDirName);
     const deadline: number = Date.now() + generationLockTimeouts.acquireMs;
     for (;;) {
@@ -718,7 +761,7 @@ async function acquireGenerationLock(targetDir: string, log: (message: string) =
                 try {
                     await fs.promises.rename(lockPath, renamedLockPath);
                     const renamedOwner: GenerationLockOwner | undefined = await readGenerationLockOwner(renamedLockPath);
-                    if (renamedOwner !== undefined && renamedOwner.pid === owner.pid && renamedOwner.time === owner.time) {
+                    if (renamedOwner !== undefined && renamedOwner.pid === owner.pid && renamedOwner.acquiredAt === owner.acquiredAt) {
                         // The observed abandoned lock: it can be removed.
                         await fs.promises.rm(renamedLockPath, { recursive: true, force: true }).catch(() => undefined);
                     } else {
@@ -738,23 +781,41 @@ async function acquireGenerationLock(targetDir: string, log: (message: string) =
             await new Promise(resolve => setTimeout(resolve, generationLockTimeouts.pollMs));
             continue;
         }
-        await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), `${process.pid} ${Date.now()}`, "utf8")
+        const acquiredAt: number = Date.now();
+        await fs.promises.writeFile(path.join(lockPath, generationLockOwnerFileName), `${process.pid} ${acquiredAt}`, "utf8")
             .catch(() => undefined);
-        return lockPath;
+        return { lockPath, pid: process.pid, acquiredAt };
     }
 }
 
 /**
- * Release the generation lock, but only when this process still owns it: a
- * lock taken over from us (after this process was considered stale) belongs
- * to its new holder and must not be removed. Best effort.
+ * Release the given ACQUIRED lock instance -- but only when THIS instance
+ * still owns the lock directory: the lock is renamed away atomically, the
+ * RENAMED directory's owner is verified to be this instance (a stale holder
+ * that lost a takeover between its ownership check and the removal must
+ * not delete a replacement lock), and only then is it removed. A
+ * mismatched rename (of a replacement lock) is rolled back. Best effort.
  */
-async function releaseGenerationLock(lockPath: string): Promise<void> {
-    const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lockPath);
-    if (owner === undefined || owner.pid !== process.pid) {
+async function releaseGenerationLock(lock: GenerationLock): Promise<void> {
+    const owner: GenerationLockOwner | undefined = await readGenerationLockOwner(lock.lockPath);
+    if (!isLockInstanceOwner(owner, lock)) {
         return;
     }
-    await fs.promises.rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+    const renamedLockPath: string = `${lock.lockPath}.released.${lock.pid}.${Date.now()}`;
+    try {
+        await fs.promises.rename(lock.lockPath, renamedLockPath);
+        const renamedOwner: GenerationLockOwner | undefined = await readGenerationLockOwner(renamedLockPath);
+        if (isLockInstanceOwner(renamedOwner, lock)) {
+            await fs.promises.rm(renamedLockPath, { recursive: true, force: true }).catch(() => undefined);
+        } else {
+            // The lock at the canonical path was replaced after our
+            // ownership check: roll the rename back and leave the
+            // replacement alone.
+            await fs.promises.rename(renamedLockPath, lock.lockPath).catch(() => undefined);
+        }
+    } catch {
+        // The lock directory is gone (already taken over): nothing to do.
+    }
 }
 
 /** The local dependency scan of a module interface unit. */
@@ -777,10 +838,22 @@ interface LocalDependencyScan {
      */
     watchedCandidates: string[];
     /**
+     * Whether the scan encountered dependencies whose ACTUAL identity is
+     * unknowable: a macro include ("#include API_HEADER" -- its expansion
+     * names headers that are invisible to the scanner) or a dependency
+     * graph cut off by the depth limit. Unlike a stable set of unresolved
+     * include NAMES (system headers), these must make the unit stale on
+     * the first check of EVERY run: editing the macro's header schedules a
+     * regeneration, and the conservative staleness is what makes it
+     * actually recompile.
+     */
+    hasUnknownDependencies: boolean;
+    /**
      * The SHA-1 content hash of each file read during the scan (the source
-     * and the resolved, scanned headers and forced includes): the basis of
-     * the input fingerprint, which validates outputs against their actual
-     * inputs instead of trusting modification times alone.
+     * and the resolved, scanned headers and forced includes), and of the
+     * imported module interface files: the basis of the input fingerprint,
+     * which validates outputs against their actual inputs instead of
+     * trusting modification times alone.
      */
     contentHashes: Map<string, string>;
 }
@@ -805,6 +878,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     const unresolvedIncludes: string[] = [];
     const watchedCandidates: string[] = [];
     const contentHashes: Map<string, string> = new Map<string, string>();
+    let hasUnknownDependencies: boolean = false;
     const visited: Set<string> = new Set<string>();
     const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
     const owningModule: string | undefined = parseModuleName(thisSource);
@@ -835,9 +909,10 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     const scanFile: (filePath: string, depth: number) => Promise<void> = async (filePath: string, depth: number): Promise<void> => {
         if (depth > maxDependencyDepth) {
             // The dependency graph is cut off here: the deeper dependencies
-            // are unknown, so the freshness cannot be established. Mark the
-            // cutoff as unresolved (conservative regeneration) instead of
-            // treating the truncated scan as complete.
+            // are unknown (their identity AND content are invisible), so
+            // the unit is conservatively stale on the first check of every
+            // run.
+            hasUnknownDependencies = true;
             unresolvedIncludes.push(filePath);
             return;
         }
@@ -880,11 +955,15 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             }
         }
         // Nonliteral includes ("#include API_HEADER"): the macro's expansion
-        // is unknown, so the actual dependencies cannot be established.
-        // Conservatively mark the include unresolved (the staleness check
-        // regenerates); there are no meaningful candidate paths to watch.
+        // is unknown, so the actual dependencies cannot be established --
+        // neither their identity nor their content. The unit is
+        // conservatively stale on the first check of EVERY run (editing the
+        // macro's header must actually recompile, which a stable recorded
+        // set would hide); there are no meaningful candidate paths to
+        // watch.
         for (const match of commentFree.matchAll(/^\s*#\s*include\s+([^\s<"]\S*)/gm)) {
             unresolvedIncludes.push(match[1]);
+            hasUnknownDependencies = true;
         }
         // Imports of other module units ("import x;", "import :p;", and
         // their "export import" forms). Imports are scanned at token
@@ -910,7 +989,17 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             if (colonIndex > 0) {
                 name = `${name.substring(0, colonIndex)}-${name.substring(colonIndex + 1)}`;
             }
-            dependencies.push(path.join(targetDir, `${name}.eifc`));
+            const importedFile: string = path.join(targetDir, `${name}.eifc`);
+            dependencies.push(importedFile);
+            // Hash the imported module interface file's (binary) contents:
+            // the input fingerprint must cover them, so a replaced
+            // user-supplied or cross-workspace module file -- even a
+            // timestamp-preserving copy -- invalidates the importer
+            // independently of modification times.
+            const importedContent: Buffer | undefined = await fs.promises.readFile(importedFile).catch(() => undefined);
+            if (importedContent !== undefined) {
+                contentHashes.set(importedFile, createHash("sha1").update(importedContent).digest("hex"));
+            }
         }
     };
 
@@ -938,7 +1027,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             watchedCandidates.push(...candidates);
         }
     }
-    return { dependencies, unresolvedIncludes, watchedCandidates, contentHashes };
+    return { dependencies, unresolvedIncludes, watchedCandidates, hasUnknownDependencies, contentHashes };
 }
 
 /** Options controlling the staleness check of a module interface file. */
@@ -1038,6 +1127,15 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
         const scan: LocalDependencyScan = await collectLocalDependencies(
             interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? []);
         if (treatUnresolvedAsStale) {
+            if (scan.hasUnknownDependencies) {
+                // The scan encountered dependencies whose actual identity or
+                // content is unknowable (a macro include, or a dependency
+                // graph cut off by the depth limit): conservatively
+                // regenerate on the first check of every run -- editing the
+                // underlying header must actually recompile, which a stable
+                // recorded set would hide.
+                return true;
+            }
             if (options?.previousUnresolvedIncludes === undefined) {
                 // No set recorded from a previous successful compilation:
                 // any unresolved include makes the freshness unknowable.
@@ -1284,6 +1382,21 @@ async function writeGenerationMetadata(targetDir: string, metadata: ModuleGenera
 }
 
 /**
+ * A hash of the generation metadata file's CONTENT (an empty string when it
+ * does not exist). The content changes whenever outputs, unit records, or
+ * failure lists change -- including when ANOTHER process completed a
+ * generation -- so callers use it to detect externally completed
+ * generations and refresh open documents even when their own run compiled
+ * nothing (an all-skip run writes back an identical metadata content, so a
+ * stable hash means nothing changed).
+ */
+export async function getGenerationMetadataHash(targetDir: string): Promise<string> {
+    const content: string | undefined = await fs.promises.readFile(path.join(targetDir, metadataFileName), "utf8")
+        .catch(() => undefined);
+    return content === undefined ? "" : createHash("sha1").update(content).digest("hex");
+}
+
+/**
  * Determine whether the given unit record was produced with the current
  * generation configuration. When it does not, the unit is stale (it was
  * produced with a different compiler, arguments, or standard).
@@ -1300,10 +1413,13 @@ function unitConfigMatches(record: ModuleUnitGenerationRecord, options: ModuleCo
  * metadata, with their owning source) are considered: an output is removed
  * when its recorded source no longer exists, or when the source belongs to
  * this workspace's interface units and no longer produces that module (the
- * module was renamed or removed). Outputs of another workspace sharing the
- * same directory are preserved (their sources still exist), as are module
- * interface files supplied by the user (never tracked). The recorded file
- * names are validated ".eifc" basenames (see
+ * module was renamed or removed). A file that no longer matches its
+ * recorded output identity was REPLACED (by the user, or by another
+ * workspace sharing the directory): the obsolete ownership record is
+ * discarded, but the replacement file is left alone. Outputs of another
+ * workspace sharing the same directory are preserved (their sources still
+ * exist), as are module interface files supplied by the user (never
+ * tracked). The recorded file names are validated ".eifc" basenames (see
  * sanitizeGenerationMetadata), so a workspace-provided metadata entry can
  * never reach a path outside the module directory.
  */
@@ -1324,6 +1440,18 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
         }
         if (orphaned) {
             const filePath: string = path.join(targetDir, record.file);
+            const currentIdentity: OutputIdentity | undefined = await statOutputIdentity(filePath);
+            if (record.outputIdentity !== undefined && currentIdentity !== undefined
+                && (currentIdentity.size !== record.outputIdentity.size
+                    || currentIdentity.mtimeMs !== record.outputIdentity.mtimeMs)) {
+                // The file was replaced since this extension recorded it
+                // (by the user, or by another workspace): it is not this
+                // extension's output anymore. Discard the ownership record
+                // (the metadata is rewritten without it), but leave the
+                // replacement file alone.
+                log(`discarding the ownership record of the replaced module interface file: ${record.file} (its source no longer exists, but the file was replaced)`);
+                continue;
+            }
             try {
                 await fs.promises.unlink(filePath);
                 removed.push(filePath);
@@ -1388,26 +1516,28 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     // search directory), and their in-process generation chains cannot see
     // each other. Within a process, the caller serializes the runs; across
     // processes, this lock does.
-    const lockPath: string | undefined = await acquireGenerationLock(targetDir, log);
-    if (lockPath === undefined) {
+    const lock: GenerationLock | undefined = await acquireGenerationLock(targetDir, log);
+    if (lock === undefined) {
         // Another live process is generating into the same directory: skip
         // this run (its outputs serve this workspace too) and retry later.
         return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true };
     }
     try {
-        return await runGeneration(options, interfaceFilePaths, targetDir, log, lockPath);
+        return await runGeneration(options, interfaceFilePaths, targetDir, log, lock);
     } finally {
-        await releaseGenerationLock(lockPath);
+        await releaseGenerationLock(lock);
     }
 }
 
 /**
  * The actual generation, run while holding the generation lock (see
- * generateModuleFiles). lockPath is the held lock directory, refreshed as
- * the generation progresses.
+ * generateModuleFiles). lock is the held lock INSTANCE: heartbeat updates
+ * and the release are bound to its identity, so a takeover is detected and
+ * the run aborts instead of writing to a directory owned by another
+ * process.
  */
 async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
-    log: (message: string) => void, lockPath: string): Promise<ModuleFileGenerationResult> {
+    log: (message: string) => void, lock: GenerationLock): Promise<ModuleFileGenerationResult> {
 
     const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
@@ -1599,7 +1729,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // Verify the lock ownership BEFORE each invocation (in addition
             // to the check after it): a takeover that happened while another
             // unit compiled must not let this run write anything further.
-            if (!await writeGenerationLockHeartbeat(lockPath)) {
+            if (!await writeGenerationLockHeartbeat(lock)) {
                 return abortOnLostLock();
             }
             // Snapshot the input revisions before the invocation: a save
@@ -1625,7 +1755,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // re-checked (and the heartbeat refreshed) periodically: a
                 // takeover mid-invocation kills the compiler instead of
                 // letting it write to a directory owned by another process.
-                (): Promise<boolean> => writeGenerationLockHeartbeat(lockPath).then((owned: boolean) => !owned));
+                (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned));
             // Verify the lock ownership BEFORE processing the invocation's
             // result: a takeover during the invocation means this run no
             // longer owns the directory. Its output -- freshly written or
@@ -1634,7 +1764,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // must not delete it (the new owner may already have rewritten
             // it; mistaking that file for this run's partial output would
             // delete the new owner's output).
-            if (!await writeGenerationLockHeartbeat(lockPath)) {
+            if (!await writeGenerationLockHeartbeat(lock)) {
                 return abortOnLostLock();
             }
             if (spawned.error === undefined) {
@@ -1690,7 +1820,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     const moduleFileStat: fs.Stats | undefined = expectedOutput
                         ? await fs.promises.stat(expectedOutput).catch(() => undefined) : undefined;
                     const writtenByThisInvocation: boolean = moduleFileStat !== undefined
-                        && (outputStatBefore === undefined || moduleFileStat.mtimeMs !== outputStatBefore.mtimeMs);
+                        && (outputStatBefore === undefined
+                            || moduleFileStat.mtimeMs !== outputStatBefore.mtimeMs
+                            || moduleFileStat.size !== outputStatBefore.size);
                     if (writtenByThisInvocation) {
                         await fs.promises.unlink(expectedOutput).catch(() => undefined);
                         log(`removed the partial module interface file of the failed compilation: ${moduleFileName}.eifc`);
@@ -1710,7 +1842,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // taken over from this run (a contender considered it
             // abandoned): the run aborts so that the two generators never
             // write outputs or metadata concurrently.
-            const stillOwnsLock: boolean = await writeGenerationLockHeartbeat(lockPath);
+            const stillOwnsLock: boolean = await writeGenerationLockHeartbeat(lock);
             if (!stillOwnsLock) {
                 // Do not write the metadata: another process owns the
                 // directory now.
