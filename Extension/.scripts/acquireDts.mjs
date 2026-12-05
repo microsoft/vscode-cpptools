@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import console from 'node:console';
 import { mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -117,6 +118,7 @@ export async function acquireDts({ root, cliPath, timeoutMs = 60000, delay = sle
 
     const staging = await mkdtemp(path.join(root, '.scripts', '_vscode-dts-'));
     let failure;
+    let cleanupError;
     try {
         // The chat proposal is enabled at runtime but its downloaded declaration is deliberately unused.
         manifest.enabledApiProposals = (manifest.enabledApiProposals ?? []).filter(proposal => proposalName(proposal) !== unusedChatProposal);
@@ -138,10 +140,14 @@ export async function acquireDts({ root, cliPath, timeoutMs = 60000, delay = sle
             await rm(staging, { recursive: true, force: true });
         } catch (error) {
             if (!failure) {
-                throw error;
+                cleanupError = error;
+            } else {
+                warn(`Could not remove declaration staging directory ${staging}: ${error.message}`);
             }
-            warn(`Could not remove declaration staging directory ${staging}: ${error.message}`);
         }
+    }
+    if (cleanupError) {
+        throw cleanupError;
     }
 }
 

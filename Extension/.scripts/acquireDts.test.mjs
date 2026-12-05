@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import test from 'node:test';
+import { URL } from 'node:url';
 import { acquireDts } from './acquireDts.mjs';
 
 const stable = 'vscode.d.ts';
