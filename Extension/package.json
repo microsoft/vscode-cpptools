@@ -7228,6 +7228,7 @@
         "clean": "ts-node -T .scripts/clean.ts",
         "test-lldb-mi-component-manifest": "node --test .scripts/verifyLldbMiComponentManifest.test.mjs",
         "test-vscode-acquisition": "node --test .scripts/vscode.test.mjs",
+        "test-vscode-dts-acquisition": "node --test .scripts/acquireDts.test.mjs",
         "test-yarn-lock": "node --test .scripts/verifyYarnLock.test.mjs",
         "verify-lldb-mi-component-manifest": "node .scripts/verifyLldbMiComponentManifest.mjs",
         "verify-yarn-lock": "node .scripts/verifyYarnLock.mjs",
@@ -7250,7 +7251,7 @@
         "translations-generate": "gulp translations-generate",
         "translations-import": "gulp translations-import",
         "import-edge-strings": "ts-node -T ./.scripts/import_edge_strings.ts",
-        "prep:dts": "yarn verify dts --quiet || (npx @vscode/dts main && npx @vscode/dts dev && yarn verify proposals)",
+        "prep:dts": "node .scripts/acquireDts.mjs && yarn verify proposals && yarn verify dts",
         "build": "yarn prep:dts && echo [Building TypeScript code] && tsc --build tsconfig.json"
     },
     "devDependencies": {
