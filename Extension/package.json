@@ -7307,7 +7307,7 @@
         "comment-json": "^4.5.1",
         "escape-string-regexp": "^2.0.0",
         "fast-glob": "^3.3.3",
-        "glob": "^7.2.3",
+        "glob": "^14.0.6",
         "minimatch": "^4.2.6",
         "mkdirp": "^3.0.1",
         "node-fetch": "^2.7.0",
