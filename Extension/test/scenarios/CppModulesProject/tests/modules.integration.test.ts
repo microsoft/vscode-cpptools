@@ -368,15 +368,37 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         await util.writeFileText(interfaceSource, originalContent);
 
         // Poll until the module interface file is regenerated (the watcher
-        // debounces, and the generation itself is asynchronous).
+        // debounces, and the generation itself is asynchronous)...
         const deadline: number = Date.now() + testHelpers.defaultTimeout;
         while (Date.now() < deadline) {
             if (util.checkFileExistsSync(mathModuleFile)) {
+                break;
+            }
+            await testHelpers.delay(500);
+        }
+        assert.ok(util.checkFileExistsSync(mathModuleFile), `expected regenerated module interface file: ${mathModuleFile}`);
+        // ...and until the generation has QUIESCED: the fake compiler
+        // rewrites both fixture files on every invocation, so a later
+        // invocation of the still-running generation could recreate the
+        // file the NEXT test deletes (its missing-module precondition),
+        // causing intermittent failures. Quiescence is observed as the
+        // output file's timestamp staying unchanged for longer than the
+        // generation debounce (see awaitStartupGeneration).
+        let lastMtime: number = -1;
+        let stableSince: number = Date.now();
+        const quiescenceDeadline: number = Date.now() + testHelpers.defaultTimeout;
+        while (Date.now() < quiescenceDeadline) {
+            const mtime: number = fs.statSync(mathModuleFile).mtimeMs;
+            if (mtime !== lastMtime) {
+                lastMtime = mtime;
+                stableSince = Date.now();
+            }
+            if (Date.now() - stableSince > 3000) {
                 return;
             }
             await testHelpers.delay(500);
         }
-        assert.fail(`module interface file was not regenerated after the interface source changed: ${mathModuleFile}`);
+        assert.fail(`module interface file generation did not become quiescent after the interface source changed: ${mathModuleFile}`);
     });
 
     test("generation restores a missing module file and refreshes the already-open importer", async function(): Promise<void> {

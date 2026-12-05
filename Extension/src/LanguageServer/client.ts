@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, headerFileExtensions, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -3088,11 +3088,14 @@ export class DefaultClient implements Client {
             return;
         }
         let dependencies: string[];
+        let hasUnknownDependencies: boolean = false;
         try {
             const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
             const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
-            dependencies = await collectTrackedDependencies(
+            const tracked: TrackedDependencies = await collectTrackedDependencies(
                 interfaceFiles, generationSettings.targetDir, { includeDirs, preincludeFiles });
+            dependencies = tracked.dependencies;
+            hasUnknownDependencies = tracked.hasUnknownDependencies;
         } catch {
             // The dependency scan failed: keep the current watchers.
             return;
@@ -3109,6 +3112,19 @@ export class DefaultClient implements Client {
                 wanted.add(dependency);
             }
         }
+        if (hasUnknownDependencies) {
+            // Some units have dependencies whose actual identity is
+            // unknowable (a macro include, an #include_next, or a
+            // depth-limited scan): the underlying headers cannot be watched
+            // individually, so the CONFIGURED INCLUDE DIRECTORIES are
+            // watched (recursively) -- editing a header there must schedule
+            // a regeneration, not only recompile at the next scheduled run.
+            // Relative include directories resolve against the target
+            // directory (the compiler's working directory).
+            for (const dir of extractIncludeDirs(generationSettings.extraArgs)) {
+                wanted.add(path.resolve(generationSettings.targetDir, dir));
+            }
+        }
         // Dispose the watchers of dependencies that are no longer tracked.
         for (const [dependency, watcher] of this.moduleFileDependencyWatchers) {
             if (!wanted.has(dependency)) {
@@ -3122,12 +3138,22 @@ export class DefaultClient implements Client {
                 continue;
             }
             // A per-file watcher (the base is the dependency's directory, so
-            // directories outside the workspace are supported).
-            const watcher: vscode.FileSystemWatcher = vscode.workspace.createFileSystemWatcher(
-                new vscode.RelativePattern(vscode.Uri.file(path.dirname(dependency)), path.basename(dependency)),
-                false /* ignoreCreateEvents */,
-                false /* ignoreChangeEvents */,
-                false /* ignoreDeleteEvents */);
+            // directories outside the workspace are supported), or -- when
+            // the entry is a DIRECTORY (a configured include directory
+            // watched because some units have unknowable dependencies) --
+            // a recursive watcher of its contents.
+            const isDirectory: boolean = fs.existsSync(dependency) && fs.statSync(dependency).isDirectory();
+            const watcher: vscode.FileSystemWatcher = isDirectory
+                ? vscode.workspace.createFileSystemWatcher(
+                    new vscode.RelativePattern(vscode.Uri.file(dependency), "**/*"),
+                    false /* ignoreCreateEvents */,
+                    false /* ignoreChangeEvents */,
+                    false /* ignoreDeleteEvents */)
+                : vscode.workspace.createFileSystemWatcher(
+                    new vscode.RelativePattern(vscode.Uri.file(path.dirname(dependency)), path.basename(dependency)),
+                    false /* ignoreCreateEvents */,
+                    false /* ignoreChangeEvents */,
+                    false /* ignoreDeleteEvents */);
             const scheduleRegeneration: () => void = () => this.scheduleModuleFileRegeneration();
             watcher.onDidCreate(scheduleRegeneration);
             watcher.onDidChange(scheduleRegeneration);

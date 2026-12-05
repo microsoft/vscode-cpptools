@@ -19,6 +19,7 @@ import {
     isModuleInterfaceFileName,
     moduleFileNeedsRegeneration,
     ModuleFileGenerationResult,
+    parseModuleFileCandidates,
     parseModuleFileName,
     parseModuleName
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
@@ -61,6 +62,9 @@ describe('module interface file name detection', () => {
         strictEqual(isModuleInterfaceFileName("math.cppm"), true);
         strictEqual(isModuleInterfaceFileName("math.ixx"), true);
         strictEqual(isModuleInterfaceFileName("math.CPPM"), true);
+        // The uppercase spellings are recognized (and discovered/watched)
+        // like the lowercase ones: the "eccp" driver accepts both.
+        strictEqual(isModuleInterfaceFileName("math.IXX"), true);
         // ".ccm" is not advertised: the "eccp" driver's module-suffix
         // handling accepts .ixx/.cppm and rejects other source arguments.
         strictEqual(isModuleInterfaceFileName("math.ccm"), false);
@@ -155,6 +159,20 @@ describe('module name parsing', () => {
         strictEqual(parseModuleFileName("export module math: parts ;\n"), "math-parts");
         // Names without separators are unchanged.
         strictEqual(parseModuleName("export module math;\n"), "math");
+    });
+
+    it('collects all candidates of a conditionally ambiguous module declaration', () => {
+        // The scanner cannot know which branch the compiler's preprocessing
+        // configuration selects, so both candidates are reported (the
+        // generation resolves the actual output from what the compiler
+        // produces).
+        const source: string = "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n";
+        const candidates: string[] = parseModuleFileCandidates(source);
+        strictEqual(candidates.length, 2);
+        strictEqual(candidates[0], "alternate");
+        strictEqual(candidates[1], "actual");
+        // A single declaration yields one candidate.
+        strictEqual(parseModuleFileCandidates("export module math;\n").length, 1);
     });
 });
 
@@ -364,7 +382,7 @@ describe('module file regeneration check', () => {
         // module interface file (not produced by these units: it can be
         // user-supplied or another workspace's); the unresolved include is
         // not.
-        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        const dependencies: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
         strictEqual(dependencies.length, 3);
         strictEqual(dependencies.includes(header), true);
         strictEqual(dependencies.includes(inner), true);
@@ -379,7 +397,7 @@ describe('module file regeneration check', () => {
         // (watching it lets a header appearing there trigger a
         // regeneration); the angle include has no include directories to
         // resolve through, so it has no candidates.
-        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        const dependencies: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
         strictEqual(dependencies.length, 1);
         strictEqual(dependencies[0], path.join(dir, "missing.h"));
     });
@@ -431,7 +449,7 @@ describe('module file regeneration check', () => {
         fs.writeFileSync(header, "#define VALUE 1\n");
         // The raw string's contents (an "#if 0" region and an "#include")
         // are masked: the real include is tracked, and the phantom is not.
-        const dependencies: string[] = await collectTrackedDependencies([source], dir);
+        const dependencies: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
         strictEqual(dependencies.length, 1);
         strictEqual(dependencies[0], header);
         // A change to the real header makes the unit stale (the "#if 0"
@@ -451,14 +469,14 @@ describe('module file regeneration check', () => {
         fs.writeFileSync(depSource, "export module dep;\n");
         fs.writeFileSync(path.join(dir, "dep.eifc"), "user-supplied");
         fs.writeFileSync(path.join(dir, "foreign.eifc"), "user-supplied");
-        const appOnly: string[] = await collectTrackedDependencies([appSource], dir);
+        const appOnly: string[] = (await collectTrackedDependencies([appSource], dir)).dependencies;
         // dep.eifc is not produced by the given units (no dep.cppm among
         // them): it is an input to watch (user-supplied or another
         // workspace's).
         strictEqual(appOnly.includes(path.join(dir, "dep.eifc")), true);
         // With dep.cppm among the units, dep.eifc is the generator's own
         // output: not an input to watch.
-        const withDep: string[] = await collectTrackedDependencies([appSource, depSource], dir);
+        const withDep: string[] = (await collectTrackedDependencies([appSource, depSource], dir)).dependencies;
         strictEqual(withDep.includes(path.join(dir, "dep.eifc")), false);
     });
 
@@ -534,6 +552,57 @@ describe('module file regeneration check', () => {
         fs.writeFileSync(header, "#define VALUE 2\n");
         // The header is tracked: its change makes the unit stale.
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('resolves absolute include names directly', async () => {
+        const dir: string = makeTempDir();
+        const srcDir: string = path.join(dir, "src");
+        fs.mkdirSync(srcDir);
+        const header: string = path.join(dir, "absolute", "values.h");
+        fs.mkdirSync(path.dirname(header), { recursive: true });
+        const source: string = path.join(srcDir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        // An ABSOLUTE angle include is its own candidate (the front end
+        // resolves absolute names without the include search order), even
+        // with no include directories configured.
+        fs.writeFileSync(source, `export module math;\n#include <${header.replace(/\\/g, "/")}>\n`);
+        fs.writeFileSync(header, "#define VALUE 1\n");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        // The header is tracked: its change makes the unit stale.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), false);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define VALUE 2\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('marks #include_next as an unknown dependency', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // The #include_next semantics cannot be reproduced without knowing
+        // which header the directive was found in: the unit is
+        // conservatively stale on the first check of every run (verified
+        // directly through the staleness check below).
+        fs.writeFileSync(source, "export module math;\n#include_next \"values.h\"\n");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(moduleFile, "ifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('flags unknown dependencies for the include-directory watchers', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "module;\n#define API_HEADER \"api.h\"\n#include API_HEADER\nexport module math;\n");
+        const plain: string = path.join(dir, "plain.cppm");
+        fs.writeFileSync(plain, "export module plain;\n");
+        // A macro include makes the scan unknowable: the flag propagates so
+        // callers conservatively watch the configured include directories.
+        const withMacro = await collectTrackedDependencies([source], dir);
+        strictEqual(withMacro.hasUnknownDependencies, true);
+        const withoutMacro = await collectTrackedDependencies([plain], dir);
+        strictEqual(withoutMacro.hasUnknownDependencies, false);
     });
 
     it('regenerates when the resolved dependency identities change', async () => {
@@ -887,6 +956,60 @@ describe('module file generation configuration invalidation', () => {
             [source], dir, () => {});
         strictEqual(result2.generated.length, 1);
         strictEqual(result2.failed.length, 0);
+    });
+
+    it('adopts the compiler-chosen output of a conditionally ambiguous declaration', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // A conditional module declaration: with USE_ALTERNATE undefined,
+        // the compiler produces "actual.eifc" while the first candidate is
+        // "alternate". The generation must adopt the compiler's choice
+        // instead of reporting the successful compilation as failed.
+        fs.writeFileSync(source, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
+        // The fake compiler produces only "actual.eifc".
+        const compiler: string = writeFakeCompiler(dir, "actual");
+
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.failed.length, 0);
+        strictEqual(result1.generated.length, 1);
+        strictEqual(fs.existsSync(path.join(dir, "actual.eifc")), true);
+        // The record uses the adopted name, so the next run is up to date
+        // (no churn).
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 0);
+        const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
+        const metadata: { units: Record<string, { file: string }> } = JSON.parse(metadataContent);
+        strictEqual(metadata.units[source]?.file, "actual.eifc");
+    });
+
+    it('regenerates when the output was replaced with different contents preserving size and mtime', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const original: Buffer = fs.readFileSync(moduleFile);
+        const preservedTime: Date = new Date(fs.statSync(moduleFile).mtimeMs);
+        // Replace the output with different contents of the SAME SIZE, at
+        // the preserved mtime: the content digest in the recorded output
+        // identity still detects the replacement.
+        const replacement: Buffer = Buffer.from(original.toString("utf8").split("").reverse().join(""));
+        fs.writeFileSync(moduleFile, replacement);
+        fs.utimesSync(moduleFile, preservedTime, preservedTime);
+        const result2: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(result2.failed.length, 0);
+        strictEqual(result2.generated.length, 1);
     });
 
     it('regenerates an importer whose imported module file content changed without a timestamp change', async () => {
