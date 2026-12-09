@@ -16,6 +16,12 @@
 //    interface file search directory to the IntelliSense engine, and module
 //    imports are actually resolved through it (using checked-in .eifc module
 //    interface files produced by the open-source EDG front end),
+//  * module interface files are generated through the
+//    "C_Cpp.intelliSenseModuleCompilerPath" command and regenerated when a
+//    unit or one of its headers changes -- without the generation feeding on
+//    its own writes when a watched directory covers the output directory,
+//    and with a configured include directory watched recursively once a
+//    build has created it,
 //  * a compile_commands.json that contains GCC and Clang module related flags
 //    does not prevent the language server from providing IntelliSense for the
 //    project, and its entries are actually applied to the translation units
@@ -243,6 +249,25 @@ function generatedModulesDir(): string {
     return toPosixPath(`${workspacePath()}/generatedModules`);
 }
 
+// A configured include directory of the module interface compiler (see the
+// suite settings) that does not exist when the language server starts. It
+// lies OUTSIDE the workspace: while a unit has unknowable dependencies, the
+// workspace root is watched recursively (see the self-triggering test),
+// which would mask whether the include directory's own watcher works.
+function lateIncludeDirectory(): string {
+    return path.join(os.tmpdir(), "cpptools-cppmodules-late-include");
+}
+
+// Delete the late include directory and its contents. Note that
+// "checkFileExistsSync" is true for files only, and that "deleteDirectory"
+// removes an empty directory only.
+async function removeLateIncludeDirectory(): Promise<void> {
+    await util.deleteFile(path.join(lateIncludeDirectory(), "late.h"));
+    if (fs.existsSync(lateIncludeDirectory())) {
+        await util.deleteDirectory(lateIncludeDirectory());
+    }
+}
+
 // Write the fake module interface "compiler": a script that produces the
 // checked-in .eifc module interface files in its working directory (which the
 // extension sets to the module search path directory). The real feature
@@ -356,10 +381,18 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // search path, then wait for VS Code to pick up the settings file
         // before any file is opened.
         const compilerPath: string = await writeFakeModuleCompiler();
+        // The late include directory must not exist when the language
+        // server starts (a previous, interrupted run may have left it).
+        await removeLateIncludeDirectory();
         await util.writeFileText(path.join(workspacePath(), '.vscode', 'settings.json'),
             JSON.stringify({
                 "C_Cpp.intelliSenseModuleCompilerPath": compilerPath,
-                "C_Cpp.intelliSenseModuleSearchPath": generatedModulesDir()
+                "C_Cpp.intelliSenseModuleSearchPath": generatedModulesDir(),
+                // A configured include directory of the module interface
+                // compiler that does not exist when the language server
+                // starts (see the self-triggering test): a build may create
+                // an include directory only later.
+                "C_Cpp.intelliSenseModuleCompilerArgs": ["--include_directory", lateIncludeDirectory()]
             }));
         await testHelpers.delay(4000);
 
@@ -481,6 +514,19 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await testHelpers.delay(4000);
             assert.strictEqual(invocationCount(), settledInvocations,
                 "the generation fed on its own writes into the watched output directory (module interface files, metadata, lock, or compiler by-products)");
+
+            // A configured include directory that did not exist when its
+            // watcher was created is watched as a file. A build creates it
+            // now: the creation itself schedules a regeneration...
+            fs.mkdirSync(lateIncludeDirectory());
+            await util.writeFileText(path.join(lateIncludeDirectory(), "late.h"), "// created by the test\n");
+            await awaitTriggeredGeneration("after the late include directory appeared");
+            // ...after which the directory must be watched RECURSIVELY:
+            // editing a file inside it schedules a regeneration too. (With
+            // the original per-file watcher retained, nothing would see the
+            // edit and the generated modules would go stale.)
+            await util.writeFileText(path.join(lateIncludeDirectory(), "late.h"), "// edited by the test\n");
+            await awaitTriggeredGeneration("after a header inside the late include directory changed");
         } finally {
             // Restore the sources and the compiler for the remaining tests,
             // and let the regeneration the restores trigger run to
@@ -491,6 +537,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
                 await util.chmodAsync(compilerScript, '755');
             }
             await util.deleteFile(probeHeader);
+            await removeLateIncludeDirectory();
             for (const byProduct of byProducts) {
                 await util.deleteFile(path.join(generatedModulesDir(), byProduct));
             }
@@ -498,6 +545,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await awaitGenerationIdle("after the sources of the self-triggering test were restored");
         }
     });
+
     test("module interface files are regenerated when a module interface unit changes", async function(): Promise<void> {
         // Delete a generated module interface file, then change the interface
         // source: the extension regenerates the file through the module file

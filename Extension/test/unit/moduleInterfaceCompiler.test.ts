@@ -25,7 +25,8 @@ import {
     ModuleFileGenerationResult,
     parseModuleFileCandidates,
     parseModuleFileName,
-    parseModuleName
+    parseModuleName,
+    planDependencyWatchers
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
 
 // Temp directories created during the tests.
@@ -2073,6 +2074,72 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { units: Record<string, { compilerPath: string }> } = JSON.parse(metadataContent);
         strictEqual(metadata.units[source]?.compilerPath, compiler);
+    });
+
+    it('compares the recorded standard through the front-end arguments it selects', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        const generate: (cppStandard: string | undefined) => Promise<ModuleFileGenerationResult> =
+            (cppStandard: string | undefined): Promise<ModuleFileGenerationResult> =>
+                generateModuleFiles({ compilerPath: compiler, extraArgs: [], cppStandard }, [source], dir, () => {});
+        strictEqual((await generate("c++20")).generated.length, 1);
+        // The standard setting changes, but it selects the same front-end
+        // arguments (the front end's floor is C++20): nothing to rebuild.
+        // Clearing the default standard afterwards must not rebuild every
+        // unit for an unchanged compilation.
+        strictEqual((await generate(undefined)).generated.length, 0);
+        strictEqual((await generate("gnu++20")).generated.length, 0);
+        // A standard that selects other front-end arguments rebuilds.
+        strictEqual((await generate("c++23")).generated.length, 1);
+        strictEqual((await generate(undefined)).generated.length, 1);
+    });
+
+    describe('dependency watcher planning', () => {
+        // A world in which only the paths of the given set are directories.
+        const plannerFor: (directories: string[]) => (watchedPath: string) => boolean =
+            (directories: string[]): ((watchedPath: string) => boolean) =>
+                (watchedPath: string): boolean => directories.includes(watchedPath);
+
+        it('keeps the watchers whose path is still wanted, with the same kind', () => {
+            const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
+                new Set<string>(["/ws/include", "/ws/api.h"]),
+                new Map<string, boolean>([["/ws/include", true], ["/ws/api.h", false]]),
+                plannerFor(["/ws/include"]));
+            strictEqual(plan.dispose.length, 0);
+            strictEqual(plan.create.size, 0);
+        });
+
+        it('disposes the watchers of paths that are no longer wanted and creates the new ones', () => {
+            const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
+                new Set<string>(["/ws/api.h", "/ws/include"]),
+                new Map<string, boolean>([["/ws/old.h", false]]),
+                plannerFor(["/ws/include"]));
+            strictEqual(plan.dispose.join("|"), "/ws/old.h");
+            strictEqual(Array.from(plan.create, ([watchedPath, isDirectory]: [string, boolean]): string => `${watchedPath}=${isDirectory}`).join("|"), "/ws/api.h=false|/ws/include=true");
+        });
+
+        it('replaces the per-file watcher of a path that has become a directory', () => {
+            // A configured include directory that did not exist when its
+            // watcher was created was watched as a file. Now that a build
+            // has created it, a recursive watcher must replace that watcher.
+            const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
+                new Set<string>(["/ws/include"]),
+                new Map<string, boolean>([["/ws/include", false]]),
+                plannerFor(["/ws/include"]));
+            strictEqual(plan.dispose.join("|"), "/ws/include");
+            strictEqual(Array.from(plan.create, ([watchedPath, isDirectory]: [string, boolean]): string => `${watchedPath}=${isDirectory}`).join("|"), "/ws/include=true");
+        });
+
+        it('replaces the recursive watcher of a path that is no longer a directory', () => {
+            const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
+                new Set<string>(["/ws/include"]),
+                new Map<string, boolean>([["/ws/include", true]]),
+                plannerFor([]));
+            strictEqual(plan.dispose.join("|"), "/ws/include");
+            strictEqual(Array.from(plan.create, ([watchedPath, isDirectory]: [string, boolean]): string => `${watchedPath}=${isDirectory}`).join("|"), "/ws/include=false");
+        });
     });
 
     it('regenerates a unit whose input contents changed despite stale-looking timestamps', async () => {

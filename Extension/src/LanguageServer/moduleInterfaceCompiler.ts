@@ -593,6 +593,43 @@ export async function getGeneratorArtifactFiles(interfaceFilePaths: string[], ta
 }
 
 /**
+ * How a set of dependency watchers must be brought in line with the wanted
+ * set of watched paths. `existing` maps each currently watched path to
+ * whether it is watched as a directory (recursively), and `isDirectoryPath`
+ * tells whether a path is a directory now. An existing watcher is kept only
+ * when its path is still wanted AND is watched with the right kind: an
+ * entry that did not exist when its watcher was created is watched as a
+ * FILE (a configured include directory that a build creates later, say) --
+ * once the path has become a directory, a recursive watcher must replace
+ * it, or the files that appear inside are never seen and the generated
+ * modules go stale. Symmetrically, a recursive watcher whose path is no
+ * longer a directory is replaced by a per-file one.
+ *
+ * Returns the paths whose watchers must be disposed, and the paths to
+ * create a watcher for, with the kind to watch them with.
+ */
+export function planDependencyWatchers(wanted: ReadonlySet<string>, existing: ReadonlyMap<string, boolean>,
+    isDirectoryPath: (watchedPath: string) => boolean): { dispose: string[]; create: Map<string, boolean> } {
+    const dispose: string[] = [];
+    const create: Map<string, boolean> = new Map<string, boolean>();
+    const kinds: Map<string, boolean> = new Map<string, boolean>();
+    for (const watchedPath of wanted) {
+        kinds.set(watchedPath, isDirectoryPath(watchedPath));
+    }
+    for (const [watchedPath, existingIsDirectory] of existing) {
+        if (!wanted.has(watchedPath) || kinds.get(watchedPath) !== existingIsDirectory) {
+            dispose.push(watchedPath);
+        }
+    }
+    for (const [watchedPath, isDirectory] of kinds) {
+        if (!existing.has(watchedPath) || dispose.includes(watchedPath)) {
+            create.set(watchedPath, isDirectory);
+        }
+    }
+    return { dispose, create };
+}
+
+/**
  * Whether the given path is one of the generator's own artifacts in the
  * target directory: a file from the given artifact set (a module interface
  * file the generator produces, or a compiler by-product of one of its
@@ -1680,12 +1717,16 @@ export async function getGenerationMetadataHash(targetDir: string): Promise<stri
 /**
  * Determine whether the given unit record was produced with the current
  * generation configuration. When it does not, the unit is stale (it was
- * produced with a different compiler, arguments, or standard).
+ * produced with a different compiler, arguments, or standard). The standard
+ * is compared through the front-end arguments it selects: a changed setting
+ * that selects the same arguments (e.g. the default standard cleared when
+ * the front end's floor -- C++20 -- was selected already) must not rebuild
+ * every unit.
  */
 function unitConfigMatches(record: ModuleUnitGenerationRecord, options: ModuleCompilerOptions): boolean {
     return record.compilerPath === options.compilerPath
         && JSON.stringify(record.extraArgs) === JSON.stringify(options.extraArgs)
-        && record.cppStandard === options.cppStandard;
+        && JSON.stringify(getEdgStandardArgs(record.cppStandard)) === JSON.stringify(getEdgStandardArgs(options.cppStandard));
 }
 
 /**

@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, TrackedDependencies } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, planDependencyWatchers, TrackedDependencies } from './moduleInterfaceCompiler';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -940,7 +940,7 @@ export class DefaultClient implements Client {
      * with extensions the workspace watcher does not watch). Refreshed
      * after each generation.
      */
-    private moduleFileDependencyWatchers: Map<string, vscode.FileSystemWatcher> = new Map<string, vscode.FileSystemWatcher>();
+    private moduleFileDependencyWatchers: Map<string, ModuleDependencyWatcher> = new Map<string, ModuleDependencyWatcher>();
     /**
      * The generator's own files in the module output directory -- its module
      * interface files and the compiler by-products of its units, as the keys
@@ -1739,7 +1739,6 @@ export class DefaultClient implements Client {
                 this.moduleFileGeneration = {
                     compilerPath: moduleCompilerPath,
                     extraArgs: compilerArgs,
-                    cppStandard: settings.defaultCppStandard,
                     targetDir
                 };
                 // The generation itself is NOT run (or awaited) here: it is
@@ -3064,11 +3063,17 @@ export class DefaultClient implements Client {
             // turned into a search of the filesystem root.
             return { generated: [], skipped: [], failed: [], removed: [] };
         }
-        // Use the active configuration's C++ standard when available (the
-        // default setting is only a fallback for configurations without
-        // their own standard). Record it so configuration changes can
-        // detect a standard change and re-schedule the generation.
-        const effectiveStandard: string | undefined = this.getEffectiveCppStandard() ?? generationSettings.cppStandard;
+        // The standard is read from the CURRENT configuration and default
+        // setting on every run, exactly as the change detector
+        // (checkModuleFileGenerationStandard) reads it -- never from a
+        // startup snapshot: after the default setting is cleared, a snapshot
+        // would keep the generation on the standard captured at startup
+        // while the detector, seeing no effective standard, requested a
+        // regeneration on every configuration change. The value is recorded
+        // so configuration changes can detect a standard change and
+        // re-schedule the generation. With no effective standard the front
+        // end's floor (C++20) is used (see getEdgStandardArgs).
+        const effectiveStandard: string | undefined = this.getEffectiveCppStandard();
         this.moduleFileGenerationStandard = effectiveStandard;
         this.moduleFileGenerationStarted = true;
         const out: Logger = getOutputChannelLogger();
@@ -3099,14 +3104,33 @@ export class DefaultClient implements Client {
      * headers resolved through include directories outside the workspace, or
      * files whose extensions the workspace watcher (module interface and
      * header extensions) does not watch. Watchers for dependencies that are
-     * no longer tracked are disposed.
+     * no longer tracked are disposed, and a watcher whose path must now be
+     * watched with another kind (file versus directory) is replaced.
      */
     private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[]): Promise<void> {
         if (!this.rootRealPath) {
             return;
         }
-        let dependencies: string[];
+        // The directories searched for includes, independent of the
+        // dependency scan: the CONFIGURED INCLUDE DIRECTORIES (relative ones
+        // resolve against the target directory, the compiler's working
+        // directory), and -- since a quoted include resolves beside the
+        // INCLUDING file first -- the directories of the interface sources
+        // (the workspace extension glob covers only known header extensions,
+        // so e.g. a macro-included "api.inc" beside a .cppm has no other
+        // watcher). They are watched recursively when some units have
+        // UNKNOWABLE dependencies, and as the conservative fallback when the
+        // dependency scan fails (both below).
+        const searchedDirectories: Set<string> = new Set<string>();
+        for (const dir of extractIncludeDirs(generationSettings.extraArgs)) {
+            searchedDirectories.add(path.resolve(generationSettings.targetDir, dir));
+        }
+        for (const interfaceFile of interfaceFiles) {
+            searchedDirectories.add(path.dirname(interfaceFile));
+        }
+        let dependencies: string[] = [];
         let hasUnknownDependencies: boolean = false;
+        let dependencyScanFailed: boolean = false;
         try {
             const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
             const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
@@ -3115,8 +3139,14 @@ export class DefaultClient implements Client {
             dependencies = tracked.dependencies;
             hasUnknownDependencies = tracked.hasUnknownDependencies;
         } catch {
-            // The dependency scan failed: keep the current watchers.
-            return;
+            // The dependency scan failed: keep the per-file watchers that
+            // exist and watch the searched directories conservatively (see
+            // below) until a generation's scan succeeds again. Keeping ONLY
+            // the current watchers could leave the dependencies of a unit
+            // added or changed since the last successful scan unwatched, so
+            // editing them would not schedule the regeneration that retries
+            // the scan -- and the generated modules would go stale.
+            dependencyScanFailed = true;
         }
         // Refresh the generator's artifact set (see
         // refreshModuleFileGeneratorArtifacts): from now on it also covers
@@ -3134,56 +3164,61 @@ export class DefaultClient implements Client {
                 wanted.add(dependency);
             }
         }
-        if (hasUnknownDependencies) {
+        if (dependencyScanFailed) {
+            // Keep the per-file watchers created by earlier, successful
+            // scans (their paths may no longer be derivable).
+            for (const [watchedPath, watcher] of this.moduleFileDependencyWatchers) {
+                if (!watcher.isDirectory) {
+                    wanted.add(watchedPath);
+                }
+            }
+        }
+        if (hasUnknownDependencies || dependencyScanFailed) {
             // Some units have dependencies whose actual identity is
             // unknowable (a macro include, an #include_next, or a
-            // depth-limited scan): the underlying headers cannot be watched
+            // depth-limited scan), or the scan that would resolve them
+            // failed: the underlying headers cannot be watched
             // individually, so the directories searched for includes are
             // watched (recursively) -- editing a header there must schedule
             // a regeneration, not only recompile at the next scheduled run.
-            // The CONFIGURED INCLUDE DIRECTORIES (relative ones resolve
-            // against the target directory, the compiler's working
-            // directory)...
-            for (const dir of extractIncludeDirs(generationSettings.extraArgs)) {
-                wanted.add(path.resolve(generationSettings.targetDir, dir));
+            for (const directory of searchedDirectories) {
+                wanted.add(directory);
             }
-            // ...and, since a quoted macro include resolves beside the
-            // INCLUDING file first, the directories of the interface
-            // sources and of every resolved header dependency (the
-            // workspace extension glob covers only known header
-            // extensions, so e.g. a macro-included "api.inc" beside a
-            // .cppm has no other watcher).
-            for (const interfaceFile of interfaceFiles) {
-                wanted.add(path.dirname(interfaceFile));
-            }
+            // The directories of every resolved header dependency likewise.
             for (const dependency of dependencies) {
                 if (fs.existsSync(dependency) && fs.statSync(dependency).isFile()) {
                     wanted.add(path.dirname(dependency));
                 }
             }
         }
-        // Dispose the watchers of dependencies that are no longer tracked.
-        for (const [dependency, watcher] of this.moduleFileDependencyWatchers) {
-            if (!wanted.has(dependency)) {
-                watcher.dispose();
-                this.moduleFileDependencyWatchers.delete(dependency);
-            }
+        // Bring the watchers in line with the wanted set (see
+        // planDependencyWatchers): the watchers of paths that are no longer
+        // tracked are disposed, and so are the watchers whose path must now
+        // be watched with another kind. An entry that did not exist when its
+        // watcher was created is watched as a FILE; once it has become a
+        // directory (a configured include directory that a build creates
+        // later), a recursive watcher must replace it, or the files that
+        // appear inside are never seen and the generated modules go stale.
+        const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
+            wanted,
+            new Map<string, boolean>(Array.from(this.moduleFileDependencyWatchers,
+                ([watchedPath, watcher]: [string, ModuleDependencyWatcher]): [string, boolean] => [watchedPath, watcher.isDirectory])),
+            (watchedPath: string): boolean => fs.existsSync(watchedPath) && fs.statSync(watchedPath).isDirectory());
+        for (const watchedPath of plan.dispose) {
+            this.moduleFileDependencyWatchers.get(watchedPath)?.watcher.dispose();
+            this.moduleFileDependencyWatchers.delete(watchedPath);
         }
         // Watch the newly tracked dependencies. The generator's own writes
         // into the output directory never schedule a regeneration (see
         // isModuleFileGeneratorArtifact): a recursive directory watcher that
         // covers the output directory would otherwise feed them back into
         // the generation.
-        for (const dependency of wanted) {
-            if (this.moduleFileDependencyWatchers.has(dependency)) {
-                continue;
-            }
+        for (const [dependency, isDirectory] of plan.create) {
             // A per-file watcher (the base is the dependency's directory, so
             // directories outside the workspace are supported), or -- when
             // the entry is a DIRECTORY (a configured include directory
             // watched because some units have unknowable dependencies) --
             // a recursive watcher of its contents.
-            const isDirectory: boolean = fs.existsSync(dependency) && fs.statSync(dependency).isDirectory();
             const watcher: vscode.FileSystemWatcher = isDirectory
                 ? vscode.workspace.createFileSystemWatcher(
                     new vscode.RelativePattern(vscode.Uri.file(dependency), "**/*"),
@@ -3219,7 +3254,7 @@ export class DefaultClient implements Client {
             watcher.onDidCreate(scheduleRegeneration);
             watcher.onDidChange(scheduleRegeneration);
             watcher.onDidDelete(scheduleRegeneration);
-            this.moduleFileDependencyWatchers.set(dependency, watcher);
+            this.moduleFileDependencyWatchers.set(dependency, { watcher, isDirectory });
         }
     }
 
@@ -4934,7 +4969,7 @@ export class DefaultClient implements Client {
         this.moduleFileGenerationInFlight = false;
         this.moduleFileGenerationDirty = false;
         this.moduleFileGenerationMetadataHash = undefined;
-        this.moduleFileDependencyWatchers.forEach((watcher: vscode.FileSystemWatcher) => watcher.dispose());
+        this.moduleFileDependencyWatchers.forEach((watcher: ModuleDependencyWatcher) => watcher.watcher.dispose());
         this.moduleFileDependencyWatchers.clear();
         this.moduleFileGeneratorArtifacts.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());
@@ -5069,10 +5104,21 @@ async function findModuleInterfaceFiles(rootPath: string): Promise<string[]> {
     return uris.map(uri => uri.fsPath);
 }
 
-/** The module interface file generation settings of a workspace folder. */
-interface ModuleFileGenerationSettings extends ModuleCompilerOptions {
+/**
+ * The module interface file generation settings of a workspace folder. The
+ * C++ standard is deliberately NOT part of them: it is read from the
+ * current configuration and default setting on every generation (see
+ * generateModuleInterfaceFiles).
+ */
+interface ModuleFileGenerationSettings extends Omit<ModuleCompilerOptions, "cppStandard"> {
     /** The directory the .eifc module interface files are generated into. */
     targetDir: string;
+}
+
+/** A dependency watcher of the client: the watcher, and whether it watches its path as a directory (recursively). */
+interface ModuleDependencyWatcher {
+    watcher: vscode.FileSystemWatcher;
+    isDirectory: boolean;
 }
 
 function getSanitizerServerEnv(): NodeJS.ProcessEnv | undefined {
