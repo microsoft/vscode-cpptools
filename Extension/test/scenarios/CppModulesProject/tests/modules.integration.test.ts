@@ -46,6 +46,7 @@
 // place to add end-to-end module IntelliSense assertions.
 
 import * as assert from 'assert';
+import * as child_process from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { suite } from 'mocha';
@@ -602,6 +603,16 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             const beforeHeaderEdit: number = mtimeOfGeometryModule();
             await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 2\n");
             await awaitModuleFileRegeneration(geometryModuleFile, beforeHeaderEdit, "after a header under a watcher-excluded directory changed");
+            // A deleted header is not forgotten while no watcher reports its
+            // path: the unit now has an unresolved include whose candidate
+            // path is polled, so restoring the header triggers a
+            // regeneration too...
+            const beforeDeletion: number = mtimeOfGeometryModule();
+            await util.deleteFile(header);
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeDeletion, "after a header under a watcher-excluded directory was deleted");
+            const beforeRestore: number = mtimeOfGeometryModule();
+            await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 3\n");
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeRestore, "after a header under a watcher-excluded directory was restored");
         } finally {
             // Restore the unit and remove the header for the remaining tests.
             await util.writeFileText(geometrySource, originalSource);
@@ -815,6 +826,121 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await util.writeFileText(mathSource, originalSource);
             await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the imported module's source was restored");
+        }
+    });
+
+    // The in-use handling of module interface files is Windows-specific: only
+    // there can a file another process has mapped not be replaced.
+    const windowsOnlyIt: Mocha.TestFunction | Mocha.PendingTestFunction = process.platform === "win32" ? test : test.skip;
+
+    windowsOnlyIt("does not restart the language server again and again while another process keeps a module interface file open", async function(): Promise<void> {
+        // Another process -- not the language server -- keeps math.eifc open
+        // the way the engine does (readable by others, not writable) while
+        // main.cpp, still open from the previous test, imports math. Editing
+        // the module then leads to ONE stop attempt: the file is still in use
+        // with the language server stopped, so it is held by another process,
+        // and no further stop is attempted for it until its retry period has
+        // passed. Without that, the recreated client's startup generation
+        // would find the file in use too and request a stop again -- an
+        // endless cycle of language server restarts without any further edit.
+        // Once the other process has released the file, the module is
+        // regenerated.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const originalSource: string = await util.readFileText(mathSource);
+        assert.ok(
+            vscode.workspace.textDocuments.some((open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp")),
+            "expected main.cpp to be open from the previous tests");
+
+        // Every language server restart starts a new server process. The
+        // restarts are observed through the "cpptools.exe" server processes
+        // that are children of this extension host (a readiness notification
+        // is not restart-specific -- the IntelliSense refresh after a
+        // generation re-parses the open documents too): a monitor lists
+        // their process ids.
+        const serverPids: Set<string> = new Set<string>();
+        const monitor: child_process.ChildProcess = child_process.spawn("powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command",
+                `$parent = ${process.pid}; ` +
+                `while ($true) { Get-CimInstance Win32_Process -Filter "Name = 'cpptools.exe'" | ` +
+                `Where-Object { $_.ParentProcessId -eq $parent } | ForEach-Object { [Console]::Out.WriteLine($_.ProcessId) }; ` +
+                `Start-Sleep -Milliseconds 300 }`],
+            { stdio: ["ignore", "pipe", "ignore"] });
+        monitor.stdout?.setEncoding("utf8");
+        monitor.stdout?.on("data", (data: string) => {
+            for (const pid of data.split(/\s+/)) {
+                if (pid !== "") {
+                    serverPids.add(pid);
+                }
+            }
+        });
+        // Waits until the given number of language server processes was seen.
+        const awaitServerPids: (count: number, context: string) => Promise<void> = async (count: number, context: string): Promise<void> => {
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && serverPids.size < count) {
+                await testHelpers.delay(250);
+            }
+            assert.ok(serverPids.size >= count, `expected ${count} language server process(es) ${context}; saw: ${[...serverPids].join(", ")}`);
+        };
+
+        // The other process: it holds the file until the release file exists.
+        const releaseFile: string = path.join(workspacePath(), "build", "release-output-holder");
+        const holder: child_process.ChildProcess = child_process.spawn("powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command",
+                `$f = [System.IO.File]::Open('${mathModuleFile}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+                `while (-not (Test-Path -LiteralPath '${releaseFile}')) { Start-Sleep -Milliseconds 100 }; $f.Close()`],
+            { stdio: ["ignore", "pipe", "ignore"] });
+        const holderExited: Promise<void> = new Promise<void>((resolve: () => void) => holder.on("exit", () => resolve()));
+        try {
+            await awaitServerPids(1, "before the test");
+            await new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+                holder.stdout?.setEncoding("utf8");
+                holder.stdout?.on("data", (data: string) => {
+                    if (data.includes("held")) {
+                        resolve();
+                    }
+                });
+                holder.on("error", reject);
+                holder.on("exit", (code: number | null) => reject(new Error(`the other process exited before it held the file (${code})`)));
+            });
+
+            const serversBeforeEdit: number = serverPids.size;
+            const beforeEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `${originalSource}\n// edited while another process keeps the module interface file open\n`);
+
+            // The stop attempt: the language server is restarted once.
+            await awaitServerPids(serversBeforeEdit + 1, "after the stop attempt");
+            await testHelpers.delay(2000);
+            const serversAfterStopAttempt: number = serverPids.size;
+            assert.strictEqual(mtimeOfMathModule(), beforeEdit, "the module interface file is still held by the other process");
+
+            // No further restart while the other process keeps the file: the
+            // next attempt waits for the retry period. (The window is
+            // chosen with a margin on both sides: an unthrottled cycle would
+            // restart about 13 s after the stop attempt, and the legitimate
+            // retry not before about 42 s after it.)
+            await testHelpers.delay(25000);
+            assert.strictEqual(serverPids.size, serversAfterStopAttempt, "the language server was restarted again although another process still keeps the file open");
+            assert.strictEqual(mtimeOfMathModule(), beforeEdit, "the module interface file is still held by the other process");
+
+            // The other process releases the file: the module is regenerated
+            // (by the next attempt, which now succeeds).
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await awaitModuleFileRegeneration(mathModuleFile, beforeEdit, "after the other process released the module interface file");
+            await awaitServerPids(serversAfterStopAttempt + 1, "for the regeneration");
+        } finally {
+            // Release the other process, and let the regeneration that the
+            // restore triggers finish before the next test.
+            monitor.kill();
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await util.deleteFile(releaseFile);
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the sources of the external-lock test were restored");
         }
     });
 

@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, planDependencyWatchers, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
 import { changedFileStamps, FileStamp, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
@@ -929,13 +929,35 @@ export class DefaultClient implements Client {
     /** The module interface files the last generation found in use (the ones the language server is stopped for). */
     private moduleFileOutputsInUse: string[] = [];
     /**
-     * The files that VS Code's watchers cannot report (under
-     * "files.watcherExclude"), with their last stamp: they are polled, since
-     * no watcher event arrives for them (see updateModuleFilePolledInputs).
+     * The module interface files that were in use even with the language
+     * server stopped (see regenerateModuleFilesWithStoppedLanguageServer):
+     * another process keeps them open, which a further stop cannot release.
+     * Mapped to the time each was found so. STATIC, because the state has to
+     * survive the client recreation that follows a stop: the recreated
+     * client's startup generation finds the files in use too, and would
+     * otherwise request a stop again -- an endless cycle of language server
+     * restarts without any further edit. While a file is listed here, it is
+     * polled for becoming writable, and a stop is attempted for it again
+     * only after its retry period.
      */
-    private moduleFilePolledInputs: Map<string, FileStamp> = new Map<string, FileStamp>();
+    private static readonly moduleFileOutputsLockedExternally: Map<string, number> = new Map<string, number>();
+    /**
+     * How many consecutive stop attempts found outputs still in use: the
+     * retry period grows with each (see externallyLockedOutputRetryMs), and
+     * a generation that finds no output in use resets it.
+     */
+    private static moduleFileFutileOutputStops: number = 0;
+    /** The pending request for an ordinary generation that re-examines the outputs held by another process once their retry period has passed. */
+    private moduleFileExternalLockRetryTimer?: NodeJS.Timeout;
+    /**
+     * The files that VS Code's watchers cannot report (under
+     * "files.watcherExclude"), with their last stamp -- undefined for a file
+     * that is missing: they are polled, since no watcher event arrives for
+     * them (see updateModuleFilePolledInputs).
+     */
+    private moduleFilePolledInputs: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
     private moduleFilePolledInputsTimer?: NodeJS.Timeout;
-    /** How often the files that no watcher reports are polled for a change. */
+    /** How often the files that no watcher reports, and the outputs held by another process, are polled. */
     private static readonly moduleFilePolledInputsIntervalMs: number = 5000;
     /**
      * How long no generation may find a module interface file in use before
@@ -2993,6 +3015,20 @@ export class DefaultClient implements Client {
     }
 
     /**
+     * "files.watcherExclude" changed for this client's folder. VS Code
+     * applies the new exclusions to its recursive watchers by itself, but
+     * everything the module interface file generation derives from them --
+     * which dependencies it treats as covered, their per-file watchers, and
+     * the polls (see updateModuleFileDependencyWatchers) -- is re-evaluated
+     * by a generation only. Schedule one, so that a newly excluded dependency
+     * does not stay unwatched until an unrelated edit: the generation itself
+     * usually has nothing to compile.
+     */
+    public onDidChangeWatcherExclusions(): void {
+        this.scheduleModuleFileRegeneration();
+    }
+
+    /**
      * Debounce module interface file regeneration: changes arrive in bursts
      * (a save rewrites several files), so wait a moment before regenerating.
      */
@@ -3029,16 +3065,7 @@ export class DefaultClient implements Client {
                         // dropping it for the rest of the session.
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
-                    if (generationResult.outputsInUse.length > 0) {
-                        // Module interface files are in use (Windows): they
-                        // are regenerated with the language server stopped
-                        // once no generation has found any for a while (see
-                        // armModuleFileServerRestart).
-                        this.moduleFileOutputsInUse = generationResult.outputsInUse;
-                        this.armModuleFileServerRestart();
-                    } else {
-                        this.disarmModuleFileServerRestart();
-                    }
+                    this.handleModuleFileOutputsInUse(generationResult.outputsInUse);
                     // Detect an EXTERNALLY completed generation: another
                     // window may have generated the modules while this run
                     // waited for the lock, leaving this run with nothing to
@@ -3144,7 +3171,7 @@ export class DefaultClient implements Client {
                 // runs (see regenerateModuleFilesWithStoppedLanguageServer).
                 const fileNames: string = result.outputsInUse.map((file: string): string => path.basename(file)).join(", ");
                 if (languageServerStopped) {
-                    out.appendLine(`module interface files are in use even with the language server stopped (another process keeps them open): ${fileNames}`);
+                    out.appendLine(`module interface files are in use even with the language server stopped (another process keeps them open): ${fileNames}. They are regenerated once they can be replaced again; the language server is not stopped for them again before that.`);
                 } else {
                     out.appendLine(`module interface files are in use by the language server: ${fileNames}. They are regenerated with the language server stopped if no further change arrives within ${Math.round(DefaultClient.moduleFileServerRestartQuietPeriodMs / 1000)} seconds.`);
                 }
@@ -3163,24 +3190,73 @@ export class DefaultClient implements Client {
     }
 
     /**
-     * Windows: the IntelliSense engine keeps a module interface file it has
-     * read mapped for the lifetime of its process, permitting other readers
-     * only. Such a file can be neither overwritten nor removed while the
-     * language server runs -- closing the importing documents or restarting
-     * their IntelliSense does not release it -- so a module edited after one
-     * of its importers was parsed could never be regenerated. A generation
-     * that finds such files reports them (outputsInUse) instead of failing
-     * on them, and they are regenerated with the language server STOPPED,
-     * which releases every mapping: the server is stopped, the files are
-     * regenerated, and the clients are recreated (the new language server
-     * reads the regenerated files).
-     *
-     * The restart waits for a quiet period: the timer is re-armed by every
-     * generation that still finds files in use, so the language server is
-     * not restarted after each save of an editing session, but once no
-     * generation has found any for a whole period.
+     * A generation found module interface files in use (Windows), or none any
+     * more. On Windows the IntelliSense engine keeps a module interface file
+     * it has read mapped for the lifetime of its process, permitting other
+     * readers only. Such a file can be neither overwritten nor removed while
+     * the language server runs -- closing the importing documents or
+     * restarting their IntelliSense does not release it -- so a module edited
+     * after one of its importers was parsed could never be regenerated. A
+     * generation that finds such files reports them (outputsInUse) instead
+     * of failing on them, and they are regenerated with the language server
+     * STOPPED, which releases every mapping: the server is stopped, the
+     * files are regenerated, and the clients are recreated (the new language
+     * server reads the regenerated files).
      */
-    private armModuleFileServerRestart(): void {
+    private handleModuleFileOutputsInUse(outputsInUse: readonly string[]): void {
+        if (outputsInUse.length === 0) {
+            // No output is in use, so none is held by another process either.
+            DefaultClient.moduleFileOutputsLockedExternally.clear();
+            DefaultClient.moduleFileFutileOutputStops = 0;
+            this.disarmModuleFileServerRestart();
+            this.disarmModuleFileExternalLockRetry();
+            this.updateModuleFilePollTimer();
+            return;
+        }
+        this.moduleFileOutputsInUse = [...outputsInUse];
+        this.armModuleFileServerRestart(outputsInUse);
+    }
+
+    /**
+     * Request the regeneration with the language server stopped. The restart
+     * waits for a quiet period: the timer is re-armed by every generation
+     * that still finds files in use, so the language server is not restarted
+     * after each save of an editing session, but once no generation has
+     * found any for a whole period.
+     *
+     * An output held by ANOTHER process (it was in use even with the
+     * language server stopped, see moduleFileOutputsLockedExternally) holds
+     * the stop back until its retry period has passed: stopping the language
+     * server cannot release such a file, and since the clients are recreated
+     * after a stop -- the recreated client's startup generation finds the
+     * file in use too -- it would restart the language server again and
+     * again without any further edit. The file is polled for becoming
+     * writable instead, and an ordinary generation is requested when its
+     * retry period has passed.
+     */
+    private armModuleFileServerRestart(outputsInUse: readonly string[]): void {
+        const now: number = Date.now();
+        // An output that is no longer in use is not held by another process
+        // any more.
+        for (const output of DefaultClient.moduleFileOutputsLockedExternally.keys()) {
+            if (!outputsInUse.includes(output)) {
+                DefaultClient.moduleFileOutputsLockedExternally.delete(output);
+            }
+        }
+        const plan: OutputLockPlan = planOutputLockRetry(
+            outputsInUse, DefaultClient.moduleFileOutputsLockedExternally, now, externallyLockedOutputRetryMs(DefaultClient.moduleFileFutileOutputStops));
+        this.updateModuleFilePollTimer();
+        if (plan.stopFor.length === 0) {
+            this.disarmModuleFileServerRestart();
+            if (plan.retryInMs !== undefined && this.moduleFileExternalLockRetryTimer === undefined) {
+                this.moduleFileExternalLockRetryTimer = setTimeout(() => {
+                    this.moduleFileExternalLockRetryTimer = undefined;
+                    this.scheduleModuleFileRegeneration();
+                }, plan.retryInMs);
+            }
+            return;
+        }
+        this.disarmModuleFileExternalLockRetry();
         if (this.moduleFileServerRestartTimer !== undefined) {
             clearTimeout(this.moduleFileServerRestartTimer);
         }
@@ -3195,6 +3271,14 @@ export class DefaultClient implements Client {
         if (this.moduleFileServerRestartTimer !== undefined) {
             clearTimeout(this.moduleFileServerRestartTimer);
             this.moduleFileServerRestartTimer = undefined;
+        }
+    }
+
+    /** Cancel the pending re-examination of the outputs held by another process. */
+    private disarmModuleFileExternalLockRetry(): void {
+        if (this.moduleFileExternalLockRetryTimer !== undefined) {
+            clearTimeout(this.moduleFileExternalLockRetryTimer);
+            this.moduleFileExternalLockRetryTimer = undefined;
         }
     }
 
@@ -3222,6 +3306,17 @@ export class DefaultClient implements Client {
                 // process may still be releasing the files.
                 await waitForFilesReleased(this.moduleFileOutputsInUse, moduleFileServerReleaseTimeoutMs);
                 const result: ModuleFileGenerationResult = await this.generateModuleInterfaceFiles(true /* languageServerStopped */);
+                // An output that is in use even now is held by another
+                // process: it holds back a further stop (see
+                // moduleFileOutputsLockedExternally), which the recreated
+                // client's startup generation would otherwise request.
+                const stoppedAt: number = Date.now();
+                for (const output of result.outputsInUse) {
+                    DefaultClient.moduleFileOutputsLockedExternally.set(output, stoppedAt);
+                }
+                // Each futile stop attempt lengthens the retry period; a
+                // generation that finds nothing in use resets it.
+                DefaultClient.moduleFileFutileOutputStops = result.outputsInUse.length > 0 ? DefaultClient.moduleFileFutileOutputStops + 1 : 0;
                 if (result.lockContended === true) {
                     // Another extension host process owned the target
                     // directory: retry later (the ordinary generations find
@@ -3526,51 +3621,76 @@ export class DefaultClient implements Client {
     }
 
     /**
-     * Track the files that no watcher reports -- the ones under a
-     * "files.watcherExclude" pattern. VS Code raises no event for them: the
-     * exclusions apply to every recursive watcher, and a per-file watcher on
-     * such a path does not report the file either (verified with VS Code
-     * 1.131, for every watcher shape). They are polled for a change instead.
-     * The per-file watchers are kept as well: on a VS Code version that does
-     * report the file, the regeneration starts without waiting for the poll.
+     * Track the files that no watcher can be relied on to report -- the ones
+     * under a "files.watcherExclude" pattern. The exclusions apply to every
+     * recursive watcher, and a per-file watcher does not report a path under
+     * a pattern that was added while the window was open (verified with VS
+     * Code 1.131); it does report paths under the patterns VS Code applied
+     * at startup. So the files are polled for a change regardless; the
+     * per-file watchers are kept as well, so that the regeneration starts
+     * without waiting for the poll wherever they do report.
      *
      * Called after each generation with the current set. The snapshot is
      * refreshed silently then -- the generation has just consumed the
      * current state of these files -- and only the poll schedules a
-     * regeneration.
+     * regeneration. A MISSING file stays part of the set, with an undefined
+     * stamp: e.g. the path an unresolved include resolves to once it exists,
+     * or a deleted header that may be restored. Its appearance is a change.
      */
     private updateModuleFilePolledInputs(polledInputs: ReadonlySet<string>): void {
         this.moduleFilePolledInputs = this.snapshotFileStamps(polledInputs);
-        if (this.moduleFilePolledInputs.size === 0) {
-            this.stopPollingModuleFilePolledInputs();
+        this.updateModuleFilePollTimer();
+    }
+
+    /** Start or stop the poll: it runs while there is something to observe. */
+    private updateModuleFilePollTimer(): void {
+        const needed: boolean = this.moduleFilePolledInputs.size > 0 || DefaultClient.moduleFileOutputsLockedExternally.size > 0;
+        if (!needed) {
+            this.stopModuleFilePolling();
         } else if (this.moduleFilePolledInputsTimer === undefined) {
             this.moduleFilePolledInputsTimer = setInterval(
-                () => this.pollModuleFilePolledInputs(), DefaultClient.moduleFilePolledInputsIntervalMs);
+                () => {
+                    void this.pollModuleFileChanges().catch(logAndReturn.undefined);
+                }, DefaultClient.moduleFilePolledInputsIntervalMs);
         }
     }
 
-    private pollModuleFilePolledInputs(): void {
-        const snapshot: Map<string, FileStamp> = this.snapshotFileStamps(this.moduleFilePolledInputs.keys());
+    private async pollModuleFileChanges(): Promise<void> {
+        // The files that no watcher reports.
+        const snapshot: Map<string, FileStamp | undefined> = this.snapshotFileStamps(this.moduleFilePolledInputs.keys());
         const changed: string[] = changedFileStamps(this.moduleFilePolledInputs, snapshot);
         this.moduleFilePolledInputs = snapshot;
         if (changed.length > 0) {
             getOutputChannelLogger().appendLine(`a file that no watcher reports changed: ${changed.map((filePath: string): string => path.basename(filePath)).join(", ")}`);
             this.scheduleModuleFileRegeneration();
         }
+        // The outputs held by another process: one that can be written
+        // again no longer holds back the language server stop.
+        const released: string[] = [];
+        for (const output of DefaultClient.moduleFileOutputsLockedExternally.keys()) {
+            if (!await isFileInUse(output)) {
+                released.push(output);
+            }
+        }
+        if (released.length > 0) {
+            for (const output of released) {
+                DefaultClient.moduleFileOutputsLockedExternally.delete(output);
+            }
+            getOutputChannelLogger().appendLine(`a module interface file that another process kept open can be replaced again: ${released.map((output: string): string => path.basename(output)).join(", ")}`);
+            this.scheduleModuleFileRegeneration();
+        }
     }
 
-    private snapshotFileStamps(filePaths: Iterable<string>): Map<string, FileStamp> {
-        const snapshot: Map<string, FileStamp> = new Map<string, FileStamp>();
+    /** The stamps of the given files; a missing one stays in the snapshot with an undefined stamp. */
+    private snapshotFileStamps(filePaths: Iterable<string>): Map<string, FileStamp | undefined> {
+        const snapshot: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
         for (const filePath of filePaths) {
-            const stamp: FileStamp | undefined = statFileStamp(filePath);
-            if (stamp !== undefined) {
-                snapshot.set(filePath, stamp);
-            }
+            snapshot.set(filePath, statFileStamp(filePath));
         }
         return snapshot;
     }
 
-    private stopPollingModuleFilePolledInputs(): void {
+    private stopModuleFilePolling(): void {
         if (this.moduleFilePolledInputsTimer !== undefined) {
             clearInterval(this.moduleFilePolledInputsTimer);
             this.moduleFilePolledInputsTimer = undefined;
@@ -5221,7 +5341,8 @@ export class DefaultClient implements Client {
             this.moduleFileRegenerationTimer = undefined;
         }
         this.disarmModuleFileServerRestart();
-        this.stopPollingModuleFilePolledInputs();
+        this.disarmModuleFileExternalLockRetry();
+        this.stopModuleFilePolling();
         this.moduleFilePolledInputs.clear();
         this.moduleFileWatcher?.dispose();
         this.moduleFileWatcher = undefined;

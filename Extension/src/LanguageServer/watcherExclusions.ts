@@ -8,6 +8,19 @@ import { Minimatch } from 'minimatch';
 import * as fs from 'node:fs';
 import * as path from 'path';
 
+/** An enabled "files.watcherExclude" pattern, ready to be matched against paths. */
+interface ExclusionPattern {
+    /**
+     * The folder a relative pattern is anchored at -- the base of VS Code's
+     * relative pattern, compared literally -- or undefined for a pattern
+     * that is matched against full paths (a pattern starting with two
+     * asterisks, or an absolute pattern).
+     */
+    base: string | undefined;
+    /** The spellings of the (relative or full) pattern that all denote the same exclusion. */
+    matchers: Minimatch[];
+}
+
 /**
  * The "files.watcherExclude" patterns of a workspace folder, evaluated the
  * way VS Code applies them to the RECURSIVE watchers of that folder -- the
@@ -19,50 +32,61 @@ import * as path from 'path';
  * recursive watcher leaves the generated modules stale when it changes.
  *
  * The patterns are handled like VS Code's ("files.watcherExclude"): only the
- * patterns enabled with `true` exclude, and a pattern is matched against full
- * paths -- a pattern that is neither absolute nor starting with "**" is
- * anchored at the workspace folder. The evaluation errs toward "excluded":
- * where it differs from VS Code's glob matcher, a file that is not actually
- * excluded merely gets a per-file watcher, which reports its changes either
- * way.
+ * patterns enabled with `true` exclude, and like VS Code's relative pattern
+ * a pattern that is neither absolute nor starting with "**" is anchored at
+ * the workspace folder -- its base is compared literally (glob characters in
+ * the folder's path are just characters), and only the part of a path that
+ * is below the base is matched against the pattern. The evaluation errs
+ * toward "excluded": where it differs from VS Code's glob matcher, a file
+ * that is not actually excluded merely gets a per-file watcher, which
+ * reports its changes either way.
  */
 export class WatcherExclusions {
-    private readonly matchers: Minimatch[] = [];
+    private readonly patterns: ExclusionPattern[] = [];
 
     /**
      * @param watcherExclude The "files.watcherExclude" setting of the workspace folder (pattern to enabled).
      * @param workspaceFolderPath The path of the workspace folder its recursive watchers are rooted at.
-     * @param ignoreCase Whether paths are matched case-insensitively (VS Code does so on every platform but Linux).
+     * @param ignoreCase Whether paths are compared case-insensitively (VS Code does so on every platform but Linux).
      */
     constructor(watcherExclude: { [pattern: string]: boolean } | undefined, workspaceFolderPath: string | undefined, ignoreCase: boolean) {
         for (const pattern of Object.keys(watcherExclude ?? {})) {
-            if (watcherExclude?.[pattern] !== true) {
+            if (!pattern || watcherExclude?.[pattern] !== true) {
                 continue;
             }
-            for (const variant of WatcherExclusions.variants(WatcherExclusions.anchor(pattern, workspaceFolderPath))) {
-                this.matchers.push(new Minimatch(variant, { nocase: ignoreCase, dot: true, noext: true, nonegate: true }));
+            // Like VS Code's globs, a backslash is a path separator here,
+            // never an escape character.
+            const portablePattern: string = pattern.replace(/\\/g, '/');
+            // Like VS Code's relative pattern, a pattern that is neither
+            // absolute nor starting with "**" is anchored at the workspace
+            // folder.
+            const base: string | undefined = workspaceFolderPath !== undefined && !path.isAbsolute(pattern) && !portablePattern.startsWith("**")
+                ? path.resolve(workspaceFolderPath) : undefined;
+            const matchers: Minimatch[] = [];
+            for (const variant of WatcherExclusions.variants(portablePattern)) {
+                matchers.push(new Minimatch(variant, { nocase: ignoreCase, dot: true, noext: true, nonegate: true }));
+            }
+            if (matchers.length > 0) {
+                this.patterns.push({ base, matchers });
             }
         }
     }
 
     /** Whether an enabled pattern excludes the given path. */
     public excludes(filePath: string): boolean {
-        const portablePath: string = filePath.replace(/\\/g, '/');
-        return this.matchers.some((matcher: Minimatch): boolean => matcher.match(portablePath));
-    }
-
-    /**
-     * The pattern as matched against full paths, with forward slashes. Like
-     * VS Code, a pattern that is not absolute and does not start with "**"
-     * is relative to the workspace folder; other patterns are used as they
-     * are.
-     */
-    private static anchor(pattern: string, workspaceFolderPath: string | undefined): string {
-        const portablePattern: string = pattern.replace(/\\/g, '/');
-        if (workspaceFolderPath !== undefined && !path.isAbsolute(pattern) && !portablePattern.startsWith("**")) {
-            return `${workspaceFolderPath.replace(/\\/g, '/')}/${portablePattern}`;
-        }
-        return portablePattern;
+        return this.patterns.some((pattern: ExclusionPattern): boolean => {
+            if (pattern.base === undefined) {
+                return pattern.matchers.some((matcher: Minimatch): boolean => matcher.match(filePath.replace(/\\/g, '/')));
+            }
+            // A relative pattern: only a path below the base can match, and
+            // only its part below the base is matched (the base itself is
+            // compared as a literal, with the platform's path semantics).
+            const relativePath: string = path.relative(pattern.base, path.resolve(filePath));
+            if (relativePath === "" || relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+                return false;
+            }
+            return pattern.matchers.some((matcher: Minimatch): boolean => matcher.match(relativePath.replace(/\\/g, '/')));
+        });
     }
 
     /**
@@ -70,16 +94,16 @@ export class WatcherExclusions {
      * pattern itself, and -- conservatively -- the directory itself for a
      * pattern that names a directory's contents ("build/**" or "build/").
      */
-    private static variants(anchoredPattern: string): string[] {
-        const variants: string[] = [anchoredPattern];
-        if (anchoredPattern.endsWith("/**")) {
-            variants.push(anchoredPattern.substring(0, anchoredPattern.length - 3));
+    private static variants(pattern: string): string[] {
+        const variants: string[] = [pattern];
+        if (pattern.endsWith("/**")) {
+            variants.push(pattern.substring(0, pattern.length - 3));
         }
-        if (anchoredPattern.endsWith("/")) {
-            variants.push(anchoredPattern.substring(0, anchoredPattern.length - 1));
-            variants.push(`${anchoredPattern}**`);
+        if (pattern.endsWith("/")) {
+            variants.push(pattern.substring(0, pattern.length - 1));
+            variants.push(`${pattern}**`);
         }
-        return variants.filter((variant: string): boolean => variant !== "");
+        return variants.filter((variant: string): boolean => variant !== "" && variant !== "/");
     }
 }
 
@@ -100,19 +124,30 @@ export function statFileStamp(filePath: string): FileStamp | undefined {
 }
 
 /**
- * The files whose stamp differs between two snapshots: a file that
- * appeared, that disappeared, or whose modification time or size changed.
+ * Whether two stamps denote the same state of a file: both missing, or the
+ * same modification time and size.
  */
-export function changedFileStamps(before: ReadonlyMap<string, FileStamp>, after: ReadonlyMap<string, FileStamp>): string[] {
+function sameFileStamp(stampA: FileStamp | undefined, stampB: FileStamp | undefined): boolean {
+    return stampA === stampB
+        || (stampA !== undefined && stampB !== undefined && stampA.mtimeMs === stampB.mtimeMs && stampA.size === stampB.size);
+}
+
+/**
+ * The files whose state differs between two snapshots: a file that
+ * appeared, that disappeared, or whose modification time or size changed.
+ * A missing file is part of a snapshot with an undefined stamp, so that its
+ * appearance -- e.g. of a header an include resolves to once it exists --
+ * is a change too.
+ */
+export function changedFileStamps(before: ReadonlyMap<string, FileStamp | undefined>, after: ReadonlyMap<string, FileStamp | undefined>): string[] {
     const changed: string[] = [];
     for (const [filePath, stampBefore] of before) {
-        const stampAfter: FileStamp | undefined = after.get(filePath);
-        if (stampAfter === undefined || stampAfter.mtimeMs !== stampBefore.mtimeMs || stampAfter.size !== stampBefore.size) {
+        if (!sameFileStamp(stampBefore, after.get(filePath))) {
             changed.push(filePath);
         }
     }
-    for (const filePath of after.keys()) {
-        if (!before.has(filePath)) {
+    for (const [filePath, stampAfter] of after) {
+        if (!before.has(filePath) && stampAfter !== undefined) {
             changed.push(filePath);
         }
     }

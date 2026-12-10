@@ -294,6 +294,14 @@ async function onDidChangeSettings(event: vscode.ConfigurationChangeEvent): Prom
     let settingsChanged: boolean = false;
     clients.forEach(client => {
         if (client instanceof DefaultClient) {
+            if (event.affectsConfiguration("files.watcherExclude", client.RootUri)) {
+                // The module interface file generation's dependency watches
+                // and polls follow "files.watcherExclude" (see
+                // DefaultClient.onDidChangeWatcherExclusions): a generation
+                // is scheduled to re-evaluate them, without waiting for an
+                // unrelated edit.
+                client.onDidChangeWatcherExclusions();
+            }
             if (trackedSections.some(section => event.affectsConfiguration(section, client.RootUri))) {
                 settingsChanged = true;
                 void client.onDidChangeSettings(event).catch(logAndReturn.undefined);

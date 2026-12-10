@@ -88,6 +88,33 @@ describe('WatcherExclusions', () => {
         ok(!new WatcherExclusions({ "out/**": true }, undefined, ignoreCase).excludes(header));
         ok(new WatcherExclusions({ "**/out/**": true }, undefined, ignoreCase).excludes(header));
     });
+
+    it('treats glob characters in the workspace folder\'s path as literal', () => {
+        const parent: string = path.parse(workspace).dir;
+        for (const metacharacter of ["*", "?", "[", "]", "{", "}", "(", ")", "!", "+", "@", "|"]) {
+            // A folder whose NAME contains a glob metacharacter. A relative
+            // pattern is anchored at it like VS Code's relative pattern: the
+            // folder is compared literally and only the path below it is
+            // matched, so the character is never part of the pattern.
+            const folder: string = path.join(parent, `project${metacharacter}1`);
+            const exclusions: WatcherExclusions = new WatcherExclusions({ "out/**": true, "**/build/**": true }, folder, ignoreCase);
+            ok(exclusions.excludes(path.join(folder, "out", "config.h")), metacharacter);
+            // A folder that differs exactly in that character is another
+            // folder: the character does not act as a glob operator.
+            ok(!exclusions.excludes(path.join(parent, "project1", "out", "config.h")), metacharacter);
+            ok(!exclusions.excludes(path.join(folder, "src", "config.h")), metacharacter);
+            // A pattern matched against full paths is unaffected by the
+            // folder's characters as well: the path is not a pattern.
+            ok(exclusions.excludes(path.join(folder, "build", "config.h")), metacharacter);
+        }
+    });
+
+    it('excludes a path whether or not the file exists', () => {
+        // The path an unresolved include resolves to once the file exists.
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "out/**": true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "out", "missing.h")));
+        ok(!exclusions.excludes(path.join(workspace, "src", "missing.h")));
+    });
 });
 
 describe('stamps of the files that no watcher reports', () => {
@@ -113,6 +140,23 @@ describe('stamps of the files that no watcher reports', () => {
         const before: Map<string, FileStamp> = stamps(["a.h", stamp(1, 10)], ["b.h", stamp(2, 20)], ["c.h", stamp(3, 30)]);
         const after: Map<string, FileStamp> = stamps(["c.h", stamp(3, 30)], ["a.h", stamp(1, 10)], ["b.h", stamp(2, 21)]);
         deepStrictEqual(changedFileStamps(before, after), ["b.h"]);
+    });
+
+    it('reports a missing file that appears, and not one that stays missing', () => {
+        // A missing file is part of a snapshot with an undefined stamp: the
+        // path an unresolved include resolves to, or a deleted header.
+        const before: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["appeared.h", undefined], ["still-missing.h", undefined]]);
+        const after: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["appeared.h", stamp(1, 10)], ["still-missing.h", undefined]]);
+        deepStrictEqual(changedFileStamps(before, after), ["appeared.h"]);
+        // A restored header is reported like any other change.
+        const restored: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["appeared.h", stamp(1, 10)], ["still-missing.h", undefined], ["restored.h", stamp(4, 40)]]);
+        deepStrictEqual(changedFileStamps(after, restored), ["restored.h"]);
+    });
+
+    it('does not report a newly tracked path that is missing', () => {
+        const before: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["a.h", stamp(1, 10)]]);
+        const after: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["a.h", stamp(1, 10)], ["missing.h", undefined]]);
+        deepStrictEqual(changedFileStamps(before, after), []);
     });
 
     it('takes the stamp of an existing file, and none of a missing one', () => {

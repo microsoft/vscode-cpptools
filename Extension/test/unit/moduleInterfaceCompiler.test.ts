@@ -12,6 +12,9 @@ import { afterEach, describe, it } from 'mocha';
 import {
     collectTrackedDependencies,
     compilerInvocationTimeouts,
+    externalLockFirstRetryMs,
+    externalLockMaxRetryMs,
+    externallyLockedOutputRetryMs,
     extractIncludeDirs,
     extractPreincludeFiles,
     generateModuleFiles,
@@ -27,7 +30,9 @@ import {
     parseModuleFileCandidates,
     parseModuleFileName,
     parseModuleName,
-    planDependencyWatchers
+    planDependencyWatchers,
+    planOutputLockRetry,
+    waitForFilesReleased
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
 
 // Temp directories created during the tests.
@@ -1350,10 +1355,16 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(fs.existsSync(moduleFile), true, "the held orphan is left alone");
             const metadata: { units: Record<string, { file: string }> } = JSON.parse(fs.readFileSync(metadataFile, "utf8"));
             strictEqual(metadata.units[source]?.file, "math.eifc", "the record of the held orphan is kept");
+            // Waiting for a release gives up while the holder has the file.
+            strictEqual(await waitForFilesReleased([moduleFile], 300), false, "the held file is not released while the holder has it");
         } finally {
             fs.writeFileSync(releaseFile, "");
             await holderExited;
         }
+
+        // Released: waiting for it returns at once.
+        strictEqual(await waitForFilesReleased([moduleFile], 300), true);
+        strictEqual(await waitForFilesReleased([], 300), true);
 
         // Released: the orphan is removed.
         const released: ModuleFileGenerationResult = await generateModuleFiles(options, [], dir, () => {});
@@ -2211,6 +2222,52 @@ describe('module file generation configuration invalidation', () => {
                 plannerFor([]));
             strictEqual(plan.dispose.join("|"), "/ws/include");
             strictEqual(Array.from(plan.create, ([watchedPath, isDirectory]: [string, boolean]): string => `${watchedPath}=${isDirectory}`).join("|"), "/ws/include=false");
+        });
+    });
+
+    describe('planning the language server stop for outputs in use', () => {
+        const retryMs: number = 1000;
+        const lockedSince: (entries: [string, number][]) => Map<string, number> = (entries: [string, number][]): Map<string, number> => new Map<string, number>(entries);
+
+        it('stops for an output that no stop attempt found locked', () => {
+            deepStrictEqual(planOutputLockRetry(["a.eifc"], lockedSince([]), 0, retryMs), { stopFor: ["a.eifc"], waitFor: [], retryInMs: undefined });
+        });
+
+        it('holds the stop back for an output a stop attempt found locked, until its retry period has passed', () => {
+            // The output was found locked with the language server stopped
+            // 400 ms ago: another process holds it, a further stop would be
+            // futile for another 600 ms.
+            deepStrictEqual(
+                planOutputLockRetry(["a.eifc"], lockedSince([["a.eifc", 5000]]), 5400, retryMs),
+                { stopFor: [], waitFor: ["a.eifc"], retryInMs: 600 });
+            // Once the retry period has passed, a stop is attempted again.
+            deepStrictEqual(
+                planOutputLockRetry(["a.eifc"], lockedSince([["a.eifc", 5000]]), 6000, retryMs),
+                { stopFor: ["a.eifc"], waitFor: [], retryInMs: undefined });
+        });
+
+        it('stops for the outputs a stop can release, and waits for the others until the earliest retry', () => {
+            deepStrictEqual(
+                planOutputLockRetry(
+                    ["held-1.eifc", "free.eifc", "held-2.eifc"],
+                    lockedSince([["held-1.eifc", 5000], ["held-2.eifc", 5500], ["not-in-use-any-more.eifc", 1000]]),
+                    5700, retryMs),
+                { stopFor: ["free.eifc"], waitFor: ["held-1.eifc", "held-2.eifc"], retryInMs: 300 });
+        });
+
+        it('reports nothing to wait for without outputs in use', () => {
+            deepStrictEqual(planOutputLockRetry([], lockedSince([["a.eifc", 5000]]), 0, retryMs), { stopFor: [], waitFor: [], retryInMs: undefined });
+        });
+
+        it('lengthens the retry period with each futile stop attempt, up to the maximum', () => {
+            // A transient holder costs seconds; a persistent one costs
+            // restarts that grow further apart instead of an endless cycle.
+            strictEqual(externallyLockedOutputRetryMs(0), externalLockFirstRetryMs);
+            strictEqual(externallyLockedOutputRetryMs(1), externalLockFirstRetryMs);
+            strictEqual(externallyLockedOutputRetryMs(2), 2 * externalLockFirstRetryMs);
+            strictEqual(externallyLockedOutputRetryMs(3), 4 * externalLockFirstRetryMs);
+            strictEqual(externallyLockedOutputRetryMs(1000), externalLockMaxRetryMs);
+            ok(externalLockFirstRetryMs < externalLockMaxRetryMs);
         });
     });
 

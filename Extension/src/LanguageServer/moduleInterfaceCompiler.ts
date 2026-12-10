@@ -1782,7 +1782,7 @@ function isSharingViolation(error: unknown): boolean {
  * Whether another process keeps the given file from being replaced,
  * determined by asking for write access to it (and releasing it at once).
  */
-async function isFileInUse(filePath: string): Promise<boolean> {
+export async function isFileInUse(filePath: string): Promise<boolean> {
     let handle: fs.promises.FileHandle | undefined;
     try {
         handle = await fs.promises.open(filePath, "r+");
@@ -1799,6 +1799,61 @@ async function isFileInUse(filePath: string): Promise<boolean> {
 
 /** How long to wait for files to be released after the process holding them was asked to stop. */
 export const moduleFileServerReleaseTimeoutMs: number = 5000;
+
+/**
+ * How soon an output that a stop attempt found still in use -- it is held
+ * by another process -- is tried again: the period doubles with each further
+ * futile stop attempt, up to the maximum. A transient holder (a scanner, an
+ * indexer) thus delays the regeneration by seconds, while a persistent one
+ * (another window's language server) costs a handful of restarts that grow
+ * further apart instead of an endless cycle.
+ */
+export const externalLockFirstRetryMs: number = 30000;
+export const externalLockMaxRetryMs: number = 10 * 60 * 1000;
+
+/** The retry period after the given number of consecutive futile stop attempts (see externalLockFirstRetryMs). */
+export function externallyLockedOutputRetryMs(futileStopAttempts: number): number {
+    return Math.min(externalLockFirstRetryMs * 2 ** Math.max(0, futileStopAttempts - 1), externalLockMaxRetryMs);
+}
+
+/** Which of the outputs found in use justify stopping the language server, and how long to wait otherwise. */
+export interface OutputLockPlan {
+    /** The outputs a stop can release: they were not found locked with the language server stopped within the retry period. */
+    stopFor: string[];
+    /** The outputs held by another process, for which a stop would be futile. */
+    waitFor: string[];
+    /** When to request an ordinary generation for the waited-for outputs (their earliest retry), or undefined. */
+    retryInMs: number | undefined;
+}
+
+/**
+ * Plans the reaction to outputs a generation found in use. An output that
+ * was in use even with the language server stopped (see
+ * externallyLockedOutputRetryMs) is held by another process: stopping the
+ * language server again cannot release it, and -- since the clients are
+ * recreated after a stop, and the recreated client's startup generation
+ * finds the output in use too -- would restart the language server again
+ * and again without any further edit. Such an output holds back the stop
+ * until its retry period has passed.
+ *
+ * @param outputsInUse The outputs the generation found in use.
+ * @param externallyLockedSince When each output was last found in use with the language server stopped (ms).
+ * @param retryMs How long an output holds back a stop after it was found locked with the language server stopped.
+ */
+export function planOutputLockRetry(outputsInUse: readonly string[], externallyLockedSince: ReadonlyMap<string, number>, now: number, retryMs: number): OutputLockPlan {
+    const plan: OutputLockPlan = { stopFor: [], waitFor: [], retryInMs: undefined };
+    for (const output of outputsInUse) {
+        const lockedSince: number | undefined = externallyLockedSince.get(output);
+        const remainingMs: number = lockedSince === undefined ? 0 : lockedSince + retryMs - now;
+        if (remainingMs <= 0) {
+            plan.stopFor.push(output);
+        } else {
+            plan.waitFor.push(output);
+            plan.retryInMs = plan.retryInMs === undefined ? remainingMs : Math.min(plan.retryInMs, remainingMs);
+        }
+    }
+    return plan;
+}
 
 /**
  * Waits (bounded) until none of the given files is in use any more -- e.g.
