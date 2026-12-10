@@ -59,7 +59,7 @@ import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './inclu
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
 import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
-import { changedFileStamps, FileStamp, statFileStamp, WatcherExclusions } from './watcherExclusions';
+import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -959,6 +959,17 @@ export class DefaultClient implements Client {
     private moduleFilePolledInputsTimer?: NodeJS.Timeout;
     /** How often the files that no watcher reports, and the outputs held by another process, are polled. */
     private static readonly moduleFilePolledInputsIntervalMs: number = 5000;
+    /**
+     * The module interface units under a watcher-excluded path seen so far
+     * (see updateModuleFileDependencyWatchers): their paths stay polled even
+     * once a unit is deleted and no longer discovered, so that restoring it
+     * is noticed. A path leaves the set when it is no longer excluded.
+     *
+     * Static, so that it spans client instances: a recreated client's
+     * discovery sees the file system only, and a deleted unit is not part
+     * of it.
+     */
+    private static readonly moduleFileExcludedInterfaceUnits: Set<string> = new Set<string>();
     /**
      * How long no generation may find a module interface file in use before
      * the language server is stopped for the regeneration.
@@ -3065,7 +3076,15 @@ export class DefaultClient implements Client {
                         // dropping it for the rest of the session.
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
-                    this.handleModuleFileOutputsInUse(generationResult.outputsInUse);
+                    // A run that did not examine the outputs (see
+                    // ModuleFileGenerationResult.outputsInUse: it lost the
+                    // generation lock, or it failed) leaves what is
+                    // remembered about the outputs in use as it is -- the
+                    // external locks and the restart backoff: clearing them
+                    // would request a stop again right away.
+                    if (generationResult.outputsInUse !== undefined) {
+                        this.handleModuleFileOutputsInUse(generationResult.outputsInUse);
+                    }
                     // Detect an EXTERNALLY completed generation: another
                     // window may have generated the modules while this run
                     // waited for the lock, leaving this run with nothing to
@@ -3161,10 +3180,16 @@ export class DefaultClient implements Client {
             // their very first event: the events of the run's own writes can
             // arrive before the run has completed and refreshed the set.
             await this.refreshModuleFileGeneratorArtifacts(generationSettings, interfaceFiles);
+            // The state of the files that no watcher reports, as it is
+            // BEFORE anything is compiled (see updateModuleFilePolledInputs).
+            const generationStart: PolledInputsAtGenerationStart = {
+                stamps: this.snapshotFileStamps(this.moduleFilePolledInputs.keys()),
+                timeMs: Date.now()
+            };
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
-            if (result.outputsInUse.length > 0) {
+            if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
                 // Windows: the IntelliSense engine keeps a module interface
                 // file it has read mapped for the lifetime of its process,
                 // so the file cannot be replaced while the language server
@@ -3180,12 +3205,13 @@ export class DefaultClient implements Client {
                 // Watch the tracked dependencies of the interface units that
                 // the workspace watcher does not cover, so their changes
                 // also schedule a regeneration.
-                await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
+                await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles, generationStart);
             }
             return result;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
-            return { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
+            // No output was examined (see ModuleFileGenerationResult.outputsInUse).
+            return { generated: [], skipped: [], failed: [], removed: [] };
         }
     }
 
@@ -3309,14 +3335,19 @@ export class DefaultClient implements Client {
                 // An output that is in use even now is held by another
                 // process: it holds back a further stop (see
                 // moduleFileOutputsLockedExternally), which the recreated
-                // client's startup generation would otherwise request.
-                const stoppedAt: number = Date.now();
-                for (const output of result.outputsInUse) {
-                    DefaultClient.moduleFileOutputsLockedExternally.set(output, stoppedAt);
+                // client's startup generation would otherwise request. (A
+                // run that did not examine the outputs leaves the remembered
+                // locks and the backoff as they are, see
+                // ModuleFileGenerationResult.outputsInUse.)
+                if (result.outputsInUse !== undefined) {
+                    const stoppedAt: number = Date.now();
+                    for (const output of result.outputsInUse) {
+                        DefaultClient.moduleFileOutputsLockedExternally.set(output, stoppedAt);
+                    }
+                    // Each futile stop attempt lengthens the retry period; a
+                    // generation that finds nothing in use resets it.
+                    DefaultClient.moduleFileFutileOutputStops = result.outputsInUse.length > 0 ? DefaultClient.moduleFileFutileOutputStops + 1 : 0;
                 }
-                // Each futile stop attempt lengthens the retry period; a
-                // generation that finds nothing in use resets it.
-                DefaultClient.moduleFileFutileOutputStops = result.outputsInUse.length > 0 ? DefaultClient.moduleFileFutileOutputStops + 1 : 0;
                 if (result.lockContended === true) {
                     // Another extension host process owned the target
                     // directory: retry later (the ordinary generations find
@@ -3352,8 +3383,11 @@ export class DefaultClient implements Client {
      * header extensions) does not watch. Watchers for dependencies that are
      * no longer tracked are disposed, and a watcher whose path must now be
      * watched with another kind (file versus directory) is replaced.
+     *
+     * @param generationStart The files that no watcher reports, as observed
+     * when the generation began (see updateModuleFilePolledInputs).
      */
-    private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[]): Promise<void> {
+    private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[], generationStart: PolledInputsAtGenerationStart): Promise<void> {
         if (!this.rootRealPath) {
             return;
         }
@@ -3430,9 +3464,32 @@ export class DefaultClient implements Client {
             if (this.isWatcherExcluded(interfaceFile)) {
                 wanted.add(interfaceFile);
                 polledInputs.add(interfaceFile);
+                // Remembered beyond this generation: see below.
+                DefaultClient.moduleFileExcludedInterfaceUnits.add(interfaceFile);
             }
         }
-        this.updateModuleFilePolledInputs(polledInputs);
+        // A module interface unit under a watcher-excluded path that was
+        // DELETED is not discovered by the next generation, and so would be
+        // dropped from the poll -- and since no watcher reports its path,
+        // restoring it would never be noticed (its module interface file
+        // would stay missing until an unrelated edit). The excluded unit
+        // paths seen so far are therefore retained, missing ones included,
+        // for as long as they are excluded.
+        for (const retainedUnit of DefaultClient.moduleFileExcludedInterfaceUnits) {
+            if (!this.isPathInWorkspace(retainedUnit)) {
+                // A unit of another workspace folder: its client retains it.
+                continue;
+            }
+            if (!this.isWatcherExcluded(retainedUnit)) {
+                // No longer excluded: the workspace module file watcher
+                // reports the path again.
+                DefaultClient.moduleFileExcludedInterfaceUnits.delete(retainedUnit);
+                continue;
+            }
+            wanted.add(retainedUnit);
+            polledInputs.add(retainedUnit);
+        }
+        this.updateModuleFilePolledInputs(polledInputs, generationStart);
         if (dependencyScanFailed) {
             // Keep the per-file watchers created by earlier, successful
             // scans (their paths may no longer be derivable).
@@ -3489,7 +3546,9 @@ export class DefaultClient implements Client {
         // the generation.
         for (const [dependency, isDirectory] of plan.create) {
             // A per-file watcher (the base is the dependency's directory, so
-            // directories outside the workspace are supported), or -- when
+            // directories outside the workspace are supported; its pattern
+            // is the file name with glob metacharacters escaped, see
+            // fileWatchPattern), or -- when
             // the entry is a DIRECTORY (a configured include directory
             // watched because some units have unknowable dependencies) --
             // a recursive watcher of its contents.
@@ -3500,7 +3559,7 @@ export class DefaultClient implements Client {
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */)
                 : vscode.workspace.createFileSystemWatcher(
-                    new vscode.RelativePattern(vscode.Uri.file(path.dirname(dependency)), path.basename(dependency)),
+                    new vscode.RelativePattern(vscode.Uri.file(path.dirname(dependency)), fileWatchPattern(path.basename(dependency))),
                     false /* ignoreCreateEvents */,
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */);
@@ -3630,16 +3689,35 @@ export class DefaultClient implements Client {
      * per-file watchers are kept as well, so that the regeneration starts
      * without waiting for the poll wherever they do report.
      *
-     * Called after each generation with the current set. The snapshot is
-     * refreshed silently then -- the generation has just consumed the
-     * current state of these files -- and only the poll schedules a
-     * regeneration. A MISSING file stays part of the set, with an undefined
-     * stamp: e.g. the path an unresolved include resolves to once it exists,
-     * or a deleted header that may be restored. Its appearance is a change.
+     * Called after each generation with the current set. The generation has
+     * consumed the state of these files -- but not necessarily their CURRENT
+     * state: one may have been edited after the generation compiled the unit
+     * that includes it (e.g. while it compiled other units, or awaited its
+     * dependency scans). No watcher reports such a file, and the poll only
+     * sees the edit if one of its intervals happens to cover it, so
+     * replacing the snapshot silently could record the edit without ever
+     * acting on it: the module kept the old revision, and every later poll
+     * compared against the new stamp. The generation therefore observes
+     * these files itself, before anything is compiled (generationStart) and
+     * now: an input whose state differs, or one that is tracked for the
+     * first time and was written since the generation began, requests a
+     * follow-up generation (see changedDuringGeneration). The follow-up
+     * finds nothing left to do when the generation had already consumed the
+     * change; an edit that TRIGGERED the generation does not request one,
+     * since it is in both snapshots. A MISSING file stays part of the set,
+     * with an undefined stamp: e.g. the path an unresolved include resolves
+     * to once it exists, or a deleted header that may be restored. Its
+     * appearance is a change.
      */
-    private updateModuleFilePolledInputs(polledInputs: ReadonlySet<string>): void {
-        this.moduleFilePolledInputs = this.snapshotFileStamps(polledInputs);
+    private updateModuleFilePolledInputs(polledInputs: ReadonlySet<string>, generationStart: PolledInputsAtGenerationStart): void {
+        const snapshot: Map<string, FileStamp | undefined> = this.snapshotFileStamps(polledInputs);
+        const changed: string[] = changedDuringGeneration(generationStart.stamps, snapshot, generationStart.timeMs);
+        this.moduleFilePolledInputs = snapshot;
         this.updateModuleFilePollTimer();
+        if (changed.length > 0) {
+            getOutputChannelLogger().appendLine(`a file that no watcher reports changed during the generation: ${changed.map((filePath: string): string => path.basename(filePath)).join(", ")}`);
+            this.scheduleModuleFileRegeneration();
+        }
     }
 
     /** Start or stop the poll: it runs while there is something to observe. */
@@ -5502,6 +5580,18 @@ interface ModuleFileGenerationSettings extends Omit<ModuleCompilerOptions, "cppS
 interface ModuleDependencyWatcher {
     watcher: vscode.FileSystemWatcher;
     isDirectory: boolean;
+}
+
+/**
+ * The files that no watcher reports (see DefaultClient.updateModuleFilePolledInputs)
+ * as they were when a generation began, before anything was compiled: the
+ * generation's own before/after observation of them.
+ */
+interface PolledInputsAtGenerationStart {
+    /** The stamps of the files tracked before the generation. */
+    stamps: Map<string, FileStamp | undefined>;
+    /** When the generation began. */
+    timeMs: number;
 }
 
 function getSanitizerServerEnv(): NodeJS.ProcessEnv | undefined {

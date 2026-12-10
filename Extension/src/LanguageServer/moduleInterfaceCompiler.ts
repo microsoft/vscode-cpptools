@@ -1547,8 +1547,17 @@ export interface ModuleFileGenerationResult {
      * read mapped for the lifetime of its process, permitting other readers
      * only). The units concerned were not compiled: they are neither
      * generated nor failed.
+     *
+     * undefined when the run did not examine the outputs, so that this
+     * cannot be mistaken for "none is in use": the run was skipped or
+     * aborted because another process owned the generation lock (see
+     * lockContended), or it failed. What the caller remembers about the
+     * outputs in use then stays as it is -- taken for a complete
+     * examination, an empty list would make it forget a file another
+     * process keeps open, and stop the language server for it again
+     * right away instead of after the retry period.
      */
-    outputsInUse: string[];
+    outputsInUse?: string[];
 }
 
 /** The metadata file name used to track the generation configuration. */
@@ -1982,7 +1991,8 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     if (lock === undefined) {
         // Another live process is generating into the same directory: skip
         // this run (its outputs serve this workspace too) and retry later.
-        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], outputsInUse: [], lockContended: true };
+        // No output was examined (see ModuleFileGenerationResult.outputsInUse).
+        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true };
     }
     try {
         return await runGeneration(options, interfaceFilePaths, targetDir, log, lock);
@@ -2001,7 +2011,12 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
 async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
     log: (message: string) => void, lock: GenerationLock): Promise<ModuleFileGenerationResult> {
 
-    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
+    // The outputs found in use are kept separately: they are reported only
+    // by a run that ran to completion -- one that lost the generation lock
+    // did not examine every output (see abortOnLostLock and
+    // ModuleFileGenerationResult.outputsInUse).
+    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
+    const outputsInUse: string[] = [];
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     // Units whose compilation failed in the last generation: they are
     // invalid until they compile successfully, because a failed
@@ -2059,7 +2074,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // kept, so that the next generation removes the files once released.
     const inUseOrphanRecords: Map<string, ModuleUnitGenerationRecord> = new Map<string, ModuleUnitGenerationRecord>();
     for (const inUseOrphan of orphanCleanup.inUse) {
-        result.outputsInUse.push(path.join(targetDir, inUseOrphan.record.file));
+        outputsInUse.push(path.join(targetDir, inUseOrphan.record.file));
         inUseOrphanRecords.set(inUseOrphan.sourcePath, inUseOrphan.record);
     }
 
@@ -2149,6 +2164,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
         }
         result.lockContended = true;
+        // The outputs of the units this run did not reach were not examined,
+        // so the outputs found in use so far are an incomplete list: none is
+        // reported, rather than let the caller take the list for complete
+        // (see ModuleFileGenerationResult.outputsInUse).
         return result;
     };
 
@@ -2270,7 +2289,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             if (process.platform === "win32" && predictedModuleFileName !== undefined) {
                 const predictedModuleFile: string = path.join(targetDir, `${predictedModuleFileName}.eifc`);
                 if (fs.existsSync(predictedModuleFile) && await isFileInUse(predictedModuleFile)) {
-                    result.outputsInUse.push(predictedModuleFile);
+                    outputsInUse.push(predictedModuleFile);
                     pending.delete(interfaceFilePath);
                     log(`cannot replace the module interface file of ${path.basename(interfaceFilePath)}: ${path.basename(predictedModuleFile)} is in use by another process`);
                     continue;
@@ -2759,7 +2778,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         failedSources: result.failed.map(failure => failure.file)
     };
     await writeGenerationMetadata(targetDir, metadataToWrite);
-    return result;
+    // The run examined every output it needed to: its list of the outputs
+    // in use is complete.
+    return { ...result, outputsInUse };
 }
 
 interface CompilerInvocationResult {

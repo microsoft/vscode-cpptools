@@ -107,6 +107,58 @@ export class WatcherExclusions {
     }
 }
 
+/**
+ * The watch pattern for the one file with the given name. VS Code matches a
+ * file watcher's pattern as a glob, and its globs have no escape character:
+ * a name like "values[1].h" would make the pattern a character class that
+ * does not match the file itself. A character class with a single character
+ * matches that character literally ("[[]" for "[", "[]]" for "]") -- the
+ * form VS Code's own glob tests use. VS Code also trims a pattern, so a
+ * leading or trailing space goes into a class of its own.
+ */
+export function fileWatchPattern(fileName: string): string {
+    return fileName
+        .replace(/[*?[\]{}]/g, (character: string): string => `[${character}]`)
+        .replace(/^\s+|\s+$/g, (whitespace: string): string => whitespace.replace(/[\s\S]/g, (character: string): string => `[${character}]`));
+}
+
+/**
+ * How generously a file's modification time is compared with the start of a
+ * generation (see changedDuringGeneration): file systems stamp a file with
+ * a coarse resolution, and the clock of a file server need not agree with
+ * this machine's.
+ */
+export const modificationTimeToleranceMs: number = 10000;
+
+/**
+ * The files that may have changed while nothing observed them, during the
+ * generation that began at generationStartMs. Compared are the stamps taken
+ * when it began (before: the files tracked before it) with the ones taken
+ * now (after: the files tracked now):
+ *  - A file that both snapshots contain and whose state differs (a
+ *    different modification time or size, or missing in one of them).
+ *  - A file that only the later snapshot contains and that exists: it was
+ *    tracked for the first time, so nothing observed it while the
+ *    generation ran -- unless its modification time shows that it was last
+ *    written before the generation began.
+ *
+ * A file that only the earlier snapshot contains is no longer tracked: not
+ * a change.
+ */
+export function changedDuringGeneration(before: ReadonlyMap<string, FileStamp | undefined>, after: ReadonlyMap<string, FileStamp | undefined>, generationStartMs: number): string[] {
+    const changed: string[] = [];
+    for (const [filePath, stampAfter] of after) {
+        if (before.has(filePath)) {
+            if (!sameFileStamp(before.get(filePath), stampAfter)) {
+                changed.push(filePath);
+            }
+        } else if (stampAfter !== undefined && stampAfter.mtimeMs >= generationStartMs - modificationTimeToleranceMs) {
+            changed.push(filePath);
+        }
+    }
+    return changed;
+}
+
 /** The stat fields of a file whose change must be noticed without watcher events. */
 export interface FileStamp {
     mtimeMs: number;

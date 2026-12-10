@@ -1369,7 +1369,8 @@ describe('module file generation configuration invalidation', () => {
         // Released: the orphan is removed.
         const released: ModuleFileGenerationResult = await generateModuleFiles(options, [], dir, () => {});
         deepStrictEqual(released.removed, [moduleFile]);
-        strictEqual(released.outputsInUse.length, 0);
+        // A run that ran to completion examined the outputs: none in use.
+        deepStrictEqual(released.outputsInUse, []);
         strictEqual(fs.existsSync(moduleFile), false);
     });
 
@@ -1807,6 +1808,9 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(result.skipped.length, 1);
             strictEqual(result.skipped[0], source);
             strictEqual(result.lockContended, true);
+            // No output was examined: the result must not read as "no output
+            // is in use" (see ModuleFileGenerationResult.outputsInUse).
+            strictEqual(result.outputsInUse, undefined);
             strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
             // The other process's lock is left in place.
             strictEqual(fs.existsSync(lockPath), true);
@@ -2028,6 +2032,7 @@ describe('module file generation configuration invalidation', () => {
                 [source], dir, () => {});
             strictEqual(result.generated.length, 0);
             strictEqual(result.lockContended, true);
+            strictEqual(result.outputsInUse, undefined);
             strictEqual(fs.existsSync(lockPath), true);
         } finally {
             generationLockTimeouts.acquireMs = originalAcquireMs;
@@ -2069,6 +2074,10 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(fs.existsSync(path.join(dir, "first.eifc")), true);
         strictEqual(fs.existsSync(path.join(dir, "second.eifc")), false);
         strictEqual(result.lockContended, true);
+        // The outputs of the units this run did not reach were not examined:
+        // the result reports none at all rather than an incomplete list of
+        // the ones in use.
+        strictEqual(result.outputsInUse, undefined);
     });
 
     it('kills a compiler whose generation lock is taken over mid-invocation', async () => {
@@ -2097,6 +2106,7 @@ describe('module file generation configuration invalidation', () => {
             // write its output.
             strictEqual(result.lockContended, true);
             strictEqual(result.generated.length, 0);
+            strictEqual(result.outputsInUse, undefined);
             strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
         } finally {
             compilerInvocationTimeouts.lockMonitorIntervalMs = originalMonitorIntervalMs;

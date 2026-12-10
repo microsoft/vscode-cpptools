@@ -294,6 +294,41 @@ function fakeModuleCompilerPath(): string {
     return path.join(workspacePath(), 'build', process.platform === 'win32' ? 'fakeModuleCompiler.cmd' : 'fakeModuleCompiler.sh');
 }
 
+// The fake module interface "compiler" of the during-generation test: like
+// writeFakeModuleCompiler, but it produces the module interface file of the
+// unit it is invoked for -- named after the SOURCE, from the "math" fixture
+// -- and, like a real compilation, it reads the given headers: their state at
+// the invocation is appended to a log outside the workspace, so that a test
+// can tell what a unit's module interface file was generated from. The unit
+// is the last argument (see the compiler invocation in moduleInterfaceCompiler).
+async function writeHeaderRecordingModuleCompiler(headers: string[], logFile: string): Promise<void> {
+    const fixturesDir: string = moduleFilesDir();
+    const scriptPath: string = fakeModuleCompilerPath();
+    if (process.platform === 'win32') {
+        await util.writeFileText(scriptPath, [
+            "@echo off",
+            "setlocal enabledelayedexpansion",
+            "set \"source=\"",
+            "for %%a in (%*) do set \"source=%%~a\"",
+            "for %%s in (\"!source!\") do set \"name=%%~ns\"",
+            `copy /Y "${fixturesDir}\\math.eifc" "%CD%\\!name!.eifc" >nul`,
+            `echo -->>"${logFile}"`,
+            ...headers.map((header: string): string => `type "${header}" >> "${logFile}"`)
+        ].join("\r\n") + "\r\n");
+    } else {
+        await util.writeFileText(scriptPath, [
+            "#!/bin/sh",
+            'source=""',
+            'for a in "$@"; do source="$a"; done',
+            'name="$(basename "$source")"',
+            `cp "${fixturesDir}/math.eifc" "$PWD/\${name%.*}.eifc"`,
+            `echo "--" >> "${logFile}"`,
+            ...headers.map((header: string): string => `cat "${header}" >> "${logFile}"`)
+        ].join("\n") + "\n");
+        await util.chmodAsync(scriptPath, '755');
+    }
+}
+
 /* **************************************************************************** */
 
 // Wait for a generation in progress (or debounced) to become QUIESCENT: the
@@ -330,14 +365,18 @@ async function awaitGenerationQuiescence(moduleFile: string, context: string): P
 // will start. Unlike an output file's timestamp (awaitGenerationQuiescence),
 // this does not depend on the compiler rewriting the output: the
 // IntelliSense engine keeps the module interface files it has read open.
-async function awaitGenerationIdle(context: string): Promise<void> {
+/** Whether a generation holds its lock directory (in the output directory): a run does from its start to its end. */
+function generationLockHeld(): boolean {
     const lockDirPrefix: string = ".cpptools-module-generation.lock";
+    return fs.readdirSync(generatedModulesDir()).some((name: string): boolean => name.startsWith(lockDirPrefix));
+}
+
+async function awaitGenerationIdle(context: string): Promise<void> {
     const debounceMs: number = 2000;
     const deadline: number = Date.now() + testHelpers.defaultTimeout;
     let idleSince: number | undefined;
     while (Date.now() < deadline) {
-        const lockHeld: boolean = fs.readdirSync(generatedModulesDir()).some((name: string): boolean => name.startsWith(lockDirPrefix));
-        if (lockHeld) {
+        if (generationLockHeld()) {
             idleSince = undefined;
         } else if (idleSince === undefined) {
             idleSince = Date.now();
@@ -347,6 +386,19 @@ async function awaitGenerationIdle(context: string): Promise<void> {
         await testHelpers.delay(250);
     }
     assert.fail(`module interface file generation did not become idle ${context}`);
+}
+
+// Wait (bounded) for the RUNNING generation to end, and return as soon as it
+// did: the generator holds its lock directory until it is through with every
+// unit, and what follows the release -- the dependency scans, and with them
+// the replacement of the polled files' snapshot (see
+// DefaultClient.updateModuleFilePolledInputs) -- takes a while yet.
+async function awaitGenerationEnd(context: string): Promise<void> {
+    const deadline: number = Date.now() + testHelpers.defaultTimeout;
+    while (generationLockHeld()) {
+        assert.ok(Date.now() < deadline, `module interface file generation did not end ${context}`);
+        await testHelpers.delay(20);
+    }
 }
 
 // Waits (bounded) for the regeneration that a change triggers, as observed
@@ -621,6 +673,265 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
                 await util.deleteDirectory(excludedDirectory);
             }
             await awaitGenerationIdle("after the sources of the watcher-exclusion test were restored");
+        }
+    });
+
+    test("a header outside the workspace whose name contains glob metacharacters still triggers a regeneration", async function(): Promise<void> {
+        // VS Code matches the pattern of a file watcher as a glob. The
+        // per-file watcher of a header outside the workspace names the file
+        // in its pattern: as a plain name, "values[1]{v2}.h" is a pattern of
+        // character classes and brace alternatives that matches everything
+        // but the file itself -- an edit of the header would raise no event,
+        // and the module would go stale. Nothing else reports the file: it
+        // is outside the workspace watcher, and only files under a
+        // "files.watcherExclude" pattern are polled. The name is therefore
+        // escaped in the pattern (see fileWatchPattern).
+        const geometrySource: string = path.join(workspacePath(), "math.ixx");
+        const geometryModuleFile: string = path.join(generatedModulesDir(), "geometry.eifc");
+        // A configured include directory of the module interface compiler
+        // (see the suite settings), outside the workspace.
+        const includeDirectory: string = lateIncludeDirectory();
+        const header: string = path.join(includeDirectory, "values[1]{v2}.h");
+        const mtimeOfGeometryModule: () => number = (): number => fs.statSync(geometryModuleFile).mtimeMs;
+        const originalSource: string = await util.readFileText(geometrySource);
+        try {
+            await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 1\n");
+            await util.writeFileText(geometrySource, `module;\n#include <values[1]{v2}.h>\n\n${originalSource}`);
+            // The unit's own change is reported by the workspace watcher:
+            // the regeneration it triggers gives the header its watcher...
+            await awaitModuleFileRegeneration(geometryModuleFile, mtimeOfGeometryModule(), "after the unit acquired a header outside the workspace");
+            // ...through which an edit of the header triggers a regeneration.
+            const beforeHeaderEdit: number = mtimeOfGeometryModule();
+            await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 2\n");
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeHeaderEdit, "after a header whose name contains glob metacharacters changed");
+        } finally {
+            // Restore the unit and remove the header for the remaining tests.
+            await util.writeFileText(geometrySource, originalSource);
+            await util.deleteFile(header);
+            if (fs.existsSync(includeDirectory)) {
+                await util.deleteDirectory(includeDirectory);
+            }
+            await awaitGenerationIdle("after the sources of the glob metacharacter test were restored");
+        }
+    });
+
+    test("a module interface unit under a watcher-excluded directory is noticed when it is restored after a deletion", async function(): Promise<void> {
+        // Deleting a module interface unit under "files.watcherExclude"
+        // raises no event in the workspace module file watcher, and the next
+        // generation no longer DISCOVERS the unit: its path would drop out
+        // of the poll. Restoring it would then go unnoticed as well -- no
+        // watcher reports the path -- and its module interface file would
+        // stay missing until an unrelated edit or a reload. The paths of
+        // excluded units are therefore polled for as long as they are
+        // excluded, a deleted one included.
+        const geometrySource: string = path.join(workspacePath(), "math.ixx");
+        const excludedDirectory: string = path.join(workspacePath(), "excluded");
+        const unitSource: string = path.join(excludedDirectory, "statistics.cppm");
+        const unitSourceContent: string = "export module statistics;\nexport int count();\n";
+        const unitModuleFile: string = path.join(generatedModulesDir(), "statistics.eifc");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const originalSource: string = await util.readFileText(geometrySource);
+        const fixturesDir: string = moduleFilesDir();
+        // Waits until the unit's module interface file is in the given
+        // state, and the generation that brought it there is finished.
+        const awaitUnitModuleFile: (exists: boolean, context: string) => Promise<void> = async (exists: boolean, context: string): Promise<void> => {
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && util.checkFileExistsSync(unitModuleFile) !== exists) {
+                await testHelpers.delay(250);
+            }
+            assert.strictEqual(util.checkFileExistsSync(unitModuleFile), exists,
+                `expected the module interface file of the excluded unit ${exists ? "to exist" : "to be gone"} ${context}`);
+            await awaitGenerationIdle(context);
+        };
+        try {
+            // The fake compiler produces the new unit's module interface
+            // file too (from the "math" fixture).
+            if (process.platform === 'win32') {
+                await util.writeFileText(compilerScript,
+                    `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\ncopy /Y "${fixturesDir}\\math.eifc" "%CD%\\statistics.eifc" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\n`);
+            } else {
+                await util.writeFileText(compilerScript,
+                    `#!/bin/sh\ncp "${fixturesDir}"/*.eifc "$PWD/"\ncp "${fixturesDir}/math.eifc" "$PWD/statistics.eifc"\ntouch "$PWD"/*.eifc\n`);
+                await util.chmodAsync(compilerScript, '755');
+            }
+            // A unit under the excluded directory. Nothing reports its
+            // creation, so an unrelated edit brings it to a generation...
+            await util.writeFileText(unitSource, unitSourceContent);
+            await util.writeFileText(geometrySource, originalSource);
+            // ...which generates its module interface file: the units are
+            // discovered whatever the watcher exclusions are.
+            await awaitUnitModuleFile(true, "after an excluded unit was added");
+            // Deleting the unit is noticed by the poll (its path is one of
+            // the polled files now), and the generation removes the module
+            // interface file of the unit that is gone...
+            await util.deleteFile(unitSource);
+            await awaitUnitModuleFile(false, "after an excluded unit was deleted");
+            // ...while the deleted unit's path stays polled, a missing file
+            // with it: restoring the unit is noticed too...
+            await util.writeFileText(unitSource, unitSourceContent);
+            // ...and its module interface file is generated again -- without
+            // an unrelated edit or a reload.
+            await awaitUnitModuleFile(true, "after an excluded unit was restored");
+        } finally {
+            // Remove the unit for the remaining tests: the poll notices it,
+            // and the generation removes its module interface file again.
+            await util.deleteFile(unitSource);
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            if (fs.existsSync(excludedDirectory)) {
+                await util.deleteDirectory(excludedDirectory);
+            }
+            await awaitGenerationIdle("after the excluded unit was removed again");
+        }
+    });
+
+    test("a header edit made after its unit was examined, but before the generation ended, is not lost", async function(): Promise<void> {
+        // The files under "files.watcherExclude" are polled, and every
+        // generation replaces the poll's snapshot with the files' state as
+        // it is when the generation ends. An edit that lands after the
+        // generation's last look at the unit that includes the header -- but
+        // before the snapshot is replaced, while the remaining units are
+        // examined and the dependency scans run -- would be recorded by the
+        // snapshot without ever being acted on: the module kept the old
+        // revision, and every later poll compared against the new stamp.
+        // The generation therefore observes the files itself, as they were
+        // when it began and as they are when it ends, and requests a
+        // follow-up generation for a change in between (see
+        // changedDuringGeneration).
+        //
+        // The edit is made right after the generator released its lock: no
+        // examination of the unit can follow it, and the dependency scans --
+        // kept busy by units with many headers -- have not replaced the
+        // snapshot yet. Two headers are edited: one the generation tracked
+        // before (compared by its state), and one the unit includes for the
+        // first time in this very generation (nothing observed it before:
+        // compared by its modification time). The fake compiler records the
+        // headers' state at every invocation, so that the test can tell what
+        // the module interface file was last generated from.
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const targetSource: string = path.join(workspacePath(), "aaa_target.cppm");
+        const excludedDirectory: string = path.join(workspacePath(), "excluded");
+        // The header the unit includes from the start, and the ones it
+        // includes for the first time in each attempt.
+        const headers: string[] = [
+            path.join(excludedDirectory, "tracked_during_generation.h"),
+            path.join(excludedDirectory, "new_during_generation_1.h"),
+            path.join(excludedDirectory, "new_during_generation_2.h")];
+        const defineNames: string[] = ["TRACKED_DURING_GENERATION", "NEW_DURING_GENERATION_1", "NEW_DURING_GENERATION_2"];
+        const heavyDirectory: string = path.join(workspacePath(), "heavy");
+        const heavyHeaderCount: number = 60;
+        const heavySources: string[] = [0, 1, 2].map((index: number): string => path.join(workspacePath(), `zz_heavy_${index}.cppm`));
+        const logFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-during-generation.log");
+        const headerContent: (index: number, version: number) => string = (index: number, version: number): string => `#define ${defineNames[index]} ${version}\n`;
+        // The versions of the headers the unit's module interface file was
+        // last generated from; undefined while the log has no complete entry.
+        const lastGeneratedFrom: () => number[] | undefined = (): number[] | undefined => {
+            let log: string;
+            try {
+                log = fs.readFileSync(logFile, "utf8");
+            } catch {
+                return undefined;
+            }
+            const lastEntry: string = log.split("--").pop() ?? "";
+            const versions: number[] = [];
+            for (const defineName of defineNames) {
+                const match: RegExpMatchArray | null = lastEntry.match(new RegExp(`${defineName} (\\d+)`));
+                if (match === null) {
+                    return undefined;
+                }
+                versions.push(Number(match[1]));
+            }
+            return versions;
+        };
+        try {
+            await writeHeaderRecordingModuleCompiler(headers, logFile);
+            for (const [index, header] of headers.entries()) {
+                await util.writeFileText(header, headerContent(index, 0));
+            }
+            // Units whose examination takes a while: every examination of a
+            // unit reads its headers (and hashes them), which keeps the
+            // generation busy once it is through with the target unit --
+            // the dependency scans that follow the generator included.
+            const heavyLine: string = "inline int heavy_calibration_function(int value) { return value + 1; }\n";
+            const heavyContent: string = heavyLine.repeat(Math.ceil(160 * 1024 / heavyLine.length));
+            for (let index: number = 0; index < heavyHeaderCount; ++index) {
+                await util.writeFileText(path.join(heavyDirectory, `heavy_${index}.h`), heavyContent);
+            }
+            for (const heavySource of heavySources) {
+                const includes: string = Array.from({ length: heavyHeaderCount }, (_value: unknown, index: number): string => `#include "heavy/heavy_${index}.h"`).join("\n");
+                await util.writeFileText(heavySource, `export module ${path.basename(heavySource, ".cppm")};\nmodule;\n${includes}\n`);
+            }
+            await util.writeFileText(targetSource, `export module aaa_target;\nmodule;\n#include "excluded/${path.basename(headers[0])}"\n`);
+            // The generation that the new units trigger compiles them.
+            await awaitGenerationIdle("after the units of the during-generation test were added");
+            const expected: number[] = headers.map((): number => 0);
+            let version: number = 0;
+            for (let attempt: number = 1; attempt < headers.length; ++attempt) {
+                // A fresh log: its first entry is the target unit's
+                // compilation...
+                await util.writeFileText(logFile, "");
+                // The unit includes another header under the excluded
+                // directory for the first time. Its own change is reported
+                // by the workspace watcher, and the generation it triggers
+                // compiles it -- the only unit that is not up to date...
+                await util.writeFileText(targetSource,
+                    `export module aaa_target;\nmodule;\n#include "excluded/${path.basename(headers[0])}"\n#include "excluded/${path.basename(headers[attempt])}"\n// attempt ${attempt}\n`);
+                const compilationDeadline: number = Date.now() + testHelpers.defaultTimeout;
+                while (lastGeneratedFrom() === undefined && Date.now() < compilationDeadline) {
+                    await testHelpers.delay(50);
+                }
+                assert.ok(lastGeneratedFrom() !== undefined, `expected the target unit to be compiled (attempt ${attempt})`);
+                // ...after which the generator is through with it: nothing
+                // examines the unit again once it has released its lock...
+                await awaitGenerationEnd(`of the generation that compiled the target unit (attempt ${attempt})`);
+                // ...while the dependency scans, kept busy by the other
+                // units, are still running: the snapshot of the polled files
+                // is not replaced yet. An edit made NOW lies after the unit's
+                // last examination and before the snapshot.
+                ++version;
+                await util.writeFileText(headers[0], headerContent(0, version));
+                await util.writeFileText(headers[attempt], headerContent(attempt, version));
+                expected[0] = version;
+                expected[attempt] = version;
+                // The edit is acted on: the unit is generated again, from
+                // the edited headers.
+                const regenerationDeadline: number = Date.now() + testHelpers.defaultTimeout;
+                while (lastGeneratedFrom()?.join() !== expected.join() && Date.now() < regenerationDeadline) {
+                    await testHelpers.delay(100);
+                }
+                await awaitGenerationIdle(`after the headers were edited during the generation (attempt ${attempt})`);
+                assert.deepStrictEqual(lastGeneratedFrom(), expected, `the header edit made during the generation was lost (attempt ${attempt})`);
+            }
+        } finally {
+            // Remove the units and the headers for the remaining tests: the
+            // generation their removal triggers removes their module
+            // interface files.
+            await util.deleteFile(targetSource);
+            for (const heavySource of heavySources) {
+                await util.deleteFile(heavySource);
+            }
+            for (let index: number = 0; index < heavyHeaderCount; ++index) {
+                await util.deleteFile(path.join(heavyDirectory, `heavy_${index}.h`));
+            }
+            if (fs.existsSync(heavyDirectory)) {
+                await util.deleteDirectory(heavyDirectory);
+            }
+            for (const header of headers) {
+                await util.deleteFile(header);
+            }
+            if (fs.existsSync(excludedDirectory)) {
+                await util.deleteDirectory(excludedDirectory);
+            }
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.deleteFile(logFile);
+            await awaitGenerationIdle("after the units of the during-generation test were removed");
         }
     });
 
