@@ -3,7 +3,8 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
-import { ok, strictEqual } from 'node:assert';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import * as child_process from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -1288,6 +1289,77 @@ describe('module file generation configuration invalidation', () => {
         // Not the front-end option that also skips the lowering: it changes
         // the written module interface file.
         strictEqual(args.includes("--no_code_gen"), false);
+    });
+
+    // The IntelliSense engine keeps a module interface file it has read
+    // mapped for the lifetime of its process, permitting other readers only:
+    // on Windows such a file can be neither overwritten nor removed while
+    // the language server runs.
+    const windowsOnlyIt: Mocha.TestFunction | Mocha.PendingTestFunction = process.platform === "win32" ? it : it.skip;
+
+    windowsOnlyIt('reports module interface files that another process keeps from being replaced, instead of compiling or removing them', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        const options: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined };
+        fs.writeFileSync(source, "export module math;\n");
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1);
+
+        // A child process holds the module interface file the way the engine
+        // does: open for reading, permitting other readers only -- until the
+        // test writes the release file.
+        const releaseFile: string = path.join(dir, "release");
+        const holder: child_process.ChildProcess = child_process.spawn("powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command",
+                `$f = [System.IO.File]::Open('${moduleFile}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+                `while (-not (Test-Path -LiteralPath '${releaseFile}')) { Start-Sleep -Milliseconds 100 }; $f.Close()`],
+            { stdio: ["ignore", "pipe", "inherit"] });
+        const holderExited: Promise<void> = new Promise<void>((resolve: () => void) => holder.on("exit", () => resolve()));
+        try {
+            await new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+                let announced: boolean = false;
+                holder.stdout?.setEncoding("utf8");
+                holder.stdout?.on("data", (data: string) => {
+                    if (!announced && data.includes("held")) {
+                        announced = true;
+                        resolve();
+                    }
+                });
+                holder.on("error", reject);
+                holder.on("exit", (code: number | null) => reject(new Error(`the holder exited before it held the file (${code})`)));
+            });
+
+            // The unit changes: its module interface file must be
+            // regenerated, but cannot be replaced while it is held.
+            await new Promise(r => setTimeout(r, 10));
+            fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+            const contentBefore: string = fs.readFileSync(moduleFile, "utf8");
+            const blocked: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+            deepStrictEqual(blocked.outputsInUse, [moduleFile]);
+            strictEqual(blocked.generated.length + blocked.failed.length, 0, "the compilation must not be attempted");
+            strictEqual(fs.readFileSync(moduleFile, "utf8"), contentBefore, "the held file is left alone");
+
+            // The module's source is removed: its file is an orphan now, but
+            // cannot be removed while it is held. The ownership record is
+            // kept, so that a later generation removes the file.
+            fs.unlinkSync(source);
+            const blockedOrphan: ModuleFileGenerationResult = await generateModuleFiles(options, [], dir, () => {});
+            deepStrictEqual(blockedOrphan.outputsInUse, [moduleFile]);
+            strictEqual(blockedOrphan.removed.length, 0);
+            strictEqual(fs.existsSync(moduleFile), true, "the held orphan is left alone");
+            const metadata: { units: Record<string, { file: string }> } = JSON.parse(fs.readFileSync(metadataFile, "utf8"));
+            strictEqual(metadata.units[source]?.file, "math.eifc", "the record of the held orphan is kept");
+        } finally {
+            fs.writeFileSync(releaseFile, "");
+            await holderExited;
+        }
+
+        // Released: the orphan is removed.
+        const released: ModuleFileGenerationResult = await generateModuleFiles(options, [], dir, () => {});
+        deepStrictEqual(released.removed, [moduleFile]);
+        strictEqual(released.outputsInUse.length, 0);
+        strictEqual(fs.existsSync(moduleFile), false);
     });
 
     /**

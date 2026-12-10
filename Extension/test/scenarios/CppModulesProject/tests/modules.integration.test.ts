@@ -348,6 +348,28 @@ async function awaitGenerationIdle(context: string): Promise<void> {
     assert.fail(`module interface file generation did not become idle ${context}`);
 }
 
+// Waits (bounded) for the regeneration that a change triggers, as observed
+// through the given module interface file: the fake compiler rewrites the
+// module interface files on every invocation. Returns whether the file was
+// rewritten in time.
+async function waitForModuleFileRegeneration(moduleFile: string, mtimeBefore: number): Promise<boolean> {
+    const deadline: number = Date.now() + testHelpers.defaultTimeout;
+    while (Date.now() < deadline) {
+        if (fs.statSync(moduleFile).mtimeMs !== mtimeBefore) {
+            return true;
+        }
+        await testHelpers.delay(250);
+    }
+    return false;
+}
+
+// Like waitForModuleFileRegeneration, asserting the regeneration and waiting
+// for the generation to be idle again.
+async function awaitModuleFileRegeneration(moduleFile: string, mtimeBefore: number, context: string): Promise<void> {
+    assert.ok(await waitForModuleFileRegeneration(moduleFile, mtimeBefore), `expected a regeneration ${context}: ${moduleFile}`);
+    await awaitGenerationIdle(context);
+}
+
 /* **************************************************************************** */
 
 // This suite runs first, before any other suite has opened a file: the module
@@ -388,6 +410,10 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             JSON.stringify({
                 "C_Cpp.intelliSenseModuleCompilerPath": compilerPath,
                 "C_Cpp.intelliSenseModuleSearchPath": generatedModulesDir(),
+                // A directory VS Code's recursive watchers -- the workspace
+                // module file watcher included -- do not report (see the
+                // watcher-exclusion test).
+                "files.watcherExclude": { "**/excluded/**": true },
                 // A configured include directory of the module interface
                 // compiler that does not exist when the language server
                 // starts (see the self-triggering test): a build may create
@@ -543,6 +569,47 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             }
             await util.deleteFile(counterFile);
             await awaitGenerationIdle("after the sources of the self-triggering test were restored");
+        }
+    });
+
+    test("a dependency under a watcher-excluded directory still triggers a regeneration", async function(): Promise<void> {
+        // VS Code applies "files.watcherExclude" to every RECURSIVE watcher of
+        // the workspace -- the workspace module file watcher included
+        // ("**/excluded/**" is excluded in this workspace). A header there
+        // raises no event in it, so a module interface unit that includes
+        // the header would never be regenerated after an edit of it. Such a
+        // dependency is watched per file (per-file watchers are not subject
+        // to the exclusions) and, as a safety net, polled: no watcher
+        // reports a path under a pattern that was added while the window was
+        // open -- as in this test, where the pattern reaches the setting
+        // only at runtime. The poll detects the edit here.
+        const geometrySource: string = path.join(workspacePath(), "math.ixx");
+        const geometryModuleFile: string = path.join(generatedModulesDir(), "geometry.eifc");
+        const excludedDirectory: string = path.join(workspacePath(), "excluded");
+        const header: string = path.join(excludedDirectory, "geometry_config.h");
+        const mtimeOfGeometryModule: () => number = (): number => fs.statSync(geometryModuleFile).mtimeMs;
+        const originalSource: string = await util.readFileText(geometrySource);
+        try {
+            const beforeInclude: number = mtimeOfGeometryModule();
+            await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 1\n");
+            await util.writeFileText(geometrySource, `module;\n#include "excluded/geometry_config.h"\n\n${originalSource}`);
+            // The unit's own change is reported by the workspace watcher:
+            // the regeneration it triggers starts watching and polling the
+            // header...
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeInclude, "after the unit acquired a dependency under a watcher-excluded directory");
+            // ...so that editing the header triggers a regeneration,
+            // although no recursive watcher reports the edit.
+            const beforeHeaderEdit: number = mtimeOfGeometryModule();
+            await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 2\n");
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeHeaderEdit, "after a header under a watcher-excluded directory changed");
+        } finally {
+            // Restore the unit and remove the header for the remaining tests.
+            await util.writeFileText(geometrySource, originalSource);
+            await util.deleteFile(header);
+            if (fs.existsSync(excludedDirectory)) {
+                await util.deleteDirectory(excludedDirectory);
+            }
+            await awaitGenerationIdle("after the sources of the watcher-exclusion test were restored");
         }
     });
 
@@ -711,6 +778,44 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // format; see edgcpp/compiler#58 and edgcpp/compiler#631).
         await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
         await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "k_answer");
+    });
+
+    test("an imported module is regenerated although the language server keeps its interface file open", async function(): Promise<void> {
+        // The IntelliSense engine keeps a module interface file it has read
+        // mapped for the lifetime of its process: on Windows it can then be
+        // neither overwritten nor removed, and neither closing the importing
+        // documents nor restarting their IntelliSense releases it. main.cpp
+        // is still open from the previous test and imports math, so
+        // math.eifc is in use: the regeneration stops the language server to
+        // release the file, regenerates, and starts the language server
+        // again.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const document: vscode.TextDocument | undefined = vscode.workspace.textDocuments.find(
+            (open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp"));
+        assert.ok(document, "expected main.cpp to be open from the import resolution test");
+        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const originalSource: string = await util.readFileText(mathSource);
+        try {
+            const beforeEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `${originalSource}\n// edited while the module is imported\n`);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeEdit, "after an imported module's source changed");
+            // The language server came back: IntelliSense resolves the
+            // import again (with the same fixture-format compatibility guard
+            // as the import resolution test).
+            await testHelpers.delay(5000);
+            if (moduleFileUnreadableDiagnostics(document).length === 0) {
+                await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
+            }
+        } finally {
+            // The restore triggers another such regeneration (the restarted
+            // language server has read the file again): let it finish before
+            // the next test.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the imported module's source was restored");
+        }
     });
 
 });

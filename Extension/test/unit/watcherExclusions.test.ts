@@ -1,0 +1,133 @@
+/* --------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All Rights Reserved.
+ *  See 'LICENSE' in the project root for license information.
+ *  ------------------------------------------------------------------------------------------ */
+
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, it } from 'mocha';
+import { changedFileStamps, FileStamp, statFileStamp, WatcherExclusions } from '../../src/LanguageServer/watcherExclusions';
+
+describe('WatcherExclusions', () => {
+    // VS Code matches paths case-insensitively on every platform but Linux.
+    const ignoreCase: boolean = process.platform !== "linux";
+    const workspace: string = path.join(path.parse(process.cwd()).root, "workspace", "project");
+
+    it('applies the default exclusions', () => {
+        const exclusions: WatcherExclusions = new WatcherExclusions({
+            "**/.git/objects/**": true,
+            "**/.git/subtree-cache/**": true,
+            "**/node_modules/*/**": true
+        }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, ".git", "objects", "ab", "cdef")));
+        ok(exclusions.excludes(path.join(workspace, "node_modules", "pkg", "include", "a.h")));
+        // A file directly in node_modules is excluded too: like VS Code's
+        // glob matcher, a trailing "**" also matches nothing.
+        ok(exclusions.excludes(path.join(workspace, "node_modules", "a.h")));
+        // Only whole path segments are matched -- nor is anything else.
+        ok(!exclusions.excludes(path.join(workspace, "node_modules_extra", "pkg", "a.h")));
+        ok(!exclusions.excludes(path.join(workspace, "src", "a.h")));
+    });
+
+    it('matches a directory segment anywhere in the path', () => {
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "**/build/**": true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "build", "generated", "config.h")));
+        ok(exclusions.excludes(path.join(workspace, "third_party", "lib", "build", "config.h")));
+        // Only whole path segments: a part of a name is not the directory.
+        ok(!exclusions.excludes(path.join(workspace, "build.h")));
+        ok(!exclusions.excludes(path.join(workspace, "build-tools", "x.h")));
+        ok(!exclusions.excludes(path.join(workspace, "buildout", "x.h")));
+        // Dot-directories are matched by "**" too.
+        ok(exclusions.excludes(path.join(workspace, ".cache", "build", "x.h")));
+    });
+
+    it('anchors a relative pattern at the workspace folder', () => {
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "out/**": true, "generated/": true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "out", "x.h")));
+        ok(exclusions.excludes(path.join(workspace, "generated", "y.h")));
+        // Only the workspace's own directories: the pattern is anchored, and
+        // does not match a directory of that name further down either.
+        ok(!exclusions.excludes(path.join(workspace, "src", "out", "x.h")));
+        const elsewhere: string = path.join(path.parse(workspace).dir, "other");
+        ok(!exclusions.excludes(path.join(elsewhere, "out", "x.h")));
+        ok(!exclusions.excludes(path.join(elsewhere, "generated", "y.h")));
+    });
+
+    it('uses an absolute pattern as it is', () => {
+        const elsewhere: string = path.join(path.parse(workspace).dir, "elsewhere");
+        const exclusions: WatcherExclusions = new WatcherExclusions({ [path.join(elsewhere, "**")]: true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(elsewhere, "x.h")));
+        ok(exclusions.excludes(path.join(elsewhere, "nested", "y.h")));
+        ok(!exclusions.excludes(path.join(workspace, "elsewhere", "x.h")));
+    });
+
+    it('expands brace alternatives', () => {
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "**/{build,out}/**": true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "build", "x.h")));
+        ok(exclusions.excludes(path.join(workspace, "out", "x.h")));
+        ok(!exclusions.excludes(path.join(workspace, "lib", "x.h")));
+    });
+
+    it('ignores disabled patterns and an unset setting', () => {
+        const header: string = path.join(workspace, "build", "x.h");
+        ok(!new WatcherExclusions({ "**/build/**": false }, workspace, ignoreCase).excludes(header));
+        ok(!new WatcherExclusions({}, workspace, ignoreCase).excludes(header));
+        ok(!new WatcherExclusions(undefined, workspace, ignoreCase).excludes(header));
+    });
+
+    it('matches case-insensitively except on Linux', () => {
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "**/Build/**": true }, workspace, ignoreCase);
+        strictEqual(exclusions.excludes(path.join(workspace, "build", "x.h")), ignoreCase);
+    });
+
+    it('cannot evaluate a relative pattern without a workspace folder', () => {
+        const header: string = path.join(workspace, "out", "x.h");
+        // There is no folder to anchor the pattern at; a "**" pattern needs none.
+        ok(!new WatcherExclusions({ "out/**": true }, undefined, ignoreCase).excludes(header));
+        ok(new WatcherExclusions({ "**/out/**": true }, undefined, ignoreCase).excludes(header));
+    });
+});
+
+describe('stamps of the files that no watcher reports', () => {
+    function stamp(mtimeMs: number, size: number): FileStamp {
+        return { mtimeMs, size };
+    }
+    function stamps(...entries: [string, FileStamp][]): Map<string, FileStamp> {
+        return new Map<string, FileStamp>(entries);
+    }
+
+    it('reports a file whose modification time or size changed', () => {
+        deepStrictEqual(changedFileStamps(stamps(["a.h", stamp(1, 10)]), stamps(["a.h", stamp(2, 10)])), ["a.h"]);
+        deepStrictEqual(changedFileStamps(stamps(["a.h", stamp(1, 10)]), stamps(["a.h", stamp(1, 11)])), ["a.h"]);
+        deepStrictEqual(changedFileStamps(stamps(["a.h", stamp(1, 10)]), stamps(["a.h", stamp(1, 10)])), []);
+    });
+
+    it('reports a file that appeared or disappeared', () => {
+        deepStrictEqual(changedFileStamps(stamps(), stamps(["a.h", stamp(1, 10)])), ["a.h"]);
+        deepStrictEqual(changedFileStamps(stamps(["a.h", stamp(1, 10)]), stamps()), ["a.h"]);
+    });
+
+    it('leaves the unchanged files out, whatever their order', () => {
+        const before: Map<string, FileStamp> = stamps(["a.h", stamp(1, 10)], ["b.h", stamp(2, 20)], ["c.h", stamp(3, 30)]);
+        const after: Map<string, FileStamp> = stamps(["c.h", stamp(3, 30)], ["a.h", stamp(1, 10)], ["b.h", stamp(2, 21)]);
+        deepStrictEqual(changedFileStamps(before, after), ["b.h"]);
+    });
+
+    it('takes the stamp of an existing file, and none of a missing one', () => {
+        const file: string = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "file-stamp-")), "generated.h");
+        try {
+            strictEqual(statFileStamp(file), undefined);
+            fs.writeFileSync(file, "generated");
+            const fileStamp: FileStamp | undefined = statFileStamp(file);
+            ok(fileStamp !== undefined);
+            strictEqual(fileStamp.size, 9);
+            ok(fileStamp.mtimeMs > 0);
+            fs.unlinkSync(file);
+            strictEqual(statFileStamp(file), undefined);
+        } finally {
+            fs.rmSync(path.dirname(file), { recursive: true, force: true });
+        }
+    });
+});

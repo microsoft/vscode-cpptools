@@ -1540,6 +1540,15 @@ export interface ModuleFileGenerationResult {
      * retried later.
      */
     lockContended?: boolean;
+    /**
+     * Module interface files that this run could neither (re)write nor
+     * remove because another process keeps them from being replaced (on
+     * Windows the IntelliSense engine keeps a module interface file it has
+     * read mapped for the lifetime of its process, permitting other readers
+     * only). The units concerned were not compiled: they are neither
+     * generated nor failed.
+     */
+    outputsInUse: string[];
 }
 
 /** The metadata file name used to track the generation configuration. */
@@ -1745,11 +1754,81 @@ function unitConfigMatches(record: ModuleUnitGenerationRecord, options: ModuleCo
  * sanitizeGenerationMetadata), so a workspace-provided metadata entry can
  * never reach a path outside the module directory.
  */
+/** The outcome of the orphan cleanup. */
+interface OrphanCleanupResult {
+    /** The module interface files that were removed. */
+    removed: string[];
+    /**
+     * The orphaned outputs that could not be removed because another
+     * process keeps them in use (see ModuleFileGenerationResult.outputsInUse),
+     * with their ownership records: the records are kept so that the next
+     * generation removes the files once they are released.
+     */
+    inUse: { sourcePath: string; record: ModuleUnitGenerationRecord }[];
+}
+
+/**
+ * Whether the given error means that another process keeps a file from being
+ * replaced (written, deleted, or renamed over): the sharing violations
+ * Windows reports for a file that is open elsewhere without permitting
+ * writers -- e.g. a file the IntelliSense engine keeps mapped.
+ */
+function isSharingViolation(error: unknown): boolean {
+    const code: string | undefined = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+/**
+ * Whether another process keeps the given file from being replaced,
+ * determined by asking for write access to it (and releasing it at once).
+ */
+async function isFileInUse(filePath: string): Promise<boolean> {
+    let handle: fs.promises.FileHandle | undefined;
+    try {
+        handle = await fs.promises.open(filePath, "r+");
+    } catch (error) {
+        return isSharingViolation(error);
+    }
+    try {
+        await handle.close();
+    } catch {
+        // Nothing to do: the file was not in use.
+    }
+    return false;
+}
+
+/** How long to wait for files to be released after the process holding them was asked to stop. */
+export const moduleFileServerReleaseTimeoutMs: number = 5000;
+
+/**
+ * Waits (bounded) until none of the given files is in use any more -- e.g.
+ * after the process that holds them was asked to stop, which returns before
+ * it has necessarily exited. Returns whether all of them were released.
+ */
+export async function waitForFilesReleased(files: readonly string[], timeoutMs: number): Promise<boolean> {
+    const deadline: number = Date.now() + timeoutMs;
+    do {
+        let anyInUse: boolean = false;
+        for (const file of files) {
+            if (await isFileInUse(file)) {
+                anyInUse = true;
+                break;
+            }
+        }
+        if (!anyInUse) {
+            return true;
+        }
+        await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
+    return false;
+}
+
 async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>, interfaceFilePaths: Set<string>,
-    metadata: ModuleGenerationMetadata | undefined, log: (message: string) => void): Promise<string[]> {
+    metadata: ModuleGenerationMetadata | undefined, log: (message: string) => void): Promise<OrphanCleanupResult> {
     const removed: string[] = [];
+    const inUse: OrphanCleanupResult["inUse"] = [];
     if (!metadata) {
-        return removed;
+        return { removed, inUse };
     }
     for (const [sourcePath, record] of Object.entries(metadata.units)) {
         let orphaned: boolean = false;
@@ -1778,12 +1857,18 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
                 await fs.promises.unlink(filePath);
                 removed.push(filePath);
                 log(`removed orphaned module interface file: ${record.file} (its source no longer exists)`);
-            } catch {
-                // The file may already be gone; nothing to do.
+            } catch (error) {
+                if (isSharingViolation(error)) {
+                    // The file is in use by another process: report it, and
+                    // keep the ownership record for the next generation.
+                    inUse.push({ sourcePath, record });
+                    log(`could not remove the orphaned module interface file: ${record.file} (it is in use by another process)`);
+                }
+                // Otherwise the file may already be gone; nothing to do.
             }
         }
     }
-    return removed;
+    return { removed, inUse };
 }
 
 /**
@@ -1842,7 +1927,7 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     if (lock === undefined) {
         // Another live process is generating into the same directory: skip
         // this run (its outputs serve this workspace too) and retry later.
-        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true };
+        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], outputsInUse: [], lockContended: true };
     }
     try {
         return await runGeneration(options, interfaceFilePaths, targetDir, log, lock);
@@ -1861,7 +1946,7 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
 async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths: string[], targetDir: string,
     log: (message: string) => void, lock: GenerationLock): Promise<ModuleFileGenerationResult> {
 
-    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
+    const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     // Units whose compilation failed in the last generation: they are
     // invalid until they compile successfully, because a failed
@@ -1911,8 +1996,17 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // Remove module interface files whose owning sources were actually
     // removed (outputs of another workspace sharing the directory are
     // preserved).
-    result.removed = await removeOrphanedModuleFiles(
+    const orphanCleanup: OrphanCleanupResult = await removeOrphanedModuleFiles(
         targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, log);
+    result.removed = orphanCleanup.removed;
+    // The orphaned outputs that are in use are reported like the outputs a
+    // compilation could not replace (see outputsInUse); their records are
+    // kept, so that the next generation removes the files once released.
+    const inUseOrphanRecords: Map<string, ModuleUnitGenerationRecord> = new Map<string, ModuleUnitGenerationRecord>();
+    for (const inUseOrphan of orphanCleanup.inUse) {
+        result.outputsInUse.push(path.join(targetDir, inUseOrphan.record.file));
+        inUseOrphanRecords.set(inUseOrphan.sourcePath, inUseOrphan.record);
+    }
 
     // The generation configuration is tracked per unit: a unit whose record
     // was produced with a different configuration (compiler, arguments, or
@@ -2107,6 +2201,25 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     result.skipped.push(interfaceFilePath);
                 }
                 continue;
+            }
+            // The module interface file this unit's compilation would replace
+            // must be replaceable. On Windows the IntelliSense engine keeps a
+            // module interface file it has read mapped for the lifetime of
+            // its process, permitting other readers only: the file can then
+            // be neither overwritten nor renamed over while the language
+            // server runs. The compilation is not attempted in that case --
+            // it would fail on its output file -- and the file is reported
+            // through outputsInUse: the caller regenerates once the files
+            // are released (the extension stops the language server for it).
+            const predictedModuleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
+            if (process.platform === "win32" && predictedModuleFileName !== undefined) {
+                const predictedModuleFile: string = path.join(targetDir, `${predictedModuleFileName}.eifc`);
+                if (fs.existsSync(predictedModuleFile) && await isFileInUse(predictedModuleFile)) {
+                    result.outputsInUse.push(predictedModuleFile);
+                    pending.delete(interfaceFilePath);
+                    log(`cannot replace the module interface file of ${path.basename(interfaceFilePath)}: ${path.basename(predictedModuleFile)} is in use by another process`);
+                    continue;
+                }
             }
             // Verify the lock ownership BEFORE each invocation (in addition
             // to the check after it): a takeover that happened while another
@@ -2567,6 +2680,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     }
     for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
         if (units[sourcePath] !== undefined) {
+            continue;
+        }
+        const inUseOrphan: ModuleUnitGenerationRecord | undefined = inUseOrphanRecords.get(sourcePath);
+        if (inUseOrphan !== undefined) {
+            // An orphaned output that could not be removed because it is in
+            // use: its record is kept, so that the next generation (with the
+            // file released) removes it.
+            units[sourcePath] = inUseOrphan;
             continue;
         }
         // Another workspace's unit: preserve its record when its output and

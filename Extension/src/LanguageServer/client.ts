@@ -58,7 +58,8 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleInterfaceExtensions, moduleInterfaceGlob, planDependencyWatchers, TrackedDependencies } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, planDependencyWatchers, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { changedFileStamps, FileStamp, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -918,6 +919,29 @@ export class DefaultClient implements Client {
     private moduleFileGeneration?: ModuleFileGenerationSettings;
     private moduleFileWatcher?: vscode.FileSystemWatcher;
     private moduleFileRegenerationTimer?: NodeJS.Timeout;
+    /**
+     * The pending regeneration with the language server stopped (see
+     * armModuleFileServerRestart): set when a generation found module
+     * interface files in use, and re-armed by every generation that still
+     * does.
+     */
+    private moduleFileServerRestartTimer?: NodeJS.Timeout;
+    /** The module interface files the last generation found in use (the ones the language server is stopped for). */
+    private moduleFileOutputsInUse: string[] = [];
+    /**
+     * The files that VS Code's watchers cannot report (under
+     * "files.watcherExclude"), with their last stamp: they are polled, since
+     * no watcher event arrives for them (see updateModuleFilePolledInputs).
+     */
+    private moduleFilePolledInputs: Map<string, FileStamp> = new Map<string, FileStamp>();
+    private moduleFilePolledInputsTimer?: NodeJS.Timeout;
+    /** How often the files that no watcher reports are polled for a change. */
+    private static readonly moduleFilePolledInputsIntervalMs: number = 5000;
+    /**
+     * How long no generation may find a module interface file in use before
+     * the language server is stopped for the regeneration.
+     */
+    private static readonly moduleFileServerRestartQuietPeriodMs: number = 10000;
     /** Whether a module file generation of this client is currently in flight. */
     private moduleFileGenerationInFlight: boolean = false;
     /** Whether inputs changed while a generation was in flight (requests one follow-up run). */
@@ -954,6 +978,15 @@ export class DefaultClient implements Client {
      * would schedule another one, for as long as its outputs are rebuilt.
      */
     private readonly moduleFileGeneratorArtifacts: Set<string> = new Set<string>();
+    /**
+     * The "files.watcherExclude" patterns of the workspace folder as last
+     * read by updateModuleFileDependencyWatchers (see WatcherExclusions): VS
+     * Code excludes those paths from every RECURSIVE watcher of the folder,
+     * the workspace module file watcher and the extension's directory
+     * watchers alike, so a file under them is not covered by the workspace
+     * watcher and needs a per-file watcher.
+     */
+    private moduleFileWatcherExclusions: WatcherExclusions = new WatcherExclusions(undefined, undefined, process.platform !== "linux");
     private static moduleFileGenerationChain: Promise<void> = Promise.resolve();
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
@@ -2996,6 +3029,16 @@ export class DefaultClient implements Client {
                         // dropping it for the rest of the session.
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
+                    if (generationResult.outputsInUse.length > 0) {
+                        // Module interface files are in use (Windows): they
+                        // are regenerated with the language server stopped
+                        // once no generation has found any for a while (see
+                        // armModuleFileServerRestart).
+                        this.moduleFileOutputsInUse = generationResult.outputsInUse;
+                        this.armModuleFileServerRestart();
+                    } else {
+                        this.disarmModuleFileServerRestart();
+                    }
                     // Detect an EXTERNALLY completed generation: another
                     // window may have generated the modules while this run
                     // waited for the lock, leaving this run with nothing to
@@ -3051,17 +3094,24 @@ export class DefaultClient implements Client {
         return run;
     }
 
-    private async generateModuleInterfaceFiles(): Promise<ModuleFileGenerationResult> {
+    /**
+     * @param languageServerStopped Whether the language server is stopped for
+     * this generation (see regenerateModuleFilesWithStoppedLanguageServer):
+     * a module interface file that is in use even then is held by another
+     * process, and the dependency watchers are not updated -- this client is
+     * about to be replaced by the recreated one, which creates its own.
+     */
+    private async generateModuleInterfaceFiles(languageServerStopped: boolean = false): Promise<ModuleFileGenerationResult> {
         const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
         if (!generationSettings) {
-            return { generated: [], skipped: [], failed: [], removed: [] };
+            return { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
         }
         if (!this.rootRealPath) {
             // No workspace folder is open (e.g. a single file window): there
             // are no workspace module interface units to generate. This
             // also bounds the discovery scope: an empty root must never be
             // turned into a search of the filesystem root.
-            return { generated: [], skipped: [], failed: [], removed: [] };
+            return { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
         }
         // The standard is read from the CURRENT configuration and default
         // setting on every run, exactly as the change detector
@@ -3087,15 +3137,116 @@ export class DefaultClient implements Client {
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
                 generationSettings.targetDir, (message: string) => out.appendLine(message));
-            // Watch the tracked dependencies of the interface units that the
-            // workspace watcher does not cover, so their changes also
-            // schedule a regeneration.
-            await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
+            if (result.outputsInUse.length > 0) {
+                // Windows: the IntelliSense engine keeps a module interface
+                // file it has read mapped for the lifetime of its process,
+                // so the file cannot be replaced while the language server
+                // runs (see regenerateModuleFilesWithStoppedLanguageServer).
+                const fileNames: string = result.outputsInUse.map((file: string): string => path.basename(file)).join(", ");
+                if (languageServerStopped) {
+                    out.appendLine(`module interface files are in use even with the language server stopped (another process keeps them open): ${fileNames}`);
+                } else {
+                    out.appendLine(`module interface files are in use by the language server: ${fileNames}. They are regenerated with the language server stopped if no further change arrives within ${Math.round(DefaultClient.moduleFileServerRestartQuietPeriodMs / 1000)} seconds.`);
+                }
+            }
+            if (!languageServerStopped) {
+                // Watch the tracked dependencies of the interface units that
+                // the workspace watcher does not cover, so their changes
+                // also schedule a regeneration.
+                await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
+            }
             return result;
         } catch (error) {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
-            return { generated: [], skipped: [], failed: [], removed: [] };
+            return { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
         }
+    }
+
+    /**
+     * Windows: the IntelliSense engine keeps a module interface file it has
+     * read mapped for the lifetime of its process, permitting other readers
+     * only. Such a file can be neither overwritten nor removed while the
+     * language server runs -- closing the importing documents or restarting
+     * their IntelliSense does not release it -- so a module edited after one
+     * of its importers was parsed could never be regenerated. A generation
+     * that finds such files reports them (outputsInUse) instead of failing
+     * on them, and they are regenerated with the language server STOPPED,
+     * which releases every mapping: the server is stopped, the files are
+     * regenerated, and the clients are recreated (the new language server
+     * reads the regenerated files).
+     *
+     * The restart waits for a quiet period: the timer is re-armed by every
+     * generation that still finds files in use, so the language server is
+     * not restarted after each save of an editing session, but once no
+     * generation has found any for a whole period.
+     */
+    private armModuleFileServerRestart(): void {
+        if (this.moduleFileServerRestartTimer !== undefined) {
+            clearTimeout(this.moduleFileServerRestartTimer);
+        }
+        this.moduleFileServerRestartTimer = setTimeout(() => {
+            this.moduleFileServerRestartTimer = undefined;
+            void this.regenerateModuleFilesWithStoppedLanguageServer();
+        }, DefaultClient.moduleFileServerRestartQuietPeriodMs);
+    }
+
+    /** Cancel a pending regeneration with the language server stopped. */
+    private disarmModuleFileServerRestart(): void {
+        if (this.moduleFileServerRestartTimer !== undefined) {
+            clearTimeout(this.moduleFileServerRestartTimer);
+            this.moduleFileServerRestartTimer = undefined;
+        }
+    }
+
+    /**
+     * Regenerate the module interface files that are in use, with the
+     * language server stopped so that they can be replaced (see
+     * armModuleFileServerRestart). Runs on the shared generation chain, like
+     * every generation.
+     */
+    private regenerateModuleFilesWithStoppedLanguageServer(): Promise<void> {
+        const run: Promise<void> = DefaultClient.moduleFileGenerationChain.then(async () => {
+            if (!this.moduleFileGeneration) {
+                // The client was disposed while the restart was pending.
+                return;
+            }
+            const out: Logger = getOutputChannelLogger();
+            out.appendLine("regenerating the module interface files that are in use: stopping the language server to release them");
+            // Requests and notifications issued meanwhile wait for the new
+            // language server instead of failing against the stopped one
+            // (see LanguageClient.ready): the recreated clients start it.
+            languageClient.isStarted = false;
+            await Promise.resolve(DefaultClient.stopLanguageClient()).catch(logAndReturn.undefined);
+            try {
+                // Stopping returns once the exit request was sent: the
+                // process may still be releasing the files.
+                await waitForFilesReleased(this.moduleFileOutputsInUse, moduleFileServerReleaseTimeoutMs);
+                const result: ModuleFileGenerationResult = await this.generateModuleInterfaceFiles(true /* languageServerStopped */);
+                if (result.lockContended === true) {
+                    // Another extension host process owned the target
+                    // directory: retry later (the ordinary generations find
+                    // the files in use again and re-arm the restart).
+                    setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
+                }
+            } finally {
+                // The stopped language server must come back up, whatever
+                // became of the generation. The clients are recreated as
+                // after a crash: with languageClientCrashedNeedsRestart set,
+                // the first recreated client starts a new language server
+                // (which reads the regenerated files) in place of the
+                // stopped one, and this client is disposed by the
+                // recreation. The restart is not counted as a crash.
+                languageClientCrashedNeedsRestart = true;
+                await Promise.resolve(clients.recreateClients()).catch((error: Error) => {
+                    // Without a new language server, the requests waiting for
+                    // it must not wait forever.
+                    languageClient.isStarted = true;
+                    logAndReturn.undefined(error);
+                });
+            }
+        });
+        DefaultClient.moduleFileGenerationChain = run.then(() => undefined, () => undefined);
+        return run;
     }
 
     /**
@@ -3159,11 +3310,34 @@ export class DefaultClient implements Client {
             return;
         }
         const wanted: Set<string> = new Set<string>();
+        // VS Code excludes the "files.watcherExclude" paths of the workspace
+        // folder from every RECURSIVE watcher (see WatcherExclusions): the
+        // workspace module file watcher does not report the dependencies --
+        // and not even the module interface units -- under them. They get
+        // per-file watchers, and they are polled (see
+        // updateModuleFilePolledInputs): a watcher on such a path is not
+        // reported either on every VS Code version.
+        const polledInputs: Set<string> = new Set<string>();
+        this.moduleFileWatcherExclusions = new WatcherExclusions(
+            vscode.workspace.getConfiguration('files', this.rootFolder?.uri).get<{ [pattern: string]: boolean }>('watcherExclude'),
+            this.rootFolder?.uri.fsPath,
+            process.platform !== "linux");
         for (const dependency of dependencies) {
-            if (!this.isModuleDependencyCoveredByWorkspaceWatcher(dependency)) {
+            const watcherExcluded: boolean = this.isWatcherExcluded(dependency);
+            if (watcherExcluded) {
+                polledInputs.add(dependency);
+            }
+            if (!this.isModuleDependencyCoveredByWorkspaceWatcher(dependency, watcherExcluded)) {
                 wanted.add(dependency);
             }
         }
+        for (const interfaceFile of interfaceFiles) {
+            if (this.isWatcherExcluded(interfaceFile)) {
+                wanted.add(interfaceFile);
+                polledInputs.add(interfaceFile);
+            }
+        }
+        this.updateModuleFilePolledInputs(polledInputs);
         if (dependencyScanFailed) {
             // Keep the per-file watchers created by earlier, successful
             // scans (their paths may no longer be derivable).
@@ -3181,6 +3355,11 @@ export class DefaultClient implements Client {
             // individually, so the directories searched for includes are
             // watched (recursively) -- editing a header there must schedule
             // a regeneration, not only recompile at the next scheduled run.
+            // (These recursive watchers are themselves subject to the
+            // "files.watcherExclude" patterns, and the header behind a macro
+            // include is not known in advance: a change to one under an
+            // excluded path is picked up by the next scheduled generation
+            // rather than triggering one.)
             for (const directory of searchedDirectories) {
                 wanted.add(directory);
             }
@@ -3309,13 +3488,93 @@ export class DefaultClient implements Client {
      * native path semantics (path.relative compares case-insensitively on
      * Windows and case-sensitively on Linux, matching the filesystem).
      */
-    private isModuleDependencyCoveredByWorkspaceWatcher(dependencyPath: string): boolean {
+    private isModuleDependencyCoveredByWorkspaceWatcher(dependencyPath: string, watcherExcluded: boolean): boolean {
         const watchedExtensions: string[] = [...moduleInterfaceExtensions, ...headerFileExtensions];
         const extension: string = path.extname(dependencyPath);
         if (!watchedExtensions.some((watchedExtension: string) => watchedExtension === extension)) {
             return false;
         }
-        return this.isPathInWorkspace(dependencyPath);
+        // VS Code excludes "files.watcherExclude" paths from its recursive
+        // watchers: such a file raises no event in the workspace watcher.
+        return this.isPathInWorkspace(dependencyPath) && !watcherExcluded;
+    }
+
+    /**
+     * Whether VS Code excludes the given file from the RECURSIVE watchers of
+     * the workspace folder (see WatcherExclusions). The patterns are matched
+     * against the path an event is reported with -- the workspace folder's
+     * spelling of the path, which differs from the real path this client
+     * discovers its files through when the folder is a symbolic link -- and,
+     * for a symbolic link itself, against the real path.
+     */
+    private isWatcherExcluded(filePath: string): boolean {
+        const spellings: string[] = [filePath];
+        const rootRealPath: string | undefined = this.rootRealPath;
+        const rootFolderPath: string | undefined = this.rootFolder?.uri.fsPath;
+        if (rootRealPath && rootFolderPath) {
+            const relativePath: string = path.relative(rootRealPath, filePath);
+            if (relativePath !== "" && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath)) {
+                spellings.push(path.join(rootFolderPath, relativePath));
+            }
+        }
+        try {
+            spellings.push(fs.realpathSync(filePath));
+        } catch {
+            // The file does not exist (yet): its real path is not known.
+        }
+        return spellings.some((spelling: string): boolean => this.moduleFileWatcherExclusions.excludes(spelling));
+    }
+
+    /**
+     * Track the files that no watcher reports -- the ones under a
+     * "files.watcherExclude" pattern. VS Code raises no event for them: the
+     * exclusions apply to every recursive watcher, and a per-file watcher on
+     * such a path does not report the file either (verified with VS Code
+     * 1.131, for every watcher shape). They are polled for a change instead.
+     * The per-file watchers are kept as well: on a VS Code version that does
+     * report the file, the regeneration starts without waiting for the poll.
+     *
+     * Called after each generation with the current set. The snapshot is
+     * refreshed silently then -- the generation has just consumed the
+     * current state of these files -- and only the poll schedules a
+     * regeneration.
+     */
+    private updateModuleFilePolledInputs(polledInputs: ReadonlySet<string>): void {
+        this.moduleFilePolledInputs = this.snapshotFileStamps(polledInputs);
+        if (this.moduleFilePolledInputs.size === 0) {
+            this.stopPollingModuleFilePolledInputs();
+        } else if (this.moduleFilePolledInputsTimer === undefined) {
+            this.moduleFilePolledInputsTimer = setInterval(
+                () => this.pollModuleFilePolledInputs(), DefaultClient.moduleFilePolledInputsIntervalMs);
+        }
+    }
+
+    private pollModuleFilePolledInputs(): void {
+        const snapshot: Map<string, FileStamp> = this.snapshotFileStamps(this.moduleFilePolledInputs.keys());
+        const changed: string[] = changedFileStamps(this.moduleFilePolledInputs, snapshot);
+        this.moduleFilePolledInputs = snapshot;
+        if (changed.length > 0) {
+            getOutputChannelLogger().appendLine(`a file that no watcher reports changed: ${changed.map((filePath: string): string => path.basename(filePath)).join(", ")}`);
+            this.scheduleModuleFileRegeneration();
+        }
+    }
+
+    private snapshotFileStamps(filePaths: Iterable<string>): Map<string, FileStamp> {
+        const snapshot: Map<string, FileStamp> = new Map<string, FileStamp>();
+        for (const filePath of filePaths) {
+            const stamp: FileStamp | undefined = statFileStamp(filePath);
+            if (stamp !== undefined) {
+                snapshot.set(filePath, stamp);
+            }
+        }
+        return snapshot;
+    }
+
+    private stopPollingModuleFilePolledInputs(): void {
+        if (this.moduleFilePolledInputsTimer !== undefined) {
+            clearInterval(this.moduleFilePolledInputsTimer);
+            this.moduleFilePolledInputsTimer = undefined;
+        }
     }
 
     /**
@@ -4961,6 +5220,9 @@ export class DefaultClient implements Client {
             clearTimeout(this.moduleFileRegenerationTimer);
             this.moduleFileRegenerationTimer = undefined;
         }
+        this.disarmModuleFileServerRestart();
+        this.stopPollingModuleFilePolledInputs();
+        this.moduleFilePolledInputs.clear();
         this.moduleFileWatcher?.dispose();
         this.moduleFileWatcher = undefined;
         this.moduleFileGeneration = undefined;
