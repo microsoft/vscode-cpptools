@@ -1021,6 +1021,34 @@ export class DefaultClient implements Client {
      */
     private moduleFileWatcherExclusions: WatcherExclusions = new WatcherExclusions(undefined, undefined, process.platform !== "linux");
     private static moduleFileGenerationChain: Promise<void> = Promise.resolve();
+    /**
+     * Whether a regeneration was requested since the last generation began
+     * (by a watcher or poll event, a settings change, ...). The generation
+     * that begins consumes every request made before it; a request made
+     * while it runs, or after it, leaves this set.
+     */
+    private static moduleFileRegenerationPending: boolean = false;
+    /**
+     * Whether the last generation ran with the language server stopped (see
+     * regenerateModuleFilesWithStoppedLanguageServer) and got through: the
+     * client recreated after it takes its result as its own last generation.
+     * Its startup generation then does not rebuild the units that are stale
+     * on the first check of every run (those with unknowable dependencies):
+     * the new language server may have mapped such a unit's fresh output
+     * already, and the rebuild would find the output in use and request
+     * another stop -- and so on, without any further edit (see init).
+     */
+    private static moduleFileGeneratedWithStoppedServer: boolean = false;
+    /**
+     * Whether this client's next generation may take the inputs of the units
+     * with unknowable dependencies as unchanged since the generation with
+     * the language server stopped that precedes it (see
+     * moduleFileGeneratedWithStoppedServer): set when the client is
+     * recreated and nothing has been requested since that generation began;
+     * cleared by the generation that begins, and by every regeneration
+     * requested before it -- a request is a change.
+     */
+    private moduleFileInputsUnchangedSinceStoppedGeneration: boolean = false;
 
     public lastCustomBrowseConfiguration: PersistentFolderState<WorkspaceBrowseConfiguration | undefined> | undefined;
     public lastCustomBrowseConfigurationProviderId: PersistentFolderState<string | undefined> | undefined;
@@ -1487,6 +1515,12 @@ export class DefaultClient implements Client {
     }
 
     private async init(rootUri: vscode.Uri | undefined, isFirstClient: boolean) {
+        // Taken before the first await, so that it is the first client to
+        // be initialized that decides by it (see
+        // moduleFileGeneratedWithStoppedServer): whether this client was
+        // recreated after a generation with the language server stopped.
+        const afterGenerationWithStoppedServer: boolean = DefaultClient.moduleFileGeneratedWithStoppedServer && this.moduleFileGeneration !== undefined;
+        DefaultClient.moduleFileGeneratedWithStoppedServer = false;
         ui = getUI();
         ui.bind(this);
         if ((await firstClientStarted).wasShutdown) {
@@ -1512,7 +1546,27 @@ export class DefaultClient implements Client {
             // re-schedules the generation (see
             // checkModuleFileGenerationStandard).
             if (this.moduleFileGeneration) {
+                // This client may have been recreated after a generation
+                // with the language server stopped (see
+                // regenerateModuleFilesWithStoppedLanguageServer) that got
+                // through, and nothing may have been requested since that
+                // generation began: then everything is up to date, and the
+                // startup generation must not rebuild the units that are
+                // stale on the first check of every run (those with
+                // unknowable dependencies) -- the new language server may
+                // have mapped such a unit's fresh output already, and the
+                // rebuild would find the output in use and request another
+                // stop, without any further edit. The startup generation
+                // takes their inputs as unchanged then (see
+                // moduleFileInputsUnchangedSinceStoppedGeneration); any
+                // request made before it begins is a change and cancels
+                // that. (Whether the request of the startup generation
+                // itself was made is told apart by taking the state before
+                // scheduling it.)
+                const inputsUnchangedSinceStoppedGeneration: boolean =
+                    afterGenerationWithStoppedServer && !DefaultClient.moduleFileRegenerationPending;
                 this.scheduleModuleFileRegeneration();
+                this.moduleFileInputsUnchangedSinceStoppedGeneration = inputsUnchangedSinceStoppedGeneration;
             }
 
             // Ideally this would be set earlier, but the task provider expects it to also mean that `this.innerConfiguration` is set.
@@ -3047,6 +3101,11 @@ export class DefaultClient implements Client {
         if (!this.moduleFileGeneration) {
             return;
         }
+        DefaultClient.moduleFileRegenerationPending = true;
+        // A request is a change: the next generation cannot take the inputs
+        // as unchanged since the generation with the stopped server (see
+        // moduleFileInputsUnchangedSinceStoppedGeneration).
+        this.moduleFileInputsUnchangedSinceStoppedGeneration = false;
         if (this.moduleFileRegenerationTimer) {
             clearTimeout(this.moduleFileRegenerationTimer);
         }
@@ -3172,6 +3231,13 @@ export class DefaultClient implements Client {
         const effectiveStandard: string | undefined = this.getEffectiveCppStandard();
         this.moduleFileGenerationStandard = effectiveStandard;
         this.moduleFileGenerationStarted = true;
+        // This run consumes every regeneration requested so far.
+        DefaultClient.moduleFileRegenerationPending = false;
+        // ...and it is the one run that may take the inputs of the units
+        // with unknowable dependencies as unchanged since the generation
+        // with the stopped language server (see init).
+        const inputsUnchangedSinceStoppedGeneration: boolean = this.moduleFileInputsUnchangedSinceStoppedGeneration && !languageServerStopped;
+        this.moduleFileInputsUnchangedSinceStoppedGeneration = false;
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
@@ -3194,8 +3260,12 @@ export class DefaultClient implements Client {
             const stampsBeforeCompilation: ReadonlyMap<string, FileStamp | undefined> | undefined = languageServerStopped ? undefined
                 : await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
             const result: ModuleFileGenerationResult = await generateModuleFiles(
-                { ...generationSettings, cppStandard: effectiveStandard }, interfaceFiles,
-                generationSettings.targetDir, (message: string) => out.appendLine(message));
+                {
+                    ...generationSettings,
+                    cppStandard: effectiveStandard,
+                    assumeUnknownDependenciesUnchanged: inputsUnchangedSinceStoppedGeneration
+                },
+                interfaceFiles, generationSettings.targetDir, (message: string) => out.appendLine(message));
             if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
                 // Windows: the IntelliSense engine keeps a module interface
                 // file it has read mapped for the lifetime of its process,
@@ -3357,11 +3427,22 @@ export class DefaultClient implements Client {
                     // generation that finds nothing in use resets it.
                     DefaultClient.moduleFileFutileOutputStops = result.outputsInUse.length > 0 ? DefaultClient.moduleFileFutileOutputStops + 1 : 0;
                 }
+                // Whether the recreated client's startup generation may take
+                // the inputs as unchanged since this one (see init): so when
+                // this generation got through and nothing has been requested
+                // since it began -- then everything is up to date, and the
+                // startup generation must not rebuild the units that are
+                // stale on the first check of every run, for the new
+                // language server to find their outputs in use.
+                DefaultClient.moduleFileGeneratedWithStoppedServer = result.lockContended !== true;
                 if (result.lockContended === true) {
                     // Another extension host process owned the target
-                    // directory: retry later (the ordinary generations find
-                    // the files in use again and re-arm the restart).
-                    setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
+                    // directory: nothing was regenerated. The recreated
+                    // client's startup generation retries right away -- a
+                    // timer of this client's would never fire, since this
+                    // client is about to be disposed -- and finds the files
+                    // in use again, which re-arms the restart.
+                    DefaultClient.moduleFileRegenerationPending = true;
                 }
             } finally {
                 // The stopped language server must come back up, whatever
@@ -3376,6 +3457,8 @@ export class DefaultClient implements Client {
                     // Without a new language server, the requests waiting for
                     // it must not wait forever.
                     languageClient.isStarted = true;
+                    // No recreated client will take this generation as its own.
+                    DefaultClient.moduleFileGeneratedWithStoppedServer = false;
                     logAndReturn.undefined(error);
                 });
             }

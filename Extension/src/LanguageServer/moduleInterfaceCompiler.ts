@@ -1558,6 +1558,20 @@ export interface ModuleCompilerOptions {
     extraArgs: string[];
     /** The workspace C++ standard ("c++20", "gnu++23", ...). */
     cppStandard: string | undefined;
+    /**
+     * Whether this run may take the inputs of the units with UNKNOWABLE
+     * dependencies (a macro include, an #include_next, a depth-limited
+     * scan) as unchanged since the last successful generation. Such a unit
+     * is otherwise stale on the first check of every run, the scan being
+     * unable to tell what it includes. The caller sets this for the first
+     * run of a client that was recreated after a generation with the
+     * language server stopped got through, when nothing has been requested
+     * since that generation began: the units are current, and rebuilding
+     * them would only find their outputs in use (see
+     * DefaultClient.moduleFileInputsUnchangedSinceStoppedGeneration). Not
+     * part of a unit's recorded configuration.
+     */
+    assumeUnknownDependenciesUnchanged?: boolean;
 }
 
 export interface ModuleFileGenerationResult {
@@ -2053,6 +2067,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // ModuleFileGenerationResult.outputsInUse).
     const result: ModuleFileGenerationResult = { generated: [], skipped: [], failed: [], removed: [] };
     const outputsInUse: string[] = [];
+    // Units whose compilation this run did not attempt because their module
+    // interface file is in use (see outputsInUse): neither compiled nor
+    // failed, they keep the record of their last successful generation --
+    // with the configuration that output was built in (see the metadata
+    // written at the end of the run).
+    const deferredUnits: Set<string> = new Set<string>();
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     // Units whose compilation failed in the last generation: they are
     // invalid until they compile successfully, because a failed
@@ -2291,7 +2311,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // staleness check examines the file this unit actually
                     // produces.
                     moduleFileName: moduleFileNames.get(interfaceFilePath),
-                    unresolvedDependenciesAreStale: !everCompiledThisRun,
+                    // unresolvedDependenciesAreStale: !everCompiledThisRun,
+                    // A run that may take the inputs of the units with
+                    // unknowable dependencies as unchanged (see
+                    // ModuleCompilerOptions.assumeUnknownDependenciesUnchanged)
+                    // does not apply the conservative staleness either.
+                    unresolvedDependenciesAreStale: !everCompiledThisRun && options.assumeUnknownDependenciesUnchanged !== true,
                     // The resolved-identity, content, unresolved-set, and
                     // output-identity checks compare against the state of
                     // the last SUCCESSFUL compilation: the ones this run's
@@ -2310,6 +2335,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 if (!everCompiled.has(interfaceFilePath)) {
                     result.skipped.push(interfaceFilePath);
                 }
+                // The unit is up to date, so the module interface file its
+                // name predicts is the one it resolves to: register it like
+                // a compiled unit's output (see resolvedModuleFileNames). A
+                // later, conditionally ambiguous unit may compile to the
+                // same file: its owner must be found then -- for its
+                // regeneration when the duplicate overwrites its output, and
+                // for the cleanup when the duplicate's compilation fails
+                // after overwriting it. Unregistered, a skipped owner's file
+                // could be deleted by that cleanup without the owner being
+                // regenerated, since a pass without a successful compilation
+                // is the last one.
+                resolvedModuleFileNames.set(interfaceFilePath, `${moduleFileNames.get(interfaceFilePath)}.eifc`);
                 continue;
             }
             // The module interface file this unit's compilation would replace
@@ -2326,6 +2363,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 const predictedModuleFile: string = path.join(targetDir, `${predictedModuleFileName}.eifc`);
                 if (fs.existsSync(predictedModuleFile) && await isFileInUse(predictedModuleFile)) {
                     outputsInUse.push(predictedModuleFile);
+                    deferredUnits.add(interfaceFilePath);
                     pending.delete(interfaceFilePath);
                     log(`cannot replace the module interface file of ${path.basename(interfaceFilePath)}: ${path.basename(predictedModuleFile)} is in use by another process`);
                     continue;
@@ -2744,17 +2782,26 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // dependency identities of its last successful compilation (this
     // run's snapshot, or the previous record when it was skipped -- the
     // identity check matched, so they are equivalent). A unit whose
-    // rebuild FAILED retains its last successful record while its output
-    // still exists (the output may predate this run): the failedSources
-    // list drives the retry, and the retained record keeps the obsolete
-    // output owned, so orphan cleanup removes it when its source is
-    // deleted. Units of other workspaces sharing the directory keep their
-    // own records.
+    // rebuild FAILED, or whose compilation was DEFERRED because its module
+    // interface file is in use, retains its last successful record while
+    // its output still exists (the output may predate this run): the
+    // failedSources list drives the retry of the failed one, the in-use
+    // report that of the deferred one, and the retained record keeps the
+    // obsolete output owned, so orphan cleanup removes it when its source
+    // is deleted. The deferred unit's record keeps the configuration its
+    // output was actually built in: written with the current configuration
+    // although nothing was compiled, it would pass the configuration-based
+    // staleness check of the generation that regenerates it (with the
+    // language server stopped), and only the compiler arguments or the
+    // C++ standard having changed, that generation would consider the
+    // output fresh and skip the rebuild. Units of other workspaces sharing
+    // the directory keep their own records.
     const units: Record<string, ModuleUnitGenerationRecord> = {};
     for (const interfaceFilePath of interfaceFilePaths) {
         const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
         const failed: boolean = result.failed.some(failure => failure.file === interfaceFilePath);
-        if (moduleFileName && !failed) {
+        const deferred: boolean = deferredUnits.has(interfaceFilePath);
+        if (moduleFileName && !failed && !deferred) {
             // The identity of the output this run produced (stat'ed now,
             // while the lock is held): a mismatch on the next run's check
             // means a different generator rewrote the file. Units skipped as
@@ -2777,11 +2824,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ?? metadata?.units?.[interfaceFilePath]?.unresolvedIncludes,
                 outputIdentity
             };
-        } else if (failed) {
-            // A failed rebuild: retain the last successful record while its
-            // output still exists, so the obsolete module interface file
-            // remains owned (and is removed by orphan cleanup when its
-            // source goes away).
+        } else if (failed || deferred) {
+            // A failed rebuild, or one deferred because the output is in
+            // use: retain the last successful record while its output still
+            // exists, so the obsolete module interface file remains owned
+            // (and is removed by orphan cleanup when its source goes away).
+            // A unit without a record (nothing of its own was generated
+            // yet) keeps none.
             const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
             if (previousRecord !== undefined && fs.existsSync(path.join(targetDir, previousRecord.file))) {
                 units[interfaceFilePath] = previousRecord;

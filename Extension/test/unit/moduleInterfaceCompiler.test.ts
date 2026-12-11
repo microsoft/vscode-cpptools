@@ -1434,6 +1434,93 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(fs.existsSync(moduleFile), false);
     });
 
+    windowsOnlyIt('keeps the record of the last successful generation for a unit whose compilation is deferred because its output is in use', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        const builtWith: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: ["-DBUILT_WITH=1"], cppStandard: "c++20" };
+        // Only the configuration changes (the compiler arguments and the
+        // C++ standard): the source stays as it is.
+        const changedTo: ModuleCompilerOptions = { ...builtWith, extraArgs: ["-DBUILT_WITH=2"], cppStandard: "c++23" };
+        fs.writeFileSync(source, "export module math;\n");
+        strictEqual((await generateModuleFiles(builtWith, [source], dir, () => {})).generated.length, 1);
+
+        const releaseFile: string = path.join(dir, "release");
+        const holder: child_process.ChildProcess = child_process.spawn("powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command",
+                `$f = [System.IO.File]::Open('${moduleFile}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+                `while (-not (Test-Path -LiteralPath '${releaseFile}')) { Start-Sleep -Milliseconds 100 }; $f.Close()`],
+            { stdio: ["ignore", "pipe", "inherit"] });
+        const holderExited: Promise<void> = new Promise<void>((resolve: () => void) => holder.on("exit", () => resolve()));
+        try {
+            await new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+                let announced: boolean = false;
+                holder.stdout?.setEncoding("utf8");
+                holder.stdout?.on("data", (data: string) => {
+                    if (!announced && data.includes("held")) {
+                        announced = true;
+                        resolve();
+                    }
+                });
+                holder.on("error", reject);
+                holder.on("exit", (code: number | null) => reject(new Error(`the holder exited before it held the file (${code})`)));
+            });
+
+            // The configuration changed, so the unit must be rebuilt -- but
+            // its output is in use, and the compilation is deferred.
+            const deferred: ModuleFileGenerationResult = await generateModuleFiles(changedTo, [source], dir, () => {});
+            deepStrictEqual(deferred.outputsInUse, [moduleFile]);
+            strictEqual(deferred.generated.length + deferred.failed.length, 0, "the compilation must not be attempted");
+            // The output was built with the previous configuration, and the
+            // record says so: were it stamped with the new one, the
+            // generation that regenerates the unit (with the language
+            // server stopped) would take the output for fresh.
+            const record: { extraArgs: string[]; cppStandard: string | undefined } =
+                JSON.parse(fs.readFileSync(metadataFile, "utf8")).units[source];
+            deepStrictEqual(record.extraArgs, ["-DBUILT_WITH=1"]);
+            strictEqual(record.cppStandard, "c++20");
+        } finally {
+            fs.writeFileSync(releaseFile, "");
+            await holderExited;
+        }
+
+        // The output can be replaced again: the unit is rebuilt with the
+        // changed configuration.
+        const regenerated: ModuleFileGenerationResult = await generateModuleFiles(changedTo, [source], dir, () => {});
+        deepStrictEqual(regenerated.generated, [source]);
+        const record: { extraArgs: string[]; cppStandard: string | undefined } =
+            JSON.parse(fs.readFileSync(metadataFile, "utf8")).units[source];
+        deepStrictEqual(record.extraArgs, ["-DBUILT_WITH=2"]);
+        strictEqual(record.cppStandard, "c++23");
+    });
+
+    it('takes the inputs of a unit with unknowable dependencies as unchanged when the run may', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        // A macro include: the scan cannot tell what the unit includes, so
+        // the unit is stale on the first check of every run.
+        const sourceText: (suffix: string) => string = (suffix: string): string =>
+            `module;\n#define PROBE_HEADER "probe.h"\n#include PROBE_HEADER\n\nexport module math;\n${suffix}`;
+        fs.writeFileSync(source, sourceText(""));
+        const options: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined };
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1);
+        const assumeUnchanged: ModuleCompilerOptions = { ...options, assumeUnknownDependenciesUnchanged: true };
+        // An ordinary run rebuilds the unit; a run that may take the
+        // inputs as unchanged (the first of a client recreated after a
+        // generation with the language server stopped, when nothing has
+        // been requested since) finds it up to date.
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1, "rebuilt by an ordinary run");
+        const current: ModuleFileGenerationResult = await generateModuleFiles(assumeUnchanged, [source], dir, () => {});
+        deepStrictEqual(current.generated, []);
+        deepStrictEqual(current.skipped, [source]);
+        // A change is still detected: the unit's source is newer than its
+        // output.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(source, sourceText("export int add(int a, int b);\n"));
+        strictEqual((await generateModuleFiles(assumeUnchanged, [source], dir, () => {})).generated.length, 1, "rebuilt after its source changed");
+    });
+
     /**
      * A compiler that rewrites the output with DIFFERENT, same-sized content
      * (toggling every byte) and then restores the pre-invocation mtime: only
@@ -1625,6 +1712,30 @@ describe('module file generation configuration invalidation', () => {
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
             [certain, ambiguous], dir, () => {});
+        strictEqual(result.failed.length, 1);
+        strictEqual(result.failed[0].file, ambiguous);
+        strictEqual(result.generated.length, 1);
+        strictEqual(result.generated[0], certain);
+        strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "b.cppm");
+    });
+
+    it('regenerates an up-to-date owner\'s output when a resolved duplicate fails after overwriting it', async () => {
+        const dir: string = makeTempDir();
+        const certain: string = path.join(dir, "b.cppm");
+        const ambiguous: string = path.join(dir, "a.cppm");
+        fs.writeFileSync(certain, "export module dup;\n");
+        fs.writeFileSync(ambiguous, "#ifdef USE_OTHER\nexport module other;\n#else\nexport module dup;\n#endif\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeDeclarationCompiler(dir, ["a.cppm"]), extraArgs: [], cppStandard: undefined };
+        // The first declaration is generated alone, and is up to date.
+        const result1: ModuleFileGenerationResult = await generateModuleFiles(options, [certain], dir, () => {});
+        strictEqual(result1.generated.length, 1);
+        // The duplicate appears. Its compilation overwrites the up-to-date
+        // owner's output and then FAILS: the partial output is removed, and
+        // the owner -- skipped by this run, so not registered as compiled --
+        // must still be found as the owner of the file and regenerated.
+        // Otherwise the pass would be the last one (nothing compiled
+        // successfully), leaving the owner's valid output deleted.
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [certain, ambiguous], dir, () => {});
         strictEqual(result.failed.length, 1);
         strictEqual(result.failed[0].file, ambiguous);
         strictEqual(result.generated.length, 1);

@@ -63,6 +63,21 @@ describe('WatcherExclusions', () => {
         ok(!exclusions.excludes(path.join(workspace, "elsewhere", "x.h")));
     });
 
+    it('excludes what lies below a directory the pattern names', () => {
+        // Like an exclude of VS Code's watcher, which supports a folder
+        // named by a path as well as by a glob: the folder is excluded with
+        // its contents.
+        const elsewhere: string = path.join(path.parse(workspace).dir, "elsewhere");
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "build": true, [elsewhere]: true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "build", "config.h")));
+        ok(exclusions.excludes(path.join(workspace, "build", "generated", "deep", "config.h")));
+        // A name the pattern merely starts with is another directory.
+        ok(!exclusions.excludes(path.join(workspace, "build-tools", "config.h")));
+        ok(exclusions.excludes(path.join(elsewhere, "config.h")));
+        ok(exclusions.excludes(path.join(elsewhere, "nested", "config.h")));
+        ok(!exclusions.excludes(path.join(`${elsewhere}-2`, "config.h")));
+    });
+
     it('expands brace alternatives', () => {
         const exclusions: WatcherExclusions = new WatcherExclusions({ "**/{build,out}/**": true }, workspace, ignoreCase);
         ok(exclusions.excludes(path.join(workspace, "build", "x.h")));

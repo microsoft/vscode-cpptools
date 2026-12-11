@@ -447,6 +447,57 @@ async function awaitModuleFileRegeneration(moduleFile: string, mtimeBefore: numb
     await awaitGenerationIdle(context);
 }
 
+/** Observes the language server restarts of this extension host (see startLanguageServerMonitor). */
+interface LanguageServerMonitor {
+    /** The process ids of the language servers seen so far. */
+    serverPids: Set<string>;
+    /** Waits until the given number of language server processes was seen. */
+    awaitServerPids(count: number, context: string): Promise<void>;
+    /** Stops the monitor. */
+    stop(): void;
+}
+
+/**
+ * Observes language server restarts: every restart starts a new server
+ * process. The restarts are seen through the "cpptools.exe" server
+ * processes that are children of this extension host (a readiness
+ * notification is not restart-specific -- the IntelliSense refresh after a
+ * generation re-parses the open documents too): a monitor lists their
+ * process ids as they come and go. Windows only, like the server's name.
+ */
+function startLanguageServerMonitor(): LanguageServerMonitor {
+    const serverPids: Set<string> = new Set<string>();
+    const monitor: child_process.ChildProcess = child_process.spawn("powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command",
+            `$parent = ${process.pid}; ` +
+            `while ($true) { Get-CimInstance Win32_Process -Filter "Name = 'cpptools.exe'" | ` +
+            `Where-Object { $_.ParentProcessId -eq $parent } | ForEach-Object { [Console]::Out.WriteLine($_.ProcessId) }; ` +
+            `Start-Sleep -Milliseconds 300 }`],
+        { stdio: ["ignore", "pipe", "ignore"] });
+    monitor.stdout?.setEncoding("utf8");
+    monitor.stdout?.on("data", (data: string) => {
+        for (const pid of data.split(/\s+/)) {
+            if (pid !== "") {
+                serverPids.add(pid);
+            }
+        }
+    });
+    return {
+        serverPids,
+        // Waits until the given number of language server processes was seen.
+        awaitServerPids: async (count: number, context: string): Promise<void> => {
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && serverPids.size < count) {
+                await testHelpers.delay(250);
+            }
+            assert.ok(serverPids.size >= count, `expected ${count} language server process(es) ${context}; saw: ${[...serverPids].join(", ")}`);
+        },
+        stop: (): void => {
+            monitor.kill();
+        }
+    };
+}
+
 /* **************************************************************************** */
 
 // This suite runs first, before any other suite has opened a file: the module
@@ -1392,36 +1443,8 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             vscode.workspace.textDocuments.some((open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp")),
             "expected main.cpp to be open from the previous tests");
 
-        // Every language server restart starts a new server process. The
-        // restarts are observed through the "cpptools.exe" server processes
-        // that are children of this extension host (a readiness notification
-        // is not restart-specific -- the IntelliSense refresh after a
-        // generation re-parses the open documents too): a monitor lists
-        // their process ids.
-        const serverPids: Set<string> = new Set<string>();
-        const monitor: child_process.ChildProcess = child_process.spawn("powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-Command",
-                `$parent = ${process.pid}; ` +
-                `while ($true) { Get-CimInstance Win32_Process -Filter "Name = 'cpptools.exe'" | ` +
-                `Where-Object { $_.ParentProcessId -eq $parent } | ForEach-Object { [Console]::Out.WriteLine($_.ProcessId) }; ` +
-                `Start-Sleep -Milliseconds 300 }`],
-            { stdio: ["ignore", "pipe", "ignore"] });
-        monitor.stdout?.setEncoding("utf8");
-        monitor.stdout?.on("data", (data: string) => {
-            for (const pid of data.split(/\s+/)) {
-                if (pid !== "") {
-                    serverPids.add(pid);
-                }
-            }
-        });
-        // Waits until the given number of language server processes was seen.
-        const awaitServerPids: (count: number, context: string) => Promise<void> = async (count: number, context: string): Promise<void> => {
-            const deadline: number = Date.now() + testHelpers.defaultTimeout;
-            while (Date.now() < deadline && serverPids.size < count) {
-                await testHelpers.delay(250);
-            }
-            assert.ok(serverPids.size >= count, `expected ${count} language server process(es) ${context}; saw: ${[...serverPids].join(", ")}`);
-        };
+        const monitor: ReturnType<typeof startLanguageServerMonitor> = startLanguageServerMonitor();
+        const { serverPids, awaitServerPids } = monitor;
 
         // The other process: it holds the file until the release file exists.
         const releaseFile: string = path.join(workspacePath(), "build", "release-output-holder");
@@ -1472,7 +1495,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         } finally {
             // Release the other process, and let the regeneration that the
             // restore triggers finish before the next test.
-            monitor.kill();
+            monitor.stop();
             await util.writeFileText(releaseFile, "");
             await holderExited;
             await util.deleteFile(releaseFile);
@@ -1480,6 +1503,117 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await util.writeFileText(mathSource, originalSource);
             await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the external-lock test were restored");
+        }
+    });
+
+    windowsOnlyIt("does not rebuild a module with unknowable dependencies again after the regeneration with the language server stopped", async function(): Promise<void> {
+        // A unit with UNKNOWABLE dependencies (a macro include) is stale on
+        // the first check of every generation: whatever triggers a
+        // generation rebuilds it. main.cpp, still open from the previous
+        // tests, imports math, so the IntelliSense engine maps each new
+        // math.eifc: rebuilding the module needs the language server
+        // stopped, and the clients are recreated afterwards. The recreated
+        // client used to run its startup generation like after a language
+        // server crash, and that generation rebuilt the unit once more
+        // although nothing had changed. When the new language server had
+        // read the fresh output already, the rebuild found it in use and
+        // requested another stop: an endless cycle of language server
+        // restarts without any further edit; otherwise it was a redundant
+        // rebuild. The recreated client now takes the result of the
+        // generation with the stopped server as its own.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const probeHeader: string = path.join(workspacePath(), "math_generation_probe.inc");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const fixturesDir: string = moduleFilesDir();
+        const counterFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-unknowable-dependencies-count.txt");
+        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const invocationCount: () => number = (): number => {
+            try {
+                return fs.readFileSync(counterFile, "utf8").split(/\r?\n/).filter((line: string): boolean => line.trim() !== "").length;
+            } catch {
+                return 0;
+            }
+        };
+        const originalSource: string = await util.readFileText(mathSource);
+        const originalScript: string = await util.readFileText(compilerScript);
+        assert.ok(
+            vscode.workspace.textDocuments.some((open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp")),
+            "expected main.cpp to be open from the previous tests");
+        const monitor: ReturnType<typeof startLanguageServerMonitor> = startLanguageServerMonitor();
+        const { serverPids, awaitServerPids } = monitor;
+        try {
+            // The fake compiler, counting its invocations.
+            if (process.platform === 'win32') {
+                await util.writeFileText(compilerScript,
+                    `@echo off\r\necho invoked>>"${counterFile}"\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\n`);
+            } else {
+                await util.writeFileText(compilerScript,
+                    `#!/bin/sh\necho invoked>>"${counterFile}"\ncp "${fixturesDir}"/*.eifc "$PWD/"\ntouch "$PWD"/*.eifc\n`);
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.writeFileText(counterFile, "");
+            await awaitServerPids(1, "before the test");
+            // The unit gains a macro-included header. Whether rebuilding it
+            // needs the language server stopped or not: afterwards the open
+            // importer has read the module's interface file again (verified
+            // through IntelliSense, with the fixture-format compatibility
+            // guard of the import resolution test).
+            const withProbeHeader: string =
+                `module;\n#define MATH_GENERATION_PROBE_HEADER "math_generation_probe.inc"\n#include MATH_GENERATION_PROBE_HEADER\n\n${originalSource}`;
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            await util.writeFileText(mathSource, withProbeHeader);
+            await awaitModuleFileRegeneration(mathModuleFile, mtimeOfMathModule(), "after the unit acquired a macro-included header");
+            const document: vscode.TextDocument | undefined = vscode.workspace.textDocuments.find(
+                (open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp"));
+            assert.ok(document, "expected main.cpp to be open from the previous tests");
+            await testHelpers.delay(5000);
+            if (moduleFileUnreadableDiagnostics(document).length === 0) {
+                await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
+            }
+
+            // The unit changes once: its regeneration stops the language
+            // server ONCE, for ONE generation with the stopped server (the
+            // module's output is in use until then). The fake compiler
+            // rewrites both module interface files on every invocation, so
+            // that generation also regenerates the other module, whose
+            // output its identity check finds rewritten: two compilations.
+            const serversBeforeEdit: number = serverPids.size;
+            const invocationsBeforeEdit: number = invocationCount();
+            const beforeEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `${withProbeHeader}\n// edited while the module is imported\n`);
+            await awaitServerPids(serversBeforeEdit + 1, "for the regeneration of the imported module");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeEdit, "after an imported module with unknowable dependencies changed");
+            const serversAfterRegeneration: number = serverPids.size;
+            const invocationsAfterRegeneration: number = invocationCount();
+            assert.strictEqual(invocationsAfterRegeneration, invocationsBeforeEdit + 2,
+                "expected the edit to cost one generation with the stopped server (two compilations: the module, and the other one the fake compiler rewrites)");
+
+            // ...and the client recreated after it does not rebuild the
+            // unit again, although it is stale on the first check of every
+            // generation: neither the compiler nor the language server is
+            // started again without an edit. (The window is longer than
+            // the restart cycle, which would restart about 13 s after the
+            // stop.)
+            await testHelpers.delay(25000);
+            assert.strictEqual(invocationCount(), invocationsAfterRegeneration,
+                "the module interface compiler was invoked again without any further edit: the client recreated after the stop rebuilt the module once more");
+            assert.strictEqual(serverPids.size, serversAfterRegeneration,
+                "the language server was restarted again without any further edit: the client recreated after the stop found the module's fresh output in use");
+        } finally {
+            // Restore the unit, the compiler and the header: the
+            // regeneration that the restore triggers may stop the language
+            // server once more; let it finish before the next test.
+            monitor.stop();
+            await util.writeFileText(mathSource, originalSource);
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.deleteFile(probeHeader);
+            await util.deleteFile(counterFile);
+            await waitForModuleFileRegeneration(mathModuleFile, mtimeOfMathModule());
+            await awaitGenerationIdle("after the sources of the unknowable-dependencies test were restored");
         }
     });
 

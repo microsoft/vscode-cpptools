@@ -94,18 +94,24 @@ export class WatcherExclusions {
     }
 
     /**
-     * The spellings of a pattern that all denote the same exclusion: the
-     * pattern itself, and -- conservatively -- the directory itself for a
-     * pattern that names a directory's contents ("build/**" or "build/").
+     * The spellings of a pattern that all denote the same exclusion. A
+     * pattern that names a DIRECTORY excludes what lies below it as well,
+     * like an exclude of VS Code's watcher (a folder that is excluded is
+     * excluded with its contents, whether it is named by a path or by a
+     * glob): the directory itself is added for a pattern that names its
+     * contents, and the contents for one that names the directory --
+     * conservatively, for any pattern, since a directory matching a file
+     * pattern is excluded with its contents too.
      */
     private static variants(pattern: string): string[] {
         const variants: string[] = [pattern];
         if (pattern.endsWith("/**")) {
             variants.push(pattern.substring(0, pattern.length - 3));
-        }
-        if (pattern.endsWith("/")) {
+        } else if (pattern.endsWith("/")) {
             variants.push(pattern.substring(0, pattern.length - 1));
             variants.push(`${pattern}**`);
+        } else {
+            variants.push(`${pattern}/**`);
         }
         return variants.filter((variant: string): boolean => variant !== "" && variant !== "/");
     }
