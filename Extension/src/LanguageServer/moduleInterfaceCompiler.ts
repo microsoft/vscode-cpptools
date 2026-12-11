@@ -660,6 +660,42 @@ export function isGeneratorArtifact(filePath: string, targetDir: string, generat
 }
 
 /**
+ * The real path of the given file path -- symbolic links resolved -- also
+ * when the file does not exist any more (an event about a deleted file, or
+ * about a file inside a deleted directory, like a generation lock that is
+ * already gone when the event arrives): then the real path of its nearest
+ * existing directory, joined with the rest of the path. Falls back to the
+ * resolved path when no ancestor can be resolved.
+ *
+ * A workspace opened through a symbolic link is known under two spellings:
+ * VS Code reports the files under the link with the link's spelling (that of
+ * the workspace folder and of the configured search path), while the module
+ * interface units are discovered -- and their directories watched -- through
+ * the real path. Comparing one spelling with the other recognizes nothing.
+ *
+ * @param realpathSync Resolves an existing path to its real path; throws when
+ * the path does not exist. The default is the file system's own resolution.
+ */
+export function realPathOf(filePath: string, realpathSync: (resolvedPath: string) => string = (resolvedPath: string): string => fs.realpathSync.native(resolvedPath)): string {
+    let existing: string = path.resolve(filePath);
+    const below: string[] = [];
+    for (;;) {
+        try {
+            const realPath: string = realpathSync(existing);
+            return below.length === 0 ? realPath : path.join(realPath, ...below.reverse());
+        } catch {
+            const parent: string = path.dirname(existing);
+            if (parent === existing) {
+                // Not even a root resolves: the path as given.
+                return path.resolve(filePath);
+            }
+            below.push(path.basename(existing));
+            existing = parent;
+        }
+    }
+}
+
+/**
  * A recorded input revision of a unit about to be compiled: the file's
  * mtime at the time of the snapshot (-1 when it does not exist).
  */

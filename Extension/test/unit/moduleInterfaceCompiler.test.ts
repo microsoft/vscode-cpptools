@@ -32,6 +32,7 @@ import {
     parseModuleName,
     planDependencyWatchers,
     planOutputLockRetry,
+    realPathOf,
     waitForFilesReleased
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
 
@@ -1205,6 +1206,65 @@ describe('module file generation configuration invalidation', () => {
         const differentlyCased: string = path.join(dir, "math.eifc").toUpperCase();
         strictEqual(isGeneratorArtifact(differentlyCased, dir, artifactFiles), process.platform === "win32");
         strictEqual(isGeneratorArtifact(path.join(dir, "MATH.O"), dir, artifactFiles), process.platform === "win32");
+    });
+
+    it('recognizes the generator\'s own artifacts through a symbolic link to the workspace', async () => {
+        // The workspace is opened through a symbolic link: the output
+        // directory keeps the link's spelling (that of the workspace folder
+        // and of the search path setting), while the units are discovered --
+        // and their directories watched -- through the real path. In the
+        // spelling of one, the other's artifacts are not recognized, and
+        // every generated file would schedule another generation.
+        const root: string = makeTempDir();
+        const real: string = path.join(root, "real");
+        const link: string = path.join(root, "link");
+        fs.mkdirSync(path.join(real, "generatedModules"), { recursive: true });
+        fs.symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+        const source: string = path.join(real, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const targetDirThroughTheLink: string = path.join(link, "generatedModules");
+        const realTargetDir: string = realPathOf(targetDirThroughTheLink);
+        const artifactFiles: Set<string> = await getGeneratorArtifactFiles([source], realTargetDir);
+        const isArtifact: (filePath: string) => boolean = (filePath: string): boolean =>
+            isGeneratorArtifact(realPathOf(filePath), realTargetDir, artifactFiles);
+        // An event of a directory watcher rooted at the real path...
+        fs.writeFileSync(path.join(real, "generatedModules", "math.eifc"), "module interface file");
+        strictEqual(isArtifact(path.join(real, "generatedModules", "math.eifc")), true);
+        // ...and events about deleted files, reported through the link.
+        strictEqual(isArtifact(path.join(link, "generatedModules", "math.o")), true);
+        strictEqual(isArtifact(path.join(link, "generatedModules", ".cpptools-module-generation.lock", "owner")), true);
+        // The user's files under the output directory are not artifacts,
+        // whatever spelling they are reported in.
+        strictEqual(isArtifact(path.join(link, "generatedModules", "api.inc")), false);
+        strictEqual(isArtifact(path.join(real, "generatedModules", "api.inc")), false);
+    });
+
+    it('resolves the real path of a deleted file through its nearest existing directory', () => {
+        // A file that does not exist any more (the subject of a deletion
+        // event) has no real path of its own; the nearest directory of its
+        // path that still exists has.
+        const root: string = path.parse(process.cwd()).root;
+        const throughTheLink: string = path.join(root, "link", "generatedModules");
+        const real: string = path.join(root, "real", "generatedModules");
+        const realPaths: Record<string, string> = { [throughTheLink]: real };
+        const realpathSync: (resolvedPath: string) => string = (resolvedPath: string): string => {
+            const resolved: string | undefined = realPaths[resolvedPath];
+            if (resolved === undefined) {
+                throw new Error("ENOENT");
+            }
+            return resolved;
+        };
+        strictEqual(realPathOf(throughTheLink, realpathSync), real);
+        strictEqual(realPathOf(path.join(throughTheLink, "math.eifc"), realpathSync), path.join(real, "math.eifc"));
+        // The file's DIRECTORY is gone too (a generation lock that was
+        // already removed when the event about its file arrives): the
+        // nearest existing directory above it decides.
+        strictEqual(realPathOf(path.join(throughTheLink, ".cpptools-module-generation.lock", "owner"), realpathSync),
+            path.join(real, ".cpptools-module-generation.lock", "owner"));
+        // No directory of the path exists: the path as resolved, which
+        // cannot be an artifact of another directory.
+        const gone: string = path.join(root, "gone", "generatedModules", "math.eifc");
+        strictEqual(realPathOf(gone, realpathSync), path.resolve(gone));
     });
 
     it('names the compiler by-products after the source file', () => {

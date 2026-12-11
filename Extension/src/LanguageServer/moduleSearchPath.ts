@@ -6,6 +6,7 @@
 import * as crypto from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
+import { getCacheStoragePath } from '../common';
 
 /**
  * Module interface file search path support.
@@ -83,18 +84,19 @@ export function getModuleSearchPathServerEnv(moduleSearchPath: string | undefine
 }
 
 /**
- * The default root directory of the extension's caches, mirroring the default
- * used by the language server for the IntelliSense cache:
- * Windows: %LocalAppData%/Microsoft/vscode-cpptools/, otherwise ~/.vscode-cpptools/.
+ * The root directory of the extension's caches: the cache storage location
+ * the extension resolves for itself (getCacheStoragePath in common.ts), so
+ * that the generated module interface files follow the platform's
+ * conventions and the user's configuration like every other cache of the
+ * extension does -- %LocalAppData% on Windows, ~/Library/Caches on macOS,
+ * $XDG_CACHE_HOME (or ~/.cache) on Linux -- instead of landing in a
+ * directory of their own under the home directory, which may not be
+ * writable where the configured cache location is. Falls back to a
+ * directory under the home directory when no cache location is configured.
  */
 export function getDefaultCacheRoot(): string {
-    if (os.platform() === "win32") {
-        const localAppData: string | undefined = process.env.LOCALAPPDATA;
-        if (localAppData) {
-            return path.join(localAppData, "Microsoft", "vscode-cpptools");
-        }
-    }
-    return path.join(os.homedir(), ".vscode-cpptools");
+    const cacheStoragePath: string = getCacheStoragePath();
+    return cacheStoragePath || path.join(os.homedir(), ".vscode-cpptools");
 }
 
 /**

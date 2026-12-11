@@ -4,9 +4,17 @@
  * ------------------------------------------------------------------------------------------ */
 
 import { deepStrictEqual, strictEqual } from 'node:assert';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'mocha';
-import {
+import proxyquire = require('proxyquire');
+
+// The extension's cache storage location, as common.ts resolves it for the
+// platform: the module under test takes its default cache root from there.
+let cacheStoragePath: string = "";
+
+const load = proxyquire.noCallThru();
+const {
     expandWorkspaceFolder,
     getDefaultCacheRoot,
     getModuleFilesTargetDir,
@@ -14,7 +22,9 @@ import {
     moduleSearchPathEnvVar,
     resolveModuleSearchPath,
     workspaceCacheSubdirName
-} from '../../src/LanguageServer/moduleSearchPath';
+}: typeof import('../../src/LanguageServer/moduleSearchPath') = load('../../src/LanguageServer/moduleSearchPath', {
+    '../common': { getCacheStoragePath: (): string => cacheStoragePath }
+});
 
 describe('module search path env', () => {
     it('undefined setting yields undefined env', () => {
@@ -89,11 +99,10 @@ describe('module files target directory', () => {
     });
 
     it('without the setting, a per-workspace cache directory is used', () => {
+        cacheStoragePath = path.join(path.parse(process.cwd()).root, "cache", "vscode-cpptools");
         const targetDir: string | undefined = getModuleFilesTargetDir(undefined, "/project");
         if (targetDir) { // undefined only without a workspace folder
-            strictEqual(targetDir.includes("moduleFiles"), true);
-            strictEqual(targetDir.includes(workspaceCacheSubdirName("/project")), true);
-            strictEqual(targetDir.startsWith(getDefaultCacheRoot()), true);
+            strictEqual(targetDir, path.join(cacheStoragePath, "moduleFiles", workspaceCacheSubdirName("/project")));
         } else {
             throw new Error("expected a target directory");
         }
@@ -112,8 +121,25 @@ describe('module files target directory', () => {
         }
     });
 
+    it('the default cache root is the extension\'s cache storage location', () => {
+        // The platform's conventions and the user's configuration apply to
+        // the generated module interface files as to every other cache of
+        // the extension ($XDG_CACHE_HOME on Linux, ~/Library/Caches on
+        // macOS, %LocalAppData% on Windows), not a directory of their own
+        // under the home directory.
+        cacheStoragePath = path.join(path.parse(process.cwd()).root, "cache", "vscode-cpptools");
+        strictEqual(getDefaultCacheRoot(), cacheStoragePath);
+    });
+
+    it('without a configured cache location, the default cache root lies in the home directory', () => {
+        cacheStoragePath = "";
+        strictEqual(getDefaultCacheRoot(), path.join(os.homedir(), ".vscode-cpptools"));
+    });
+
     it('the default cache root ends with the extension cache directory', () => {
-        const root: string = getDefaultCacheRoot();
-        strictEqual(root.endsWith("vscode-cpptools"), true);
+        cacheStoragePath = path.join(path.parse(process.cwd()).root, "cache", "vscode-cpptools");
+        strictEqual(getDefaultCacheRoot().endsWith("vscode-cpptools"), true);
+        cacheStoragePath = "";
+        strictEqual(getDefaultCacheRoot().endsWith("vscode-cpptools"), true);
     });
 });

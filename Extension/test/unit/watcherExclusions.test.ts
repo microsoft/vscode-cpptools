@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'mocha';
-import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, modificationTimeToleranceMs, statFileStamp, WatcherExclusions } from '../../src/LanguageServer/watcherExclusions';
+import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from '../../src/LanguageServer/watcherExclusions';
 
 describe('WatcherExclusions', () => {
     // VS Code matches paths case-insensitively on every platform but Linux.
@@ -115,6 +115,17 @@ describe('WatcherExclusions', () => {
         ok(exclusions.excludes(path.join(workspace, "out", "missing.h")));
         ok(!exclusions.excludes(path.join(workspace, "src", "missing.h")));
     });
+
+    it('takes a leading "#" or "!" for an ordinary character, like VS Code', () => {
+        // Minimatch would take a leading "#" for a comment -- the pattern
+        // would then exclude nothing, and the headers under it would be
+        // taken for covered by the workspace watcher -- and a leading "!"
+        // for a negation.
+        const exclusions: WatcherExclusions = new WatcherExclusions({ "#generated/**": true, "!generated/*.h": true }, workspace, ignoreCase);
+        ok(exclusions.excludes(path.join(workspace, "#generated", "config.h")));
+        ok(exclusions.excludes(path.join(workspace, "!generated", "config.h")));
+        ok(!exclusions.excludes(path.join(workspace, "generated", "config.h")));
+    });
 });
 
 describe('stamps of the files that no watcher reports', () => {
@@ -159,47 +170,41 @@ describe('stamps of the files that no watcher reports', () => {
         deepStrictEqual(changedFileStamps(before, after), []);
     });
 
-    it('reports an input whose state changed during a generation, and nothing else', () => {
-        // Compared are the snapshots taken when a generation began and
-        // after it: the files tracked before it are compared by state. A
-        // file that is no longer tracked is not a change.
-        const generationStartMs: number = 1000000;
+    it('reports a file whose state changed during a generation, and nothing else', () => {
+        // Compared are the snapshots taken before anything was compiled and
+        // once the generation is through: a file of both snapshots whose
+        // state differs. A file that is no longer tracked is not a change.
         const before: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([
             ["edited.h", stamp(1, 10)], ["same.h", stamp(2, 20)], ["restored.h", undefined], ["deleted.h", stamp(4, 40)], ["untracked-any-more.h", stamp(5, 50)]]);
         const after: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([
             ["edited.h", stamp(6, 60)], ["same.h", stamp(2, 20)], ["restored.h", stamp(7, 70)], ["deleted.h", undefined]]);
-        deepStrictEqual(changedDuringGeneration(before, after, generationStartMs), ["edited.h", "restored.h", "deleted.h"]);
+        deepStrictEqual(changedDuringGeneration(before, after), ["edited.h", "restored.h", "deleted.h"]);
     });
 
     it('does not mistake the edit that triggered a generation for an unobserved one', () => {
         // The poll replaces its snapshot only at its own intervals: an edit
         // that a watcher reported arrives at the generation while the last
-        // snapshot still holds the previous state. The generation compares
-        // against the state it found when it BEGAN, which already has the
-        // edit -- so no follow-up generation is requested for it.
+        // poll snapshot still holds the previous state. The generation
+        // compares against the state it found when it BEGAN, which already
+        // has the edit -- so no follow-up generation is requested for it.
         const lastPollSnapshot: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["header.h", stamp(1, 10)]]);
-        const whenTheGenerationBegan: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["header.h", stamp(2, 10)]]);
+        const beforeTheGeneration: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["header.h", stamp(2, 10)]]);
         const afterTheGeneration: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["header.h", stamp(2, 10)]]);
-        deepStrictEqual(changedDuringGeneration(whenTheGenerationBegan, afterTheGeneration, 1000), []);
+        deepStrictEqual(changedDuringGeneration(beforeTheGeneration, afterTheGeneration), []);
         // (Against the inherited snapshot it would have looked unobserved.)
         deepStrictEqual(changedFileStamps(lastPollSnapshot, afterTheGeneration), ["header.h"]);
     });
 
-    it('reports a newly tracked input only when it was written around or after the generation began', () => {
-        // Nothing observed a newly tracked input while the generation ran:
-        // it may have been edited after the unit consuming it was compiled.
-        // Its modification time tells whether it was: one from before the
-        // generation began (allowing for coarse timestamps and a file
-        // server's clock) was not.
-        const generationStartMs: number = 1000000;
-        const before: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([["tracked.h", stamp(1, 10)]]);
+    it('reports a header that was deleted after its unit was compiled, and not one that was missing all along', () => {
+        // The unit compiled with the header; the header was deleted while
+        // the generation was still running. The generation's last look at
+        // the unit lies behind, and the poll's snapshot would record the
+        // header as missing without ever acting on it.
+        const before: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([
+            ["newly-included.h", stamp(3, 30)], ["unresolved-candidate.h", undefined]]);
         const after: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>([
-            ["tracked.h", stamp(1, 10)],
-            ["written-long-before.h", stamp(generationStartMs - modificationTimeToleranceMs - 1, 10)],
-            ["written-at-the-tolerance.h", stamp(generationStartMs - modificationTimeToleranceMs, 10)],
-            ["written-during.h", stamp(generationStartMs + 1, 10)],
-            ["candidate.h", undefined]]);
-        deepStrictEqual(changedDuringGeneration(before, after, generationStartMs), ["written-at-the-tolerance.h", "written-during.h"]);
+            ["newly-included.h", undefined], ["unresolved-candidate.h", undefined]]);
+        deepStrictEqual(changedDuringGeneration(before, after), ["newly-included.h"]);
     });
 
     it('takes the stamp of an existing file, and none of a missing one', () => {

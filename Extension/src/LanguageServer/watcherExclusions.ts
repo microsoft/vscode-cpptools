@@ -64,7 +64,11 @@ export class WatcherExclusions {
                 ? path.resolve(workspaceFolderPath) : undefined;
             const matchers: Minimatch[] = [];
             for (const variant of WatcherExclusions.variants(portablePattern)) {
-                matchers.push(new Minimatch(variant, { nocase: ignoreCase, dot: true, noext: true, nonegate: true }));
+                // "#" and "!" are ordinary characters in VS Code's patterns;
+                // Minimatch would take a leading one for a comment or a
+                // negation, and a pattern like "#generated/**" would then
+                // exclude nothing.
+                matchers.push(new Minimatch(variant, { nocase: ignoreCase, dot: true, noext: true, nonegate: true, nocomment: true }));
             }
             if (matchers.length > 0) {
                 this.patterns.push({ base, matchers });
@@ -123,36 +127,17 @@ export function fileWatchPattern(fileName: string): string {
 }
 
 /**
- * How generously a file's modification time is compared with the start of a
- * generation (see changedDuringGeneration): file systems stamp a file with
- * a coarse resolution, and the clock of a file server need not agree with
- * this machine's.
+ * The files that changed while the generation that began with the EARLIER
+ * snapshot ran: a file that both snapshots contain and whose state differs
+ * (a different modification time or size, or missing in one of them). Both
+ * snapshots cover the same files -- the files that no watcher reports are
+ * determined before anything is compiled -- so an edited and a deleted file
+ * alike are recognized by comparing their states.
  */
-export const modificationTimeToleranceMs: number = 10000;
-
-/**
- * The files that may have changed while nothing observed them, during the
- * generation that began at generationStartMs. Compared are the stamps taken
- * when it began (before: the files tracked before it) with the ones taken
- * now (after: the files tracked now):
- *  - A file that both snapshots contain and whose state differs (a
- *    different modification time or size, or missing in one of them).
- *  - A file that only the later snapshot contains and that exists: it was
- *    tracked for the first time, so nothing observed it while the
- *    generation ran -- unless its modification time shows that it was last
- *    written before the generation began.
- *
- * A file that only the earlier snapshot contains is no longer tracked: not
- * a change.
- */
-export function changedDuringGeneration(before: ReadonlyMap<string, FileStamp | undefined>, after: ReadonlyMap<string, FileStamp | undefined>, generationStartMs: number): string[] {
+export function changedDuringGeneration(before: ReadonlyMap<string, FileStamp | undefined>, after: ReadonlyMap<string, FileStamp | undefined>): string[] {
     const changed: string[] = [];
     for (const [filePath, stampAfter] of after) {
-        if (before.has(filePath)) {
-            if (!sameFileStamp(before.get(filePath), stampAfter)) {
-                changed.push(filePath);
-            }
-        } else if (stampAfter !== undefined && stampAfter.mtimeMs >= generationStartMs - modificationTimeToleranceMs) {
+        if (before.has(filePath) && !sameFileStamp(before.get(filePath), stampAfter)) {
             changed.push(filePath);
         }
     }
