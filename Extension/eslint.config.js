@@ -6,7 +6,7 @@ const { importX: eslintImport } = require("eslint-plugin-import-x");
 
 module.exports = [
     {
-        ignores: ["dist/", "vscode*.d.ts", "**/*.js"],
+        ignores: ["dist/", "vscode*.d.ts", "**/*.js", ".scripts/_vscode-dts-*/"],
     },
     {
         files: ["**/*.ts", "**/*.tsx"],

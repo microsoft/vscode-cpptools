@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -49,6 +50,10 @@ const attempt = calls.filter(value => value === command).length;
 const mode = (config[command] || [])[attempt - 1] || 'success';
 if (mode === 'hang') {
     setTimeout(() => {}, 60000);
+} else if (mode === 'wait-for-interruption') {
+    fs.writeFileSync('vscode.d.ts', 'interrupted declaration');
+    process.stdout.write('downloader ready\\n');
+    process.stdin.resume();
 } else if (command === 'main') {
     if (mode === 'empty') {
         fs.writeFileSync('vscode.d.ts', '');
@@ -106,7 +111,10 @@ if (mode === 'hang') {
                 throw error;
             }
         },
-        assertNoStaging: async () => assert.deepEqual((await readdir(path.join(root, '.scripts'))).filter(name => name.startsWith('_vscode-dts-')), [])
+        assertNoStaging: async () => {
+            assert.deepEqual((await readdir(root)).filter(name => name.startsWith('.vscode-dts-')), []);
+            assert.deepEqual((await readdir(path.join(root, '.scripts'))).filter(name => name.startsWith('_vscode-dts-')), []);
+        }
     };
 }
 
@@ -235,6 +243,54 @@ test('times out a hung downloader and retries only after it has exited', async t
     assert.deepEqual(f.waits, [1000]);
     assert.match(f.warnings[0], /timed out.*attempt 1\/3/i);
     await f.assertNoStaging();
+});
+
+test('active and interrupted staging survives another acquisition outside scripts', async t => {
+    const f = await fixture(t, { main: ['wait-for-interruption'] });
+    const moduleUrl = new URL('./acquireDts.mjs', import.meta.url).href;
+    const code = `import { acquireDts } from ${JSON.stringify(moduleUrl)}; await acquireDts(${JSON.stringify({ root: f.root, cliPath: f.cliPath })});`;
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', code], {
+        cwd: f.root,
+        stdio: ['pipe', 'pipe', 'pipe']
+    });
+    const finished = once(child, 'close');
+    try {
+        const [output] = await Promise.race([
+            once(child.stdout, 'data', { signal: globalThis.AbortSignal.timeout(10000) }),
+            once(child, 'exit').then(([code, signal]) => { throw new Error(`Acquisition exited before the downloader was ready: ${code ?? signal}`); })
+        ]);
+        assert.match(output.toString(), /downloader ready/);
+        const staging = (await readdir(f.root)).filter(name => name.startsWith('.vscode-dts-'));
+        assert.equal(staging.length, 1);
+        const active = path.join(f.root, staging[0], stable);
+        await f.run();
+        assert.equal(await readFile(active, 'utf8'), 'interrupted declaration');
+        assert.deepEqual((await readdir(f.root)).filter(name => name.startsWith('.vscode-dts-')), staging);
+
+        assert.ok(child.kill('SIGKILL'));
+        child.stdin.end();
+        const [code, signal] = await finished;
+        assert.ok(signal === 'SIGKILL' || code !== 0);
+    } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+        }
+        child.stdin.end();
+        await finished;
+    }
+
+    const staging = (await readdir(f.root)).filter(name => name.startsWith('.vscode-dts-'));
+    assert.equal(staging.length, 1);
+    assert.deepEqual((await readdir(path.join(f.root, '.scripts'))).filter(name => name.startsWith('_vscode-dts-')), []);
+    const interrupted = path.join(f.root, staging[0], stable);
+    assert.equal(await readFile(interrupted, 'utf8'), 'interrupted declaration');
+
+    await rm(path.join(f.root, stable));
+    await f.run();
+
+    assert.equal(await readFile(interrupted, 'utf8'), 'interrupted declaration');
+    assert.deepEqual((await readdir(f.root)).filter(name => name.startsWith('.vscode-dts-')), staging);
+    assert.equal(await readFile(path.join(f.root, stable), 'utf8'), 'new stable declarations');
 });
 
 test('uses proposal names without version suffixes and omits the unused chat declaration', async t => {

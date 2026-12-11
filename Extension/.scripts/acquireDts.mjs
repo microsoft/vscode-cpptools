@@ -116,7 +116,7 @@ export async function acquireDts({ root, cliPath, timeoutMs = 60000, delay = sle
         }
     }
 
-    const staging = await mkdtemp(path.join(root, '.scripts', '_vscode-dts-'));
+    const staging = await mkdtemp(path.join(root, '.vscode-dts-'));
     let failure;
     let cleanupError;
     try {

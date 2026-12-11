@@ -47,3 +47,4 @@ src/nativeStrings.ts
 
 vscode*.d.ts
 .scripts/_*
+/.vscode-dts-*/

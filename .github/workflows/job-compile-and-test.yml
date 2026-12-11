@@ -65,6 +65,10 @@ jobs:
           done
         working-directory: Extension
 
+      - name: Test VS Code API declaration staging exclusions
+        run: node --test .scripts/acquireDts.package.test.mjs
+        working-directory: Extension
+
       - name: Install gdb (linux)
         if: ${{ inputs.platform == 'linux' }}
         timeout-minutes: 10
