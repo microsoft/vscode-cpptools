@@ -16,6 +16,17 @@ export class HoverProvider implements vscode.HoverProvider {
     constructor(private client: DefaultClient) {
     }
 
+    /**
+     * Discard the cached hover content: the next hover at the same
+     * document/position (e.g. a Copilot re-invocation) queries the
+     * language server again instead of returning the cache. Called when
+     * module interface files changed and the document's parse was
+     * restarted -- the cached content predates the new module state.
+     */
+    public invalidateCachedContent(): void {
+        this.lastContent = undefined;
+    }
+
     public async provideHover(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): Promise<vscode.Hover | undefined> {
         this.hasContent.reset();
         const copilotHoverProvider = this.client.getCopilotHoverProvider();
