@@ -685,17 +685,20 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // Restore the sources and the compiler for the remaining tests,
             // and let the regeneration the restores trigger run to
             // completion before the test returns.
-            await util.writeFileText(mathSource, originalSource);
+            const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== "win32") {
                 await util.chmodAsync(compilerScript, '755');
             }
+            await util.writeFileText(mathSource, originalSource);
             await util.deleteFile(probeHeader);
             await removeLateIncludeDirectory();
             for (const byProduct of byProducts) {
                 await util.deleteFile(path.join(generatedModulesDir(), byProduct));
             }
             await util.deleteFile(counterFile);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the self-triggering test were restored");
         }
     });
@@ -742,11 +745,13 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await awaitModuleFileRegeneration(geometryModuleFile, beforeRestore, "after a header under a watcher-excluded directory was restored");
         } finally {
             // Restore the unit and remove the header for the remaining tests.
+            const beforeRestore: number = mtimeOfGeometryModule();
             await util.writeFileText(geometrySource, originalSource);
             await util.deleteFile(header);
             if (fs.existsSync(excludedDirectory)) {
                 await util.deleteDirectory(excludedDirectory);
             }
+            await waitForModuleFileRegeneration(geometryModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the watcher-exclusion test were restored");
         }
     });
@@ -781,11 +786,13 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await awaitModuleFileRegeneration(geometryModuleFile, beforeHeaderEdit, "after a header whose name contains glob metacharacters changed");
         } finally {
             // Restore the unit and remove the header for the remaining tests.
+            const beforeRestore: number = mtimeOfGeometryModule();
             await util.writeFileText(geometrySource, originalSource);
             await util.deleteFile(header);
             if (fs.existsSync(includeDirectory)) {
                 await util.deleteDirectory(includeDirectory);
             }
+            await waitForModuleFileRegeneration(geometryModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the glob metacharacter test were restored");
         }
     });
@@ -904,6 +911,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         const compilerScript: string = fakeModuleCompilerPath();
         const originalScript: string = await util.readFileText(compilerScript);
         const targetSource: string = path.join(workspacePath(), "aaa_target.cppm");
+        const targetModuleFile: string = path.join(generatedModulesDir(), "aaa_target.eifc");
         const markerModule: string = "zz_marker";
         const markerSource: string = path.join(workspacePath(), `${markerModule}.cppm`);
         const markerModuleFile: string = path.join(generatedModulesDir(), `${markerModule}.eifc`);
@@ -1009,9 +1017,13 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             for (const [attempt, change] of attempts.entries()) {
                 const context: string = `attempt ${attempt + 1}: ${change}`;
                 try {
-                    // A fresh log, and a module interface file to regenerate:
-                    // the marker unit must be compiled again, so that its
-                    // compilation marks the end of the run's compilations.
+                    // A fresh log, and module interface files to regenerate:
+                    // both the target unit and the marker unit must compile in
+                    // the same running-server pass (on Linux/macOS existing
+                    // outputs are deferred until the language server stops), so
+                    // that the marker's compilation marks the end of the run's
+                    // compilations after the target unit has compiled.
+                    await util.deleteFile(targetModuleFile);
                     await util.deleteFile(markerModuleFile);
                     await util.deleteFile(markerStartedFile);
                     await util.writeFileText(logFile, "");
@@ -1054,7 +1066,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
                     }
                     // The change is acted on: the unit is generated again,
                     // from the changed headers.
-                    const regenerationDeadline: number = Date.now() + 20000;
+                    const regenerationDeadline: number = Date.now() + testHelpers.defaultTimeout;
                     while (lastGeneratedFrom()?.join() !== expected.join() && Date.now() < regenerationDeadline) {
                         await testHelpers.delay(100);
                     }
@@ -1195,11 +1207,13 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // Restore the sources and the compiler for the remaining tests,
             // and let the regeneration the restore triggers run to
             // completion before the test returns.
-            await util.writeFileText(mathSource, originalSource);
+            const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== 'win32') {
                 await util.chmodAsync(compilerScript, '755');
             }
+            await util.writeFileText(mathSource, originalSource);
             await util.deleteFile(probeHeader);
             if (fs.existsSync(includeDirectory)) {
                 // Removes the link, not what it points to.
@@ -1210,6 +1224,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
                 }
             }
             await util.deleteFile(counterFile);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the symbolic link test were restored");
         }
     });

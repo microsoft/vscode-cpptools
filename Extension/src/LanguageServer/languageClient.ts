@@ -4,6 +4,7 @@
  * ------------------------------------------------------------------------------------------ */
 'use strict';
 
+import { ChildProcess } from 'child_process';
 import { Disposable, TextDocument } from 'vscode';
 import { CancellationToken, FoldingRangeRequest, NotificationHandler, NotificationType, RequestType } from 'vscode-languageclient';
 import * as rpc from 'vscode-languageclient/node';
@@ -93,5 +94,40 @@ export class LanguageClient {
 
     public stop(): Promise<void> {
         return this._rpcClient?.stop() ?? Promise.resolve();
+    }
+
+    /**
+     * Stop the language server and wait (bounded by timeoutMs) for its child
+     * process to actually exit: rpc.LanguageClient.stop() resolves after the
+     * shutdown/exit handshake while the server process may still be tearing
+     * down and holding mapped module interface files.
+     */
+    public async stopAndWaitForExit(timeoutMs: number): Promise<void> {
+        const serverProcess: ChildProcess | undefined =
+            (this._rpcClient as unknown as { _serverProcess?: ChildProcess } | undefined)?._serverProcess;
+        const exited: Promise<void> | undefined =
+            serverProcess !== undefined && serverProcess.exitCode === null && serverProcess.signalCode === null
+                ? new Promise<void>((resolve: () => void) => {
+                    let settled: boolean = false;
+                    const finish: () => void = (): void => {
+                        if (!settled) {
+                            settled = true;
+                            resolve();
+                        }
+                    };
+                    serverProcess.once('exit', finish);
+                    serverProcess.once('close', finish);
+                })
+                : undefined;
+        await this.stop();
+        if (exited !== undefined) {
+            await new Promise<void>((resolve: () => void) => {
+                const timer: NodeJS.Timeout = setTimeout(resolve, timeoutMs);
+                void exited.then(() => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+            });
+        }
     }
 }

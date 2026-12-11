@@ -656,7 +656,9 @@ export function isGeneratorArtifact(filePath: string, targetDir: string, generat
     }
     const segments: string[] = relativePath.split(path.sep);
     const firstSegment: string = segments[0];
-    return firstSegment === metadataFileName || firstSegment.startsWith(generationLockDirName);
+    return firstSegment === metadataFileName
+        || firstSegment.startsWith(generationLockDirName)
+        || firstSegment.startsWith(moduleBackupPrefix);
 }
 
 /**
@@ -1572,6 +1574,21 @@ export interface ModuleCompilerOptions {
      * part of a unit's recorded configuration.
      */
     assumeUnknownDependenciesUnchanged?: boolean;
+    /**
+     * Whether replacing an existing module interface file must be deferred
+     * (reported through ModuleFileGenerationResult.outputsInUse) instead of
+     * overwriting it in place. On Linux and macOS the IntelliSense engine
+     * keeps imported module interface files memory-mapped like on Windows,
+     * but POSIX does not reject writes to mapped files: the EDG front end
+     * opens the output in binary write mode ("wb"), truncating the file in
+     * place under any live mapping and risking partial reads or SIGBUS. The
+     * caller sets this while the language server is running on non-Windows
+     * platforms (and leaves it false once the language server has been
+     * stopped for the regeneration). On Windows, sharing violations reveal
+     * mapped outputs directly regardless of this option. Not part of a
+     * unit's recorded configuration.
+     */
+    deferExistingOutputs?: boolean;
 }
 
 export interface ModuleFileGenerationResult {
@@ -1591,12 +1608,13 @@ export interface ModuleFileGenerationResult {
      */
     lockContended?: boolean;
     /**
-     * Module interface files that this run could neither (re)write nor
-     * remove because another process keeps them from being replaced (on
-     * Windows the IntelliSense engine keeps a module interface file it has
-     * read mapped for the lifetime of its process, permitting other readers
-     * only). The units concerned were not compiled: they are neither
-     * generated nor failed.
+     * Module interface files that this run could not (re)write or remove
+     * while the language server is running (on Windows, sharing violations
+     * report files mapped by the IntelliSense engine or another process; on
+     * Linux and macOS, existing outputs about to be rewritten are deferred
+     * when deferExistingOutputs is set so the compiler cannot truncate a
+     * mapped file in place). The units concerned were not compiled: they are
+     * neither generated nor failed.
      *
      * undefined when the run did not examine the outputs, so that this
      * cannot be mistaken for "none is in use": the run was skipped or
@@ -1612,6 +1630,14 @@ export interface ModuleFileGenerationResult {
 
 /** The metadata file name used to track the generation configuration. */
 const metadataFileName: string = ".cpptools-module-generation.json";
+
+/**
+ * Prefix of temporary backup files created on POSIX when moving a
+ * pre-existing module interface file aside before invoking the compiler (so
+ * the compiler's binary write mode creates a new inode instead of truncating
+ * an existing inode in place).
+ */
+const moduleBackupPrefix: string = ".cpptools-module-backup.";
 
 /** The identity of a produced module interface file: size, mtime, and content digest. */
 interface OutputIdentity {
@@ -1824,6 +1850,8 @@ interface OrphanCleanupResult {
      * generation removes the files once they are released.
      */
     inUse: { sourcePath: string; record: ModuleUnitGenerationRecord }[];
+    /** Whether the generation lock was lost before an orphan could be removed. */
+    lockLost?: boolean;
 }
 
 /**
@@ -1938,7 +1966,7 @@ export async function waitForFilesReleased(files: readonly string[], timeoutMs: 
 }
 
 async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>, interfaceFilePaths: Set<string>,
-    metadata: ModuleGenerationMetadata | undefined, log: (message: string) => void): Promise<OrphanCleanupResult> {
+    metadata: ModuleGenerationMetadata | undefined, lock: GenerationLock, log: (message: string) => void): Promise<OrphanCleanupResult> {
     const removed: string[] = [];
     const inUse: OrphanCleanupResult["inUse"] = [];
     if (!metadata) {
@@ -1966,6 +1994,12 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
                 // without it), but leave the replacement file alone.
                 log(`discarding the ownership record of the replaced module interface file: ${record.file} (its source no longer exists, but the file was replaced)`);
                 continue;
+            }
+            // Verify lock ownership before unlinking an orphaned output: a
+            // takeover during source scanning or identity hashing means
+            // another process owns the directory now.
+            if (!await writeGenerationLockHeartbeat(lock)) {
+                return { removed, inUse, lockLost: true };
             }
             try {
                 await fs.promises.unlink(filePath);
@@ -2123,8 +2157,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // removed (outputs of another workspace sharing the directory are
     // preserved).
     const orphanCleanup: OrphanCleanupResult = await removeOrphanedModuleFiles(
-        targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, log);
+        targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, lock, log);
     result.removed = orphanCleanup.removed;
+    if (orphanCleanup.lockLost) {
+        log("module interface file generation aborted: the generation lock was taken over by another process");
+        return {
+            generated: [],
+            skipped: [...interfaceFilePaths],
+            failed: [],
+            removed: orphanCleanup.removed,
+            lockContended: true
+        };
+    }
     // The orphaned outputs that are in use are reported like the outputs a
     // compilation could not replace (see outputsInUse); their records are
     // kept, so that the next generation removes the files once released.
@@ -2215,8 +2259,17 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         log("module interface file generation aborted: the generation lock was taken over by another process");
         result.generated = Array.from(everCompiled);
         for (const pendingUnit of pending) {
-            if (!everCompiled.has(pendingUnit) && !lastError.has(pendingUnit)) {
+            if (!everCompiled.has(pendingUnit) && !lastError.has(pendingUnit)
+                && !result.failed.some(failure => failure.file === pendingUnit)
+                && !result.skipped.includes(pendingUnit)) {
                 result.skipped.push(pendingUnit);
+            }
+        }
+        for (const deferredUnit of deferredUnits) {
+            if (!everCompiled.has(deferredUnit)
+                && !result.failed.some(failure => failure.file === deferredUnit)
+                && !result.skipped.includes(deferredUnit)) {
+                result.skipped.push(deferredUnit);
             }
         }
         result.lockContended = true;
@@ -2350,24 +2403,46 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 continue;
             }
             // The module interface file this unit's compilation would replace
-            // must be replaceable. On Windows the IntelliSense engine keeps a
-            // module interface file it has read mapped for the lifetime of
-            // its process, permitting other readers only: the file can then
-            // be neither overwritten nor renamed over while the language
-            // server runs. The compilation is not attempted in that case --
-            // it would fail on its output file -- and the file is reported
-            // through outputsInUse: the caller regenerates once the files
-            // are released (the extension stops the language server for it).
+            // must be safely replaceable. The IntelliSense engine keeps a
+            // module interface file it has read memory-mapped for the
+            // lifetime of its process: on Windows that denies write access,
+            // while on Linux/macOS POSIX permits writes and the EDG front end
+            // opens the output in binary write mode ("wb"), truncating the
+            // file under any live mapping and risking partial reads or
+            // SIGBUS. On Windows, sharing violations reveal mapped files
+            // directly; on Linux/macOS, when deferExistingOutputs is set
+            // (the language server is running), any existing candidate output
+            // is deferred and reported through outputsInUse so the caller
+            // stops the language server before regenerating.
+            const candidates: string[] = moduleCandidates.get(interfaceFilePath) ?? [];
             const predictedModuleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
-            if (process.platform === "win32" && predictedModuleFileName !== undefined) {
-                const predictedModuleFile: string = path.join(targetDir, `${predictedModuleFileName}.eifc`);
-                if (fs.existsSync(predictedModuleFile) && await isFileInUse(predictedModuleFile)) {
-                    outputsInUse.push(predictedModuleFile);
-                    deferredUnits.add(interfaceFilePath);
-                    pending.delete(interfaceFilePath);
-                    log(`cannot replace the module interface file of ${path.basename(interfaceFilePath)}: ${path.basename(predictedModuleFile)} is in use by another process`);
-                    continue;
+            const candidateNames: string[] = candidates.length > 0 ? candidates
+                : predictedModuleFileName !== undefined ? [predictedModuleFileName] : [];
+            const inUseOutputsForUnit: string[] = [];
+            if (candidateNames.length > 0 && (process.platform === "win32" || options.deferExistingOutputs === true)) {
+                for (const candidateName of candidateNames) {
+                    const candidateFile: string = path.join(targetDir, `${candidateName}.eifc`);
+                    if (!fs.existsSync(candidateFile)) {
+                        continue;
+                    }
+                    if (options.deferExistingOutputs === true || (process.platform === "win32" && await isFileInUse(candidateFile))) {
+                        inUseOutputsForUnit.push(candidateFile);
+                    }
                 }
+            }
+            if (inUseOutputsForUnit.length > 0) {
+                for (const inUseOutput of inUseOutputsForUnit) {
+                    if (!outputsInUse.includes(inUseOutput)) {
+                        outputsInUse.push(inUseOutput);
+                    }
+                }
+                deferredUnits.add(interfaceFilePath);
+                pending.delete(interfaceFilePath);
+                const fileNames: string = inUseOutputsForUnit.map((file: string): string => path.basename(file)).join(", ");
+                log(options.deferExistingOutputs === true
+                    ? `deferring replacement of the module interface file of ${path.basename(interfaceFilePath)}: ${fileNames} may be mapped by the running language server`
+                    : `cannot replace the module interface file of ${path.basename(interfaceFilePath)}: ${fileNames} is in use by another process`);
+                continue;
             }
             // Verify the lock ownership BEFORE each invocation (in addition
             // to the check after it): a takeover that happened while another
@@ -2395,7 +2470,6 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // a clock-skewed filesystem -- must never be mistaken for an
             // output of this compilation, not even when spawning the
             // compiler fails.)
-            const candidates: string[] = moduleCandidates.get(interfaceFilePath) ?? [];
             const candidateOutputsBefore: Map<string, OutputIdentity | undefined> = new Map<string, OutputIdentity | undefined>();
             for (const candidate of candidates) {
                 const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
@@ -2411,33 +2485,81 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
-            const outputIdentityBefore: OutputIdentity | undefined = expectedOutput
-                ? candidateOutputsBefore.get(expectedOutput) : undefined;
-            const spawned: CompilerInvocationResult = await invokeCompiler(
-                options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
-                // While the compiler runs, the generation lock ownership is
-                // re-checked (and the heartbeat refreshed) periodically: a
-                // takeover mid-invocation kills the compiler instead of
-                // letting it write to a directory owned by another process.
-                (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned));
-            // Verify the lock ownership BEFORE processing the invocation's
-            // result: a takeover during the invocation means this run no
-            // longer owns the directory. Its output -- freshly written or
-            // partial -- belongs to the new owner's timeline now: it must
-            // not be recorded as this run's output, and the failure cleanup
-            // must not delete it (the new owner may already have rewritten
-            // it; mistaking that file for this run's partial output would
-            // delete the new owner's output).
-            if (!await writeGenerationLockHeartbeat(lock)) {
-                return abortOnLostLock();
-            }
-            // The candidate files this invocation CREATED or CHANGED
-            // (size, mtime, or content digest) -- see outputFileChanged.
+            // On POSIX, the EDG front end opens its output in binary write
+            // mode ("wb"), truncating an existing file in place: any process
+            // that still has the old file mapped (an exiting IntelliSense
+            // worker, or another window's language server sharing targetDir)
+            // would hit partial reads or SIGBUS. Moving pre-existing
+            // non-imported candidate outputs aside keeps their old inodes
+            // intact while the compiler creates a fresh inode; if the
+            // compiler does not write a candidate, its backup is moved back.
+            const movedAsideBackups: Map<string, string> = new Map<string, string>();
+            let spawned: CompilerInvocationResult;
             const changedCandidateFiles: string[] = [];
-            for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
-                if (await outputFileChanged(candidateFile, identityBefore)) {
-                    changedCandidateFiles.push(candidateFile);
+            try {
+                if (process.platform !== "win32") {
+                    const dependencySet: Set<string> = new Set<string>(inputSnapshot.dependencies.map(dep => path.resolve(dep)));
+                    let backupIndex: number = 0;
+                    for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
+                        if (identityBefore === undefined || dependencySet.has(path.resolve(candidateFile))) {
+                            continue;
+                        }
+                        const backupFile: string = path.join(targetDir, `${moduleBackupPrefix}${process.pid}.${Date.now()}.${++backupIndex}.${path.basename(candidateFile)}`);
+                        try {
+                            await fs.promises.rename(candidateFile, backupFile);
+                            movedAsideBackups.set(candidateFile, backupFile);
+                        } catch {
+                            // If moving aside failed (e.g. file vanished), proceed directly.
+                        }
+                    }
                 }
+                spawned = await invokeCompiler(
+                    options.compilerPath, [...compilerArgs, interfaceFilePath], targetDir,
+                    // While the compiler runs, the generation lock ownership is
+                    // re-checked (and the heartbeat refreshed) periodically: a
+                    // takeover mid-invocation kills the compiler instead of
+                    // letting it write to a directory owned by another process.
+                    (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned));
+                // Verify the lock ownership BEFORE processing the invocation's
+                // result: a takeover during the invocation means this run no
+                // longer owns the directory. Its output -- freshly written or
+                // partial -- belongs to the new owner's timeline now: it must
+                // not be recorded as this run's output, and the failure cleanup
+                // must not delete it (the new owner may already have rewritten
+                // it; mistaking that file for this run's partial output would
+                // delete the new owner's output).
+                if (!await writeGenerationLockHeartbeat(lock)) {
+                    for (const backupFile of movedAsideBackups.values()) {
+                        await fs.promises.unlink(backupFile).catch(() => undefined);
+                    }
+                    movedAsideBackups.clear();
+                    return abortOnLostLock();
+                }
+                // The candidate files this invocation CREATED or CHANGED
+                // (size, mtime, or content digest) -- see outputFileChanged.
+                for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
+                    const backupFile: string | undefined = movedAsideBackups.get(candidateFile);
+                    if (backupFile !== undefined) {
+                        movedAsideBackups.delete(candidateFile);
+                        if (fs.existsSync(candidateFile)) {
+                            changedCandidateFiles.push(candidateFile);
+                            await fs.promises.unlink(backupFile).catch(() => undefined);
+                        } else {
+                            await fs.promises.rename(backupFile, candidateFile).catch(() => undefined);
+                        }
+                    } else if (await outputFileChanged(candidateFile, identityBefore)) {
+                        changedCandidateFiles.push(candidateFile);
+                    }
+                }
+            } finally {
+                for (const [candidateFile, backupFile] of movedAsideBackups) {
+                    if (fs.existsSync(candidateFile)) {
+                        await fs.promises.unlink(backupFile).catch(() => undefined);
+                    } else {
+                        await fs.promises.rename(backupFile, candidateFile).catch(() => undefined);
+                    }
+                }
+                movedAsideBackups.clear();
             }
             // Remove the compiler by-products this invocation CREATED or
             // CHANGED (see getCompilerByProductFiles): they have no use for
@@ -2475,7 +2597,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // which would satisfy a naive "mtime >= invocation start"
                 // check -- is not this invocation's output.
                 let producedByThisInvocation: boolean = expectedOutput !== ""
-                    && await outputFileChanged(expectedOutput, outputIdentityBefore);
+                    && changedCandidateFiles.includes(expectedOutput);
                 if (!producedByThisInvocation && ambiguousModuleUnits.has(interfaceFilePath)) {
                     // The unit's module declaration is conditionally
                     // ambiguous and the compiler did not produce the
@@ -2862,6 +2984,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         units,
         failedSources: result.failed.map(failure => failure.file)
     };
+    // Recheck lock ownership right before writing the metadata: an all-skip
+    // (or all-deferred / zero-unit) generation never entered the compilation
+    // branch's lock checks, and a host suspension past the stale-lock timeout
+    // may have let another window take over the lock. A preempted run must
+    // not overwrite the new owner's metadata or report completion.
+    if (!await writeGenerationLockHeartbeat(lock)) {
+        return abortOnLostLock();
+    }
     await writeGenerationMetadata(targetDir, metadataToWrite);
     // The run examined every output it needed to: its list of the outputs
     // in use is complete.

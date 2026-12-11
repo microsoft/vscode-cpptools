@@ -1179,6 +1179,7 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock"), dir, artifactFiles), true);
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock", "owner"), dir, artifactFiles), true);
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock.stale.1.2"), dir, artifactFiles), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-backup.1.2.1.math.eifc"), dir, artifactFiles), true);
         // Any other file under the output directory is a compilation
         // input (e.g. a macro-included header living there), and anything
         // outside the directory is unrelated: neither is an artifact.
@@ -1519,6 +1520,96 @@ describe('module file generation configuration invalidation', () => {
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(source, sourceText("export int add(int a, int b);\n"));
         strictEqual((await generateModuleFiles(assumeUnchanged, [source], dir, () => {})).generated.length, 1, "rebuilt after its source changed");
+    });
+
+    it('defers replacing existing outputs when deferExistingOutputs is set and rebuilds once cleared', async () => {
+        const dir: string = makeTempDir();
+        const mathSource: string = path.join(dir, "math.cppm");
+        const extraSource: string = path.join(dir, "extra.cppm");
+        const ambiguousSource: string = path.join(dir, "ambiguous.cppm");
+        const mathModuleFile: string = path.join(dir, "math.eifc");
+        const extraModuleFile: string = path.join(dir, "extra.eifc");
+        const altModuleFile: string = path.join(dir, "alt_mod.eifc");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        fs.writeFileSync(mathSource, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        const baseOptions: ModuleCompilerOptions = {
+            compilerPath: compiler,
+            extraArgs: ["-DBUILT_WITH=1"],
+            cppStandard: "c++20",
+            deferExistingOutputs: true
+        };
+
+        // First generation: math.eifc does not exist yet, so it compiles
+        // immediately even with deferExistingOutputs set.
+        const initial: ModuleFileGenerationResult = await generateModuleFiles(baseOptions, [mathSource], dir, () => {});
+        deepStrictEqual(initial.generated, [mathSource]);
+        deepStrictEqual(initial.outputsInUse, []);
+        strictEqual(fs.existsSync(mathModuleFile), true);
+        const originalContent: string = fs.readFileSync(mathModuleFile, "utf8");
+        const originalMtimeMs: number = fs.statSync(mathModuleFile).mtimeMs;
+
+        // An up-to-date existing output is skipped without deferring.
+        const upToDate: ModuleFileGenerationResult = await generateModuleFiles(baseOptions, [mathSource], dir, () => {});
+        deepStrictEqual(upToDate.generated, []);
+        deepStrictEqual(upToDate.skipped, [mathSource]);
+        deepStrictEqual(upToDate.outputsInUse, []);
+
+        // Adding a brand-new unit while math.cppm is stale: the brand-new
+        // unit (no existing .eifc) compiles immediately while math.cppm is
+        // deferred without touching math.eifc or overwriting its recorded
+        // configuration.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(mathSource, "export module math;\nexport int add(int a, int b);\n");
+        fs.writeFileSync(extraSource, "export module extra;\n");
+        const multiCompiler: string = path.join(dir, process.platform === "win32" ? "multiCompiler.cmd" : "multiCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(multiCompiler, `@echo off\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo rebuilt > "%%~na.eifc"\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(multiCompiler, `#!/bin/sh\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo rebuilt > "$name.eifc" ;;\n    esac\ndone\nexit 0\n`);
+            fs.chmodSync(multiCompiler, "755");
+        }
+        const changedOptions: ModuleCompilerOptions = {
+            compilerPath: multiCompiler,
+            extraArgs: ["-DBUILT_WITH=2"],
+            cppStandard: "c++23",
+            deferExistingOutputs: true
+        };
+        const deferred: ModuleFileGenerationResult = await generateModuleFiles(changedOptions, [extraSource, mathSource], dir, () => {});
+        deepStrictEqual(deferred.generated, [extraSource]);
+        deepStrictEqual(deferred.failed, []);
+        deepStrictEqual(deferred.outputsInUse, [mathModuleFile]);
+        strictEqual(fs.existsSync(extraModuleFile), true);
+        strictEqual(fs.readFileSync(mathModuleFile, "utf8"), originalContent, "deferred output must not be modified or truncated");
+        strictEqual(fs.statSync(mathModuleFile).mtimeMs, originalMtimeMs);
+        const retainedRecord: { extraArgs: string[]; cppStandard: string | undefined } =
+            JSON.parse(fs.readFileSync(metadataFile, "utf8")).units[mathSource];
+        deepStrictEqual(retainedRecord.extraArgs, ["-DBUILT_WITH=1"]);
+        strictEqual(retainedRecord.cppStandard, "c++20");
+
+        // A conditionally ambiguous unit whose non-predicted candidate output
+        // already exists on disk is also deferred so the compiler cannot
+        // truncate that candidate in place.
+        fs.writeFileSync(ambiguousSource, "#ifdef ALT\nexport module alt_mod;\n#else\nexport module primary_mod;\n#endif\n");
+        fs.writeFileSync(altModuleFile, "existing-alt");
+        const ambiguousDeferred: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...changedOptions, deferExistingOutputs: true },
+            [ambiguousSource], dir, () => {});
+        deepStrictEqual(ambiguousDeferred.generated, []);
+        deepStrictEqual(ambiguousDeferred.outputsInUse, [altModuleFile]);
+        strictEqual(fs.readFileSync(altModuleFile, "utf8"), "existing-alt");
+
+        // Once the language server is stopped (deferExistingOutputs: false),
+        // the deferred unit is rebuilt and outputsInUse is empty.
+        const rebuilt: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...changedOptions, deferExistingOutputs: false },
+            [extraSource, mathSource], dir, () => {});
+        deepStrictEqual(rebuilt.generated, [mathSource]);
+        deepStrictEqual(rebuilt.outputsInUse, []);
+        const updatedRecord: { extraArgs: string[]; cppStandard: string | undefined } =
+            JSON.parse(fs.readFileSync(metadataFile, "utf8")).units[mathSource];
+        deepStrictEqual(updatedRecord.extraArgs, ["-DBUILT_WITH=2"]);
+        strictEqual(updatedRecord.cppStandard, "c++23");
     });
 
     /**
@@ -2281,6 +2372,105 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
         } finally {
             compilerInvocationTimeouts.lockMonitorIntervalMs = originalMonitorIntervalMs;
+        }
+    });
+
+    it('does not overwrite metadata when the generation lock is taken over during an all-skip run', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: [], cppStandard: undefined };
+
+        // First run builds math.eifc so the second run is an all-skip run.
+        const initial: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(initial.generated, [source]);
+
+        // Simulate another window taking over the lock and writing its own
+        // metadata while this run is checking the cached unit (an all-skip
+        // run never enters the compilation branch's lock checks).
+        const otherWindowMetadata: string = JSON.stringify({
+            units: {
+                [path.join(dir, "other_window.cppm")]: {
+                    file: "other_window.eifc",
+                    compilerPath: compiler,
+                    extraArgs: [],
+                    dependencies: []
+                }
+            },
+            failedSources: []
+        });
+        const originalReadFile: typeof fs.promises.readFile = fs.promises.readFile;
+        let hijacked: boolean = false;
+        (fs.promises as { readFile: typeof fs.promises.readFile }).readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
+            const result = await originalReadFile.apply(fs.promises, args);
+            if (!hijacked && String(args[0]) === source && fs.existsSync(lockPath)) {
+                hijacked = true;
+                fs.writeFileSync(path.join(lockPath, "owner"), "424242 9999999999999");
+                fs.writeFileSync(metadataFile, otherWindowMetadata);
+            }
+            return result;
+        }) as typeof fs.promises.readFile;
+        try {
+            const preempted: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+            strictEqual(hijacked, true, "expected the takeover hook to fire during cached-unit inspection");
+            strictEqual(preempted.lockContended, true);
+            strictEqual(preempted.generated.length, 0);
+            strictEqual(preempted.outputsInUse, undefined);
+            strictEqual(fs.readFileSync(metadataFile, "utf8"), otherWindowMetadata,
+                "preempted all-skip run must not overwrite the new lock owner's metadata");
+            strictEqual(fs.existsSync(lockPath), true, "preempted run must not release the new owner's lock");
+        } finally {
+            (fs.promises as { readFile: typeof fs.promises.readFile }).readFile = originalReadFile;
+        }
+    });
+
+    it('does not remove an orphan or overwrite metadata when the generation lock is taken over before orphan cleanup', async () => {
+        const dir: string = makeTempDir();
+        const orphanSource: string = path.join(dir, "orphan.cppm");
+        const keepSource: string = path.join(dir, "keep.cppm");
+        const orphanModuleFile: string = path.join(dir, "orphan.eifc");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.writeFileSync(orphanSource, "export module orphan;\n");
+        fs.writeFileSync(keepSource, "export module keep;\n");
+        const compiler: string = path.join(dir, process.platform === "win32" ? "twoUnitCompiler.cmd" : "twoUnitCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(compiler, `@echo off\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo fake > "%%~na.eifc"\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(compiler, `#!/bin/sh\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo fake > "$name.eifc" ;;\n    esac\ndone\nexit 0\n`);
+            fs.chmodSync(compiler, "755");
+        }
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: [], cppStandard: undefined };
+        strictEqual((await generateModuleFiles(options, [orphanSource, keepSource], dir, () => {})).generated.length, 2);
+        fs.unlinkSync(orphanSource);
+
+        // Take over the lock while keepSource is being scanned, right before
+        // orphan cleanup would unlink orphan.eifc.
+        const originalReadFile: typeof fs.promises.readFile = fs.promises.readFile;
+        let hijacked: boolean = false;
+        (fs.promises as { readFile: typeof fs.promises.readFile }).readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
+            const result = await originalReadFile.apply(fs.promises, args);
+            if (!hijacked && String(args[0]) === keepSource && fs.existsSync(lockPath)) {
+                hijacked = true;
+                fs.writeFileSync(path.join(lockPath, "owner"), "424242 9999999999999");
+            }
+            return result;
+        }) as typeof fs.promises.readFile;
+        const metadataBefore: string = fs.readFileSync(metadataFile, "utf8");
+        try {
+            const preempted: ModuleFileGenerationResult = await generateModuleFiles(options, [keepSource], dir, () => {});
+            strictEqual(hijacked, true);
+            strictEqual(preempted.lockContended, true);
+            strictEqual(preempted.outputsInUse, undefined);
+            strictEqual(preempted.removed.length, 0);
+            strictEqual(fs.existsSync(orphanModuleFile), true, "preempted run must not unlink files after losing the lock");
+            strictEqual(fs.readFileSync(metadataFile, "utf8"), metadataBefore);
+            strictEqual(fs.existsSync(lockPath), true);
+        } finally {
+            (fs.promises as { readFile: typeof fs.promises.readFile }).readFile = originalReadFile;
         }
     });
 

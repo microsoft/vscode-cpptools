@@ -1040,10 +1040,20 @@ export class DefaultClient implements Client {
      */
     private static moduleFileGeneratedWithStoppedServer: boolean = false;
     /**
-     * Whether this client's next generation may take the inputs of the units
-     * with unknowable dependencies as unchanged since the generation with
-     * the language server stopped that precedes it (see
-     * moduleFileGeneratedWithStoppedServer): set when the client is
+     * The effective C++ standard used by the last stopped-server generation
+     * (see moduleFileGeneratedWithStoppedServer).
+     */
+    private static moduleFileStoppedGenerationStandard: string | undefined = undefined;
+    /**
+     * Stamps of the polled files captured right before the last
+     * stopped-server generation, so the recreated client can tell whether a
+     * polled file changed during that run.
+     */
+    private static moduleFileStoppedGenerationPolledStamps: ReadonlyMap<string, FileStamp | undefined> | undefined = undefined;
+    /**
+     * Whether this client's next generation may take the inputs as unchanged
+     * since the generation with the language server stopped that precedes it
+     * (see moduleFileGeneratedWithStoppedServer): set when the client is
      * recreated and nothing has been requested since that generation began;
      * cleared by the generation that begins, and by every regeneration
      * requested before it -- a request is a change.
@@ -3238,6 +3248,11 @@ export class DefaultClient implements Client {
         // with the stopped language server (see init).
         const inputsUnchangedSinceStoppedGeneration: boolean = this.moduleFileInputsUnchangedSinceStoppedGeneration && !languageServerStopped;
         this.moduleFileInputsUnchangedSinceStoppedGeneration = false;
+        const stoppedGenerationPolledStamps: ReadonlyMap<string, FileStamp | undefined> | undefined =
+            inputsUnchangedSinceStoppedGeneration ? DefaultClient.moduleFileStoppedGenerationPolledStamps : undefined;
+        if (!languageServerStopped) {
+            DefaultClient.moduleFileStoppedGenerationPolledStamps = undefined;
+        }
         const out: Logger = getOutputChannelLogger();
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
@@ -3259,18 +3274,45 @@ export class DefaultClient implements Client {
             // happened to record last.
             const stampsBeforeCompilation: ReadonlyMap<string, FileStamp | undefined> | undefined = languageServerStopped ? undefined
                 : await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
+            const polledChangedSinceStoppedGeneration: boolean = stoppedGenerationPolledStamps !== undefined
+                && changedFileStamps(stoppedGenerationPolledStamps, this.snapshotFileStamps(stoppedGenerationPolledStamps.keys())).length > 0;
+            if (inputsUnchangedSinceStoppedGeneration
+                && stampsBeforeCompilation !== undefined
+                && !polledChangedSinceStoppedGeneration
+                && DefaultClient.moduleFileOutputsLockedExternally.size === 0
+                && effectiveStandard === DefaultClient.moduleFileStoppedGenerationStandard) {
+                // Nothing has changed since the generation with the stopped
+                // language server that preceded this client's recreation (no
+                // watcher event, no polled input change, no standard change,
+                // and no externally locked output waiting for retry): the
+                // watchers, artifacts, and poll are now in place, and
+                // re-running the generator would either redundantly rebuild
+                // units with unknowable dependencies or re-defer a failed
+                // unit whose previous output still sits on disk (which would
+                // restart the language server in a loop).
+                return { generated: [], skipped: [...interfaceFiles], failed: [], removed: [], outputsInUse: [] };
+            }
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 {
                     ...generationSettings,
                     cppStandard: effectiveStandard,
-                    assumeUnknownDependenciesUnchanged: inputsUnchangedSinceStoppedGeneration
+                    assumeUnknownDependenciesUnchanged: inputsUnchangedSinceStoppedGeneration,
+                    // On Linux and macOS, POSIX permits overwriting a mapped
+                    // .eifc in place, which truncates the file under the
+                    // running language server's live mapping (partial reads
+                    // or SIGBUS): defer existing outputs while the language
+                    // server is running so they are regenerated with the
+                    // language server stopped, like mapped outputs on
+                    // Windows.
+                    deferExistingOutputs: !languageServerStopped && process.platform !== "win32"
                 },
                 interfaceFiles, generationSettings.targetDir, (message: string) => out.appendLine(message));
             if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
-                // Windows: the IntelliSense engine keeps a module interface
-                // file it has read mapped for the lifetime of its process,
-                // so the file cannot be replaced while the language server
-                // runs (see regenerateModuleFilesWithStoppedLanguageServer).
+                // The IntelliSense engine keeps a module interface file it
+                // has read memory-mapped for the lifetime of its process, so
+                // the file cannot be safely replaced while the language
+                // server runs (see
+                // regenerateModuleFilesWithStoppedLanguageServer).
                 const fileNames: string = result.outputsInUse.map((file: string): string => path.basename(file)).join(", ");
                 if (languageServerStopped) {
                     out.appendLine(`module interface files are in use even with the language server stopped (another process keeps them open): ${fileNames}. They are regenerated once they can be replaced again; the language server is not stopped for them again before that.`);
@@ -3295,18 +3337,18 @@ export class DefaultClient implements Client {
     }
 
     /**
-     * A generation found module interface files in use (Windows), or none any
-     * more. On Windows the IntelliSense engine keeps a module interface file
-     * it has read mapped for the lifetime of its process, permitting other
-     * readers only. Such a file can be neither overwritten nor removed while
-     * the language server runs -- closing the importing documents or
-     * restarting their IntelliSense does not release it -- so a module edited
-     * after one of its importers was parsed could never be regenerated. A
-     * generation that finds such files reports them (outputsInUse) instead
-     * of failing on them, and they are regenerated with the language server
-     * STOPPED, which releases every mapping: the server is stopped, the
-     * files are regenerated, and the clients are recreated (the new language
-     * server reads the regenerated files).
+     * A generation found module interface files that cannot be safely
+     * replaced while the language server runs, or none any more. The
+     * IntelliSense engine keeps a module interface file it has read
+     * memory-mapped for the lifetime of its process -- closing the importing
+     * documents or restarting their IntelliSense does not release it. On
+     * Windows such a file rejects writes; on Linux and macOS overwriting it
+     * in place truncates the file under the live mapping (partial reads or
+     * SIGBUS). A generation that finds such files reports them (outputsInUse)
+     * instead of overwriting them, and they are regenerated with the language
+     * server STOPPED, which releases every mapping: the server is stopped,
+     * the files are regenerated, and the clients are recreated (the new
+     * language server reads the regenerated files).
      */
     private handleModuleFileOutputsInUse(outputsInUse: readonly string[]): void {
         if (outputsInUse.length === 0) {
@@ -3401,15 +3443,23 @@ export class DefaultClient implements Client {
             }
             const out: Logger = getOutputChannelLogger();
             out.appendLine("regenerating the module interface files that are in use: stopping the language server to release them");
+            const polledStampsBeforeStoppedGeneration: Map<string, FileStamp | undefined> =
+                this.snapshotFileStamps(this.moduleFilePolledInputs.keys());
             // Requests and notifications issued meanwhile wait for the new
             // language server instead of failing against the stopped one
             // (see LanguageClient.ready): the recreated clients start it.
             languageClient.isStarted = false;
-            await Promise.resolve(DefaultClient.stopLanguageClient()).catch(logAndReturn.undefined);
+            // Wait (bounded) for the language server process to actually
+            // exit, not just for the LSP shutdown/exit handshake: on Linux
+            // and macOS, waitForFilesReleased cannot observe live mappings.
+            await Promise.resolve(languageClient ? languageClient.stopAndWaitForExit(moduleFileServerReleaseTimeoutMs) : undefined).catch(logAndReturn.undefined);
             try {
-                // Stopping returns once the exit request was sent: the
-                // process may still be releasing the files.
-                await waitForFilesReleased(this.moduleFileOutputsInUse, moduleFileServerReleaseTimeoutMs);
+                // On Windows, a child IntelliSense process (cpptools-srv) may
+                // still be closing its file handles briefly after the server
+                // exits.
+                if (process.platform === "win32") {
+                    await waitForFilesReleased(this.moduleFileOutputsInUse, moduleFileServerReleaseTimeoutMs);
+                }
                 const result: ModuleFileGenerationResult = await this.generateModuleInterfaceFiles(true /* languageServerStopped */);
                 // An output that is in use even now is held by another
                 // process: it holds back a further stop (see
@@ -3434,7 +3484,10 @@ export class DefaultClient implements Client {
                 // startup generation must not rebuild the units that are
                 // stale on the first check of every run, for the new
                 // language server to find their outputs in use.
-                DefaultClient.moduleFileGeneratedWithStoppedServer = result.lockContended !== true;
+                const stoppedGenerationSucceeded: boolean = result.lockContended !== true && result.outputsInUse !== undefined;
+                DefaultClient.moduleFileGeneratedWithStoppedServer = stoppedGenerationSucceeded;
+                DefaultClient.moduleFileStoppedGenerationStandard = stoppedGenerationSucceeded ? this.moduleFileGenerationStandard : undefined;
+                DefaultClient.moduleFileStoppedGenerationPolledStamps = stoppedGenerationSucceeded ? polledStampsBeforeStoppedGeneration : undefined;
                 if (result.lockContended === true) {
                     // Another extension host process owned the target
                     // directory: nothing was regenerated. The recreated
@@ -3459,6 +3512,8 @@ export class DefaultClient implements Client {
                     languageClient.isStarted = true;
                     // No recreated client will take this generation as its own.
                     DefaultClient.moduleFileGeneratedWithStoppedServer = false;
+                    DefaultClient.moduleFileStoppedGenerationStandard = undefined;
+                    DefaultClient.moduleFileStoppedGenerationPolledStamps = undefined;
                     logAndReturn.undefined(error);
                 });
             }
