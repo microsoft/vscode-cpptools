@@ -212,14 +212,15 @@ function stripInactivePreprocessorRegions(source: string): string {
                 takenStates.push(state);
                 return "";
             }
-            if (directive === "else" || directive === "elif") {
+            if (directive === "else" || directive === "elif" || directive === "elifdef" || directive === "elifndef") {
                 if (branchStates.length > 0) {
                     const taken: number = takenStates[takenStates.length - 1];
-                    if (directive === "elif") {
+                    if (directive === "elif" || directive === "elifdef" || directive === "elifndef") {
                         // This branch is active only when no earlier branch
                         // of the chain was selected and its own condition
-                        // holds.
-                        const evaluated: number = evaluateCondition(condition);
+                        // holds. For #elifdef/#elifndef, whether the macro is
+                        // defined is unknown (0), like #ifdef/#ifndef.
+                        const evaluated: number = directive === "elif" ? evaluateCondition(condition) : 0;
                         branchStates[branchStates.length - 1] =
                             taken === 1 ? -1
                             : evaluated === -1 ? -1
@@ -414,12 +415,31 @@ export function extractPreincludeFiles(extraArgs: string[]): string[] {
     return files;
 }
 
+/**
+ * Extract the module search directories from front-end-compatible compiler
+ * arguments: "--modules_directory <dir>" and "--modules_directory=<dir>".
+ */
+export function extractModuleDirs(extraArgs: string[]): string[] {
+    const dirs: string[] = [];
+    for (let i = 0; i < extraArgs.length; ++i) {
+        const arg: string = extraArgs[i];
+        if (arg === "--modules_directory" && i + 1 < extraArgs.length) {
+            dirs.push(extraArgs[i + 1]);
+        } else if (arg.startsWith("--modules_directory=")) {
+            dirs.push(arg.substring(arg.indexOf("=") + 1));
+        }
+    }
+    return dirs;
+}
+
 /** Options controlling the dependency scan of module interface units. */
 export interface ModuleDependencyScanOptions {
     /** Include directories, from "--include_directory", "--sys_include", and "-I" compiler arguments. */
     includeDirs?: string[];
     /** Forced include files, from "--preinclude" and "--preinclude_macros" compiler arguments. */
     preincludeFiles?: string[];
+    /** Module search directories, from "--modules_directory" compiler arguments. */
+    moduleDirs?: string[];
 }
 
 /** The result of collecting the tracked dependencies of a set of units. */
@@ -490,7 +510,7 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     let hasUnknownDependencies: boolean = false;
     for (const interfaceFilePath of interfaceFilePaths) {
         const scan: LocalDependencyScan = await collectLocalDependencies(
-            interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? []);
+            interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? [], scanOptions?.moduleDirs ?? []);
         hasUnknownDependencies = hasUnknownDependencies || scan.hasUnknownDependencies;
         for (const dependency of scan.dependencies) {
             if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === normalizedTargetDir) {
@@ -507,6 +527,10 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
             dependencies.add(dependency);
         }
         for (const candidate of scan.watchedCandidates) {
+            if (candidate.toLowerCase().endsWith(".eifc") && path.dirname(candidate) === normalizedTargetDir
+                && ownOutputs.has(path.join(normalizedTargetDir, path.basename(candidate)))) {
+                continue;
+            }
             dependencies.add(candidate);
         }
     }
@@ -827,13 +851,16 @@ function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string
  * afterwards, and the output's fresh timestamp would otherwise mask the
  * change.
  */
-async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions): Promise<InputSnapshot> {
+async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions,
+    owningModuleFileName?: string): Promise<InputSnapshot> {
     const mtimeOf: (filePath: string) => Promise<number> = async (filePath): Promise<number> => {
         const stat: fs.Stats | undefined = await fs.promises.stat(filePath).catch(() => undefined);
         return stat === undefined ? -1 : stat.mtimeMs;
     };
     const revisions: InputRevision[] = [{ path: interfaceFilePath, mtimeMs: await mtimeOf(interfaceFilePath) }];
-    const scan: LocalDependencyScan = await collectLocalDependencies(interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? []);
+    const scan: LocalDependencyScan = await collectLocalDependencies(
+        interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? [],
+        scanOptions.moduleDirs ?? [], owningModuleFileName);
     for (const dependency of scan.dependencies) {
         revisions.push({ path: dependency, mtimeMs: await mtimeOf(dependency) });
     }
@@ -1193,7 +1220,8 @@ interface LocalDependencyScan {
  * actual dependencies are unknown), and dependencies that cannot be
  * resolved are conservatively handled by the staleness check.
  */
-async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[], preincludeFiles: string[]): Promise<LocalDependencyScan> {
+async function collectLocalDependencies(sourcePath: string, targetDir: string, includeDirs: string[], preincludeFiles: string[],
+    moduleDirs: string[] = [], owningModuleFileName?: string): Promise<LocalDependencyScan> {
     const dependencies: string[] = [];
     const unresolvedIncludes: string[] = [];
     const watchedCandidates: string[] = [];
@@ -1201,11 +1229,49 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     let hasUnknownDependencies: boolean = false;
     const visited: Set<string> = new Set<string>();
     const thisSource: string = await fs.promises.readFile(sourcePath, "utf8").catch(() => "");
-    const owningModule: string | undefined = parseModuleName(thisSource);
-    // For "import :p;" (a partition import), the owning module's primary
-    // name (before any ':' of its own partition) is used.
-    const owningModulePrimary: string | undefined = owningModule === undefined ? undefined
-        : owningModule.substring(0, owningModule.indexOf(':') < 0 ? owningModule.length : owningModule.indexOf(':'));
+    // Primary module name(s) used to resolve relative partition imports
+    // ("import :p;"). When the caller supplies the unit's predicted or
+    // compiler-adopted module file name (e.g. "b" or "b-part"), resolve
+    // against that primary module name; otherwise (e.g. for dependency
+    // watching before compilation), conservatively track every candidate's
+    // primary module name so a conditional branch's partition is watched too.
+    const primaryOfModuleFileName: (fileName: string) => string = (fileName: string): string => {
+        const dashIndex: number = fileName.indexOf("-");
+        return dashIndex < 0 ? fileName : fileName.substring(0, dashIndex);
+    };
+    const owningModulePrimaries: string[] = [];
+    if (owningModuleFileName !== undefined) {
+        owningModulePrimaries.push(primaryOfModuleFileName(owningModuleFileName));
+    } else {
+        for (const candidate of parseModuleFileCandidates(thisSource)) {
+            const primary: string = primaryOfModuleFileName(candidate);
+            if (!owningModulePrimaries.includes(primary)) {
+                owningModulePrimaries.push(primary);
+            }
+        }
+    }
+
+    const moduleFileCandidates: (moduleFileBase: string, importingDir: string) => string[] =
+        (moduleFileBase: string, importingDir: string): string[] => {
+            // Match EDG's module search order for an import directive:
+            // 1. Directory containing the file with the import
+            // 2. Directories given by --modules_directory (in CLI order,
+            //    relative paths resolved against targetDir, the compiler's cwd)
+            // 3. targetDir (the output directory / EDG_MODULES_PATH)
+            const fileName: string = `${moduleFileBase}.eifc`;
+            const ordered: string[] = [
+                path.resolve(importingDir, fileName),
+                ...moduleDirs.map((dir: string): string => path.resolve(targetDir, dir, fileName)),
+                path.resolve(targetDir, fileName)
+            ];
+            const unique: string[] = [];
+            for (const candidate of ordered) {
+                if (!unique.includes(candidate)) {
+                    unique.push(candidate);
+                }
+            }
+            return unique;
+        };
 
     const includeCandidates: (includeName: string, quoted: boolean, includingDir: string) => string[] =
         (includeName, quoted, includingDir): string[] => {
@@ -1313,28 +1379,55 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // and ":") is allowed and normalized.
         const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
         for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gm"))) {
-            let name: string = normalizeModuleName(match[1]);
-            if (name.startsWith(':')) {
-                // A partition import: relative to the module of the importing unit.
-                if (!owningModulePrimary) {
-                    continue;
+            const rawName: string = normalizeModuleName(match[1]);
+            const resolvedModuleNames: string[] = [];
+            if (rawName.startsWith(':')) {
+                // A partition import: relative to the owning module's primary
+                // name(s) (see owningModulePrimaries).
+                const partition: string = rawName.substring(1);
+                for (const primary of owningModulePrimaries) {
+                    resolvedModuleNames.push(`${primary}-${partition}`);
                 }
-                name = `${owningModulePrimary}:${name.substring(1)}`;
+            } else {
+                const colonIndex: number = rawName.indexOf(':');
+                resolvedModuleNames.push(colonIndex > 0
+                    ? `${rawName.substring(0, colonIndex)}-${rawName.substring(colonIndex + 1)}`
+                    : rawName);
             }
-            const colonIndex: number = name.indexOf(':');
-            if (colonIndex > 0) {
-                name = `${name.substring(0, colonIndex)}-${name.substring(colonIndex + 1)}`;
-            }
-            const importedFile: string = path.join(targetDir, `${name}.eifc`);
-            dependencies.push(importedFile);
-            // Hash the imported module interface file's (binary) contents:
-            // the input fingerprint must cover them, so a replaced
-            // user-supplied or cross-workspace module file -- even a
-            // timestamp-preserving copy -- invalidates the importer
-            // independently of modification times.
-            const importedContent: Buffer | undefined = await fs.promises.readFile(importedFile).catch(() => undefined);
-            if (importedContent !== undefined) {
-                contentHashes.set(importedFile, createHash("sha1").update(importedContent).digest("hex"));
+            for (const moduleFileBase of resolvedModuleNames) {
+                const candidates: string[] = moduleFileCandidates(moduleFileBase, path.dirname(filePath));
+                const resolvedIndex: number = candidates.findIndex(candidate => fs.existsSync(candidate));
+                const targetCandidate: string = path.resolve(targetDir, `${moduleFileBase}.eifc`);
+                if (resolvedIndex !== -1) {
+                    const importedFile: string = candidates[resolvedIndex];
+                    dependencies.push(importedFile);
+                    // Watch higher-priority candidates (e.g. a shadowing
+                    // .eifc appearing in the source directory or an earlier
+                    // --modules_directory).
+                    watchedCandidates.push(...candidates.slice(0, resolvedIndex));
+                    // Hash the imported module interface file's (binary)
+                    // contents: the input fingerprint must cover them, so a
+                    // replaced user-supplied, SDK, or cross-workspace module
+                    // file -- even a timestamp-preserving copy -- invalidates
+                    // the importer independently of modification times.
+                    const importedContent: Buffer | undefined = await fs.promises.readFile(importedFile).catch(() => undefined);
+                    if (importedContent !== undefined) {
+                        contentHashes.set(importedFile, createHash("sha1").update(importedContent).digest("hex"));
+                    }
+                } else {
+                    // Not yet present on disk (e.g. another unit not yet
+                    // generated, or a missing external module): record the
+                    // target-directory path as the missing dependency and
+                    // watch all other candidate paths so a file appearing in
+                    // the source directory or --modules_directory triggers a
+                    // regeneration.
+                    dependencies.push(targetCandidate);
+                    for (const candidate of candidates) {
+                        if (candidate !== targetCandidate) {
+                            watchedCandidates.push(candidate);
+                        }
+                    }
+                }
             }
         }
     };
@@ -1473,7 +1566,8 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
             }
         }
         const scan: LocalDependencyScan = await collectLocalDependencies(
-            interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? []);
+            interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? [],
+            options?.moduleDirs ?? [], moduleFileName);
         if (treatUnresolvedAsStale) {
             if (scan.hasUnknownDependencies) {
                 // The scan encountered dependencies whose actual identity or
@@ -1653,6 +1747,12 @@ interface ModuleUnitGenerationRecord {
     file: string;
     /** The generation configuration used for the last successful generation of the unit. */
     compilerPath: string;
+    /**
+     * Revision fingerprint of the compiler executable (resolved real path,
+     * size, mtime, and content hash) so rebuilding or upgrading the compiler
+     * in place at the same path invalidates cached outputs.
+     */
+    compilerRevision?: string;
     extraArgs: string[];
     cppStandard: string | undefined;
     /** The resolved dependencies at the last successful generation (the resolved-identity check). */
@@ -1683,6 +1783,23 @@ interface ModuleUnitGenerationRecord {
     outputIdentity?: OutputIdentity;
 }
 
+/**
+ * The configuration and scanned input state of a unit's last failed
+ * compilation attempt: allows a post-stop startup run (when
+ * assumeUnknownDependenciesUnchanged is set) to skip re-deferring a unit that
+ * just failed with the exact same inputs while still validating every input
+ * revision against disk.
+ */
+interface FailedUnitRecord {
+    compilerPath: string;
+    compilerRevision?: string;
+    extraArgs: string[];
+    cppStandard: string | undefined;
+    dependencies: string[];
+    fingerprint: string;
+    unresolvedIncludes: string[];
+}
+
 /** Metadata tracking the state of the last generation, per interface source. */
 interface ModuleGenerationMetadata {
     /**
@@ -1701,6 +1818,11 @@ interface ModuleGenerationMetadata {
      * compilation can leave a partial file behind.
      */
     failedSources?: string[];
+    /**
+     * Per failed interface source: the configuration and input state of its
+     * last failed attempt (see FailedUnitRecord).
+     */
+    failedUnitRecords?: Record<string, FailedUnitRecord>;
 }
 
 /**
@@ -1744,6 +1866,7 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
             units[sourcePath] = {
                 file: rawRecord.file as string,
                 compilerPath: rawRecord.compilerPath,
+                compilerRevision: typeof rawRecord.compilerRevision === "string" ? rawRecord.compilerRevision : undefined,
                 extraArgs: rawRecord.extraArgs as string[],
                 cppStandard: typeof rawRecord.cppStandard === "string" ? rawRecord.cppStandard : undefined,
                 dependencies: Array.isArray(rawRecord.dependencies)
@@ -1770,7 +1893,36 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
     const failedSources: string[] | undefined = Array.isArray(raw.failedSources)
         ? (raw.failedSources as unknown[]).filter((failed: unknown): boolean => typeof failed === "string") as string[]
         : undefined;
-    return { units, failedSources };
+    let failedUnitRecords: Record<string, FailedUnitRecord> | undefined;
+    const rawFailedRecords: unknown = raw.failedUnitRecords;
+    if (rawFailedRecords !== null && typeof rawFailedRecords === "object") {
+        failedUnitRecords = {};
+        for (const [sourcePath, record] of Object.entries(rawFailedRecords as Record<string, unknown>)) {
+            if (record === null || typeof record !== "object") {
+                continue;
+            }
+            const rawRecord: Record<string, unknown> = record as Record<string, unknown>;
+            if (typeof rawRecord.compilerPath !== "string"
+                || !Array.isArray(rawRecord.extraArgs)
+                || typeof rawRecord.fingerprint !== "string") {
+                continue;
+            }
+            failedUnitRecords[sourcePath] = {
+                compilerPath: rawRecord.compilerPath,
+                compilerRevision: typeof rawRecord.compilerRevision === "string" ? rawRecord.compilerRevision : undefined,
+                extraArgs: (rawRecord.extraArgs as unknown[]).filter((arg: unknown): boolean => typeof arg === "string") as string[],
+                cppStandard: typeof rawRecord.cppStandard === "string" ? rawRecord.cppStandard : undefined,
+                dependencies: Array.isArray(rawRecord.dependencies)
+                    ? (rawRecord.dependencies as unknown[]).filter((dependency: unknown): boolean => typeof dependency === "string") as string[]
+                    : [],
+                fingerprint: rawRecord.fingerprint,
+                unresolvedIncludes: Array.isArray(rawRecord.unresolvedIncludes)
+                    ? (rawRecord.unresolvedIncludes as unknown[]).filter((includeName: unknown): boolean => typeof includeName === "string") as string[]
+                    : []
+            };
+        }
+    }
+    return { units, failedSources, failedUnitRecords };
 }
 
 /**
@@ -1809,16 +1961,83 @@ export async function getGenerationMetadataHash(targetDir: string): Promise<stri
 }
 
 /**
+ * Resolve a compiler command to an executable file on disk so its revision
+ * can be fingerprinted: paths with a separator are used directly, while bare
+ * command names are located on PATH (honoring PATHEXT on Windows).
+ */
+async function resolveCompilerExecutablePath(compilerPath: string): Promise<string | undefined> {
+    if (compilerPath.includes("/") || compilerPath.includes("\\") || path.isAbsolute(compilerPath)) {
+        return compilerPath;
+    }
+    const envPath: string = process.env.PATH ?? "";
+    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0);
+    const extensions: string[] = process.platform === "win32" && path.extname(compilerPath) === ""
+        ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => ext.length > 0)
+        : [""];
+    for (const dir of dirs) {
+        for (const ext of extensions) {
+            const candidate: string = path.join(dir, `${compilerPath}${ext}`);
+            try {
+                const stat: fs.Stats = await fs.promises.stat(candidate);
+                if (stat.isFile()) {
+                    return candidate;
+                }
+            } catch {
+                // Try the next candidate.
+            }
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Compute a revision fingerprint for the configured compiler executable
+ * (resolved real path, size, modification time, and content SHA-1) so that
+ * rebuilding or upgrading the compiler at the same path invalidates cached
+ * module interface files. Returns undefined when the executable cannot be
+ * located or read.
+ */
+async function computeCompilerRevision(compilerPath: string): Promise<string | undefined> {
+    const executablePath: string | undefined = await resolveCompilerExecutablePath(compilerPath);
+    if (executablePath === undefined) {
+        return undefined;
+    }
+    let stats: fs.Stats;
+    try {
+        stats = await fs.promises.stat(executablePath);
+        if (!stats.isFile()) {
+            return undefined;
+        }
+    } catch {
+        return undefined;
+    }
+    const realPath: string = await fs.promises.realpath(executablePath).catch(() => path.resolve(executablePath));
+    const digest: string | undefined = await new Promise<string | undefined>((resolve: (value: string | undefined) => void) => {
+        const hash = createHash("sha1");
+        const stream: fs.ReadStream = fs.createReadStream(executablePath);
+        stream.on("data", (chunk: Buffer | string) => hash.update(chunk));
+        stream.on("end", () => resolve(hash.digest("hex")));
+        stream.on("error", () => resolve(undefined));
+    });
+    if (digest === undefined) {
+        return undefined;
+    }
+    return createHash("sha1").update(`${realPath}\0${stats.size}\0${stats.mtimeMs}\0${digest}`).digest("hex");
+}
+
+/**
  * Determine whether the given unit record was produced with the current
  * generation configuration. When it does not, the unit is stale (it was
- * produced with a different compiler, arguments, or standard). The standard
- * is compared through the front-end arguments it selects: a changed setting
- * that selects the same arguments (e.g. the default standard cleared when
- * the front end's floor -- C++20 -- was selected already) must not rebuild
- * every unit.
+ * produced with a different compiler, compiler revision, arguments, or
+ * standard). The standard is compared through the front-end arguments it
+ * selects: a changed setting that selects the same arguments (e.g. the
+ * default standard cleared when the front end's floor -- C++20 -- was
+ * selected already) must not rebuild every unit.
  */
-function unitConfigMatches(record: ModuleUnitGenerationRecord, options: ModuleCompilerOptions): boolean {
+function unitConfigMatches(record: Pick<ModuleUnitGenerationRecord, "compilerPath" | "compilerRevision" | "extraArgs" | "cppStandard">,
+    options: ModuleCompilerOptions, compilerRevision: string | undefined): boolean {
     return record.compilerPath === options.compilerPath
+        && record.compilerRevision === compilerRevision
         && JSON.stringify(record.extraArgs) === JSON.stringify(options.extraArgs)
         && JSON.stringify(getEdgStandardArgs(record.cppStandard)) === JSON.stringify(getEdgStandardArgs(options.cppStandard));
 }
@@ -2179,18 +2398,20 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     }
 
     // The generation configuration is tracked per unit: a unit whose record
-    // was produced with a different configuration (compiler, arguments, or
-    // standard) is stale. This also covers outputs preserved from another
-    // workspace sharing the directory when this workspace's configuration
-    // later matches the other's last writer: the unit's own record still
-    // reflects the configuration it was actually built with. The forced
-    // staleness only applies to units that have not yet been compiled with
-    // the current configuration: after a successful compilation, normal
-    // dependency-based freshness checks resume for that unit.
+    // was produced with a different configuration (compiler, compiler
+    // revision, arguments, or standard) is stale. This also covers outputs
+    // preserved from another workspace sharing the directory when this
+    // workspace's configuration later matches the other's last writer: the
+    // unit's own record still reflects the configuration it was actually
+    // built with. The forced staleness only applies to units that have not
+    // yet been compiled with the current configuration: after a successful
+    // compilation, normal dependency-based freshness checks resume for that
+    // unit.
+    const compilerRevision: string | undefined = await computeCompilerRevision(options.compilerPath);
     let configChangedCount: number = 0;
     for (const interfaceFilePath of interfaceFilePaths) {
         const record: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
-        if (record !== undefined && !unitConfigMatches(record, options)) {
+        if (record !== undefined && !unitConfigMatches(record, options, compilerRevision)) {
             ++configChangedCount;
         }
     }
@@ -2212,11 +2433,20 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     const compilerArgs: string[] = [...getEdgStandardArgs(options.cppStandard), "--modules", "--module_interface", "--cpfe_only", ...options.extraArgs];
     const scanOptions: ModuleDependencyScanOptions = {
         includeDirs: extractIncludeDirs(options.extraArgs),
-        preincludeFiles: extractPreincludeFiles(options.extraArgs)
+        preincludeFiles: extractPreincludeFiles(options.extraArgs),
+        moduleDirs: extractModuleDirs(options.extraArgs)
     };
     const everCompiled: Set<string> = new Set<string>();
     const pending: Set<string> = new Set(interfaceFilePaths);
     const lastError: Map<string, string> = new Map<string, string>();
+    // The scanned inputs of each unit's latest compilation attempt, so a
+    // failed unit's exact input state can be recorded in failedUnitRecords.
+    const lastAttemptedInputs: Map<string, InputSnapshot> = new Map<string, InputSnapshot>();
+    // Units that failed in the preceding stopped-server generation and whose
+    // inputs and configuration are still identical on disk during a startup
+    // run with assumeUnknownDependenciesUnchanged: skipped without deferring
+    // (avoiding a restart loop) while preserving their failedSources entry.
+    const unchangedFailedUnits: Set<string> = new Set<string>();
     // The resolved dependency identities used by each successful
     // compilation in this run: subsequent re-checks and the metadata
     // compare against them, so a resolution change after a unit's
@@ -2347,6 +2577,35 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // (which would drop the recorded failure and skip the retry).
             const everCompiledThisRun: boolean = everCompiled.has(interfaceFilePath);
             const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+            // When this run follows a stopped-server generation with no
+            // intervening requests (assumeUnknownDependenciesUnchanged), a
+            // unit that just failed in that run may still have its previous
+            // .eifc on disk. Validate every input revision on disk against
+            // the failed attempt's snapshot: if nothing changed, skip
+            // retrying it on this startup run (retaining its failedSources
+            // record for the next ordinary run) instead of re-deferring it
+            // into an endless language-server restart loop.
+            if (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun && !lastError.has(interfaceFilePath)
+                && !inputsChanged.has(interfaceFilePath) && !outputOverwritten.has(interfaceFilePath)
+                && options.assumeUnknownDependenciesUnchanged === true) {
+                const failedRecord: FailedUnitRecord | undefined = metadata?.failedUnitRecords?.[interfaceFilePath];
+                if (failedRecord !== undefined && unitConfigMatches(failedRecord, options, compilerRevision)) {
+                    const currentScan: LocalDependencyScan = await collectLocalDependencies(
+                        interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? [],
+                        scanOptions.moduleDirs ?? [], moduleFileNames.get(interfaceFilePath));
+                    const depsMatch: boolean = [...currentScan.dependencies].sort().join("\0")
+                        === [...failedRecord.dependencies].sort().join("\0");
+                    const fingerprintMatches: boolean = inputFingerprint(interfaceFilePath, currentScan) === failedRecord.fingerprint;
+                    const unresolvedMatches: boolean = unresolvedIncludeSetKey(currentScan.unresolvedIncludes)
+                        === unresolvedIncludeSetKey(failedRecord.unresolvedIncludes);
+                    if (depsMatch && fingerprintMatches && unresolvedMatches) {
+                        unchangedFailedUnits.add(interfaceFilePath);
+                        pending.delete(interfaceFilePath);
+                        result.skipped.push(interfaceFilePath);
+                        continue;
+                    }
+                }
+            }
             const needsCompilation: boolean =
                 lastError.has(interfaceFilePath)
                 || inputsChanged.has(interfaceFilePath)
@@ -2355,7 +2614,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // this run says nothing about the file on disk now).
                 || outputOverwritten.has(interfaceFilePath)
                 || (previousRecord === undefined && !everCompiledThisRun)
-                || (previousRecord !== undefined && !unitConfigMatches(previousRecord, options) && !everCompiledThisRun)
+                || (previousRecord !== undefined && !unitConfigMatches(previousRecord, options, compilerRevision) && !everCompiledThisRun)
                 || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
                     ...scanOptions,
@@ -2455,7 +2714,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // not reflect the current source, and the output's fresh
             // timestamp would otherwise mask the change (the staleness
             // check compares mtimes). The unit is retried in that case.
-            const inputSnapshot: InputSnapshot = await snapshotInputRevisions(interfaceFilePath, targetDir, scanOptions);
+            const inputSnapshot: InputSnapshot = await snapshotInputRevisions(
+                interfaceFilePath, targetDir, scanOptions, moduleFileNames.get(interfaceFilePath));
+            lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
             inputsChanged.delete(interfaceFilePath);
             outputOverwritten.delete(interfaceFilePath);
             // The identities (size, mtime, AND content digest) of ALL the
@@ -2729,10 +2990,27 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // Retain the dependency identities and the input
                     // fingerprint this successful compilation consumed:
                     // subsequent re-checks and the metadata compare against
-                    // them.
-                    lastSuccessfulDependencies.set(interfaceFilePath, inputSnapshot.dependencies);
-                    lastSuccessfulFingerprints.set(interfaceFilePath, inputSnapshot.fingerprint);
-                    lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, inputSnapshot.unresolvedIncludes);
+                    // them. If a conditionally ambiguous unit adopted a
+                    // different module name than the one predicted before
+                    // invocation, re-scan with the adopted module name so
+                    // relative partition imports ("import :p;") record the
+                    // adopted module's partition file rather than the
+                    // predicted candidate's.
+                    const adoptedModuleName: string | undefined = moduleFileNames.get(interfaceFilePath);
+                    let recordedDependencies: string[] = inputSnapshot.dependencies;
+                    let recordedFingerprint: string = inputSnapshot.fingerprint;
+                    let recordedUnresolvedIncludes: string[] = inputSnapshot.unresolvedIncludes;
+                    if (adoptedModuleName !== undefined && adoptedModuleName !== predictedModuleFileName) {
+                        const adoptedScan: LocalDependencyScan = await collectLocalDependencies(
+                            interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? [],
+                            scanOptions.moduleDirs ?? [], adoptedModuleName);
+                        recordedDependencies = adoptedScan.dependencies;
+                        recordedFingerprint = inputFingerprint(interfaceFilePath, adoptedScan);
+                        recordedUnresolvedIncludes = adoptedScan.unresolvedIncludes;
+                    }
+                    lastSuccessfulDependencies.set(interfaceFilePath, recordedDependencies);
+                    lastSuccessfulFingerprints.set(interfaceFilePath, recordedFingerprint);
+                    lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, recordedUnresolvedIncludes);
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -2919,11 +3197,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // output fresh and skip the rebuild. Units of other workspaces sharing
     // the directory keep their own records.
     const units: Record<string, ModuleUnitGenerationRecord> = {};
+    const failedUnitRecords: Record<string, FailedUnitRecord> = {};
     for (const interfaceFilePath of interfaceFilePaths) {
         const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
         const failed: boolean = result.failed.some(failure => failure.file === interfaceFilePath);
+        const unchangedFailed: boolean = unchangedFailedUnits.has(interfaceFilePath);
         const deferred: boolean = deferredUnits.has(interfaceFilePath);
-        if (moduleFileName && !failed && !deferred) {
+        if (moduleFileName && !failed && !unchangedFailed && !deferred) {
             // The identity of the output this run produced (stat'ed now,
             // while the lock is held): a mismatch on the next run's check
             // means a different generator rewrote the file. Units skipped as
@@ -2935,6 +3215,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             units[interfaceFilePath] = {
                 file: `${moduleFileName}.eifc`,
                 compilerPath: options.compilerPath,
+                compilerRevision,
                 extraArgs: options.extraArgs,
                 cppStandard: options.cppStandard,
                 dependencies: lastSuccessfulDependencies.get(interfaceFilePath)
@@ -2946,7 +3227,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ?? metadata?.units?.[interfaceFilePath]?.unresolvedIncludes,
                 outputIdentity
             };
-        } else if (failed || deferred) {
+        } else if (failed || unchangedFailed || deferred) {
             // A failed rebuild, or one deferred because the output is in
             // use: retain the last successful record while its output still
             // exists, so the obsolete module interface file remains owned
@@ -2956,6 +3237,25 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
             if (previousRecord !== undefined && fs.existsSync(path.join(targetDir, previousRecord.file))) {
                 units[interfaceFilePath] = previousRecord;
+            }
+            if (unchangedFailed) {
+                const previousFailedRecord: FailedUnitRecord | undefined = metadata?.failedUnitRecords?.[interfaceFilePath];
+                if (previousFailedRecord !== undefined) {
+                    failedUnitRecords[interfaceFilePath] = previousFailedRecord;
+                }
+            } else if (failed && !inputsChanged.has(interfaceFilePath) && !outputOverwritten.has(interfaceFilePath)) {
+                const attempted: InputSnapshot | undefined = lastAttemptedInputs.get(interfaceFilePath);
+                if (attempted !== undefined) {
+                    failedUnitRecords[interfaceFilePath] = {
+                        compilerPath: options.compilerPath,
+                        compilerRevision,
+                        extraArgs: options.extraArgs,
+                        cppStandard: options.cppStandard,
+                        dependencies: attempted.dependencies,
+                        fingerprint: attempted.fingerprint,
+                        unresolvedIncludes: attempted.unresolvedIncludes
+                    };
+                }
             }
         }
     }
@@ -2980,9 +3280,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             units[sourcePath] = record;
         }
     }
+    const persistedFailedSources: string[] = [
+        ...result.failed.map(failure => failure.file),
+        ...unchangedFailedUnits
+    ];
     const metadataToWrite: ModuleGenerationMetadata = {
         units,
-        failedSources: result.failed.map(failure => failure.file)
+        failedSources: persistedFailedSources,
+        failedUnitRecords: Object.keys(failedUnitRecords).length > 0 ? failedUnitRecords : undefined
     };
     // Recheck lock ownership right before writing the metadata: an all-skip
     // (or all-deferred / zero-unit) generation never entered the compilation
@@ -3005,13 +3310,30 @@ interface CompilerInvocationResult {
     output: string;
 }
 
-function quoteForCmd(arg: string): string {
-    // cmd.exe quoting: quote arguments that could contain spaces or
-    // characters that cmd interprets.
-    if (/[ &|<>^"%,;]/.test(arg) || arg.includes(' ')) {
-        return `"${arg.replace(/"/g, '""')}"`;
+function quoteForCmd(arg: string, pctEnvVar?: string): string {
+    // cmd.exe quoting: double quotes alone do NOT stop %NAME% expansion on a
+    // cmd.exe /c command line. Replacing each literal '%' with %<pctEnvVar>%
+    // (where <pctEnvVar> is set to "%" in the child environment) preserves
+    // every percent sign because cmd.exe expands %VAR% in a single
+    // non-recursive pass before parsing quotes and command arguments.
+    const escapedPct: string = pctEnvVar !== undefined ? arg.replace(/%/g, `%${pctEnvVar}%`) : arg;
+    if (arg.length === 0 || /[ &|<>^"%,;=!()]/.test(arg)) {
+        return `"${escapedPct.replace(/"/g, '""')}"`;
     }
-    return arg;
+    return escapedPct;
+}
+
+/** Pick an environment variable name not already present in env (case-insensitively on Windows). */
+function pickUnusedCmdEnvVar(baseName: string, env: NodeJS.ProcessEnv): string {
+    const existingLower: Set<string> = new Set<string>(Object.keys(env).map(key => key.toLowerCase()));
+    if (!existingLower.has(baseName.toLowerCase())) {
+        return baseName;
+    }
+    let suffix: number = 1;
+    while (existingLower.has(`${baseName}_${suffix}`.toLowerCase())) {
+        ++suffix;
+    }
+    return `${baseName}_${suffix}`;
 }
 
 /**
@@ -3136,9 +3458,17 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
             // "C:\Program Files\tools\compiler.cmd", would fail to launch).
             // With /s, cmd.exe strips the outermost quotes of the string
             // after /c and executes the rest verbatim.
-            const command: string = [compilerPath, ...args].map(quoteForCmd).join(" ");
+            const allTokens: string[] = [compilerPath, ...args];
+            const hasPercent: boolean = allTokens.some(token => token.includes("%"));
+            const pctEnvVar: string | undefined = hasPercent ? pickUnusedCmdEnvVar("__CPPTOOLS_CMD_PCT", process.env) : undefined;
+            const childEnv: NodeJS.ProcessEnv | undefined = pctEnvVar !== undefined
+                ? { ...process.env, [pctEnvVar]: "%" }
+                : undefined;
+            const command: string = allTokens.map(token => quoteForCmd(token, pctEnvVar)).join(" ");
             child = spawn(process.env.comspec ?? "cmd.exe", ["/d", "/s", "/c", `"${command}"`],
-                { cwd, windowsVerbatimArguments: true });
+                childEnv !== undefined
+                    ? { cwd, windowsVerbatimArguments: true, env: childEnv }
+                    : { cwd, windowsVerbatimArguments: true });
         } else {
             // On non-Windows platforms the compiler runs in its own process
             // group so that a timeout can kill the whole tree.

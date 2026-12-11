@@ -16,6 +16,7 @@ import {
     externalLockMaxRetryMs,
     externallyLockedOutputRetryMs,
     extractIncludeDirs,
+    extractModuleDirs,
     extractPreincludeFiles,
     generateModuleFiles,
     generationLockTimeouts,
@@ -159,6 +160,17 @@ describe('module name parsing', () => {
         // "#if 1 / #elif 1 / #else": an earlier branch was taken, so the
         // #elif branch is inactive even though its condition holds.
         strictEqual(parseModuleName("#if 1\nexport module first;\n#elif 1\nexport module second;\n#else\nexport module else_branch;\n#endif\n"), "first");
+        // "#elifdef" and "#elifndef": potentially active when no earlier
+        // branch was known taken, and inactive after "#if 1".
+        deepStrictEqual(
+            parseModuleFileCandidates("#if 0\nexport module inactive;\n#elifdef ENABLE_API\nexport module api;\n#endif\n"),
+            ["api"]);
+        deepStrictEqual(
+            parseModuleFileCandidates("#if 0\nexport module inactive;\n#elifndef DISABLE_API\nexport module fallback_api;\n#endif\n"),
+            ["fallback_api"]);
+        deepStrictEqual(
+            parseModuleFileCandidates("#if 1\nexport module primary;\n#elifdef ENABLE_API\nexport module ignored;\n#elifndef DISABLE_API\nexport module ignored2;\n#endif\n"),
+            ["primary"]);
     });
 
     it('accepts whitespace between the module name\'s tokens', () => {
@@ -473,6 +485,36 @@ describe('module file regeneration check', () => {
         fs.writeFileSync(moduleFile, "ifc");
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(header, "#define VALUE 2\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
+    it('tracks headers inside #elifdef and #elifndef branches after #if 0', async () => {
+        const dir: string = makeTempDir();
+        const apiHeader: string = path.join(dir, "api.h");
+        const fallbackHeader: string = path.join(dir, "fallback.h");
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(apiHeader, "#define API_V 1\n");
+        fs.writeFileSync(fallbackHeader, "#define FALLBACK_V 1\n");
+        fs.writeFileSync(source, [
+            "module;",
+            "#if 0",
+            "#include \"unused.h\"",
+            "#elifdef ENABLE_API",
+            "#include \"api.h\"",
+            "#elifndef DISABLE_FALLBACK",
+            "#include \"fallback.h\"",
+            "#endif",
+            "export module math;"
+        ].join("\n") + "\n");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), false);
+        const tracked: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
+        strictEqual(tracked.includes(apiHeader), true);
+        strictEqual(tracked.includes(fallbackHeader), true);
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(apiHeader, "#define API_V 2\n");
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 
@@ -2207,6 +2249,40 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(fs.existsSync(path.join(targetDir, "math.eifc")), true);
     });
 
+    it('preserves percent-containing arguments and paths when invoking a cmd compiler on Windows', async () => {
+        if (process.platform !== "win32") {
+            return;
+        }
+        const root: string = makeTempDir();
+        const compilerDir: string = path.join(root, "tools %TEMP%");
+        const sourceDir: string = path.join(root, "%TEMP%");
+        const targetDir: string = path.join(root, "out");
+        fs.mkdirSync(compilerDir);
+        fs.mkdirSync(sourceDir);
+        fs.mkdirSync(targetDir);
+
+        const source: string = path.join(sourceDir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const receivedFile: string = path.join(root, "received-args.json");
+        const scriptPath: string = path.join(compilerDir, "echoArgs.cmd");
+        fs.writeFileSync(scriptPath,
+            `@echo off\r\n"${process.execPath}" -e "const fs = require('fs'); fs.writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2))); fs.writeFileSync('math.eifc', 'fake');" "${receivedFile}" %*\r\nexit /b 0\r\n`);
+
+        const extraArgs: string[] = [
+            "-DFOO=%TEMP%",
+            "-DBAR=100%",
+            "-DBAZ=%TEMP%%PATH%",
+            "-I", path.join(root, "%TEMP%", "inc")
+        ];
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: scriptPath, extraArgs, cppStandard: "c++20" },
+            [source], targetDir, () => {});
+        strictEqual(result.failed.length, 0);
+        deepStrictEqual(result.generated, [source]);
+        const received: string[] = JSON.parse(fs.readFileSync(receivedFile, "utf8"));
+        deepStrictEqual(received, ["--c++20", "--modules", "--module_interface", "--cpfe_only", ...extraArgs, source]);
+    });
+
     it('rejects a wrapper that exits zero while a descendant holds the output pipes until the timeout', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -2528,6 +2604,177 @@ describe('module file generation configuration invalidation', () => {
         const metadataContent: string = fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8");
         const metadata: { units: Record<string, { compilerPath: string }> } = JSON.parse(metadataContent);
         strictEqual(metadata.units[source]?.compilerPath, compiler);
+    });
+
+    it('regenerates cached outputs when the compiler executable is replaced at the same path', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeFakeCompiler(dir, "math");
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: [], cppStandard: undefined };
+
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1);
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).skipped.length, 1);
+
+        // Replace the compiler at the same path (even preserving its mtime):
+        // the persisted compiler revision mismatches and invalidates the
+        // cached .eifc.
+        const statBefore: fs.Stats = fs.statSync(compiler);
+        const originalScript: string = fs.readFileSync(compiler, "utf8");
+        fs.writeFileSync(compiler, `${originalScript}\n${process.platform === "win32" ? "rem upgraded" : "# upgraded"}\n`);
+        if (process.platform !== "win32") {
+            fs.chmodSync(compiler, "755");
+        }
+        fs.utimesSync(compiler, statBefore.atime, statBefore.mtime);
+
+        const afterUpgrade: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(afterUpgrade.generated, [source]);
+        strictEqual(afterUpgrade.failed.length, 0);
+        // Once rebuilt with the upgraded compiler, the next run skips again.
+        const afterRebuild: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(afterRebuild.generated, []);
+        deepStrictEqual(afterRebuild.skipped, [source]);
+    });
+
+    it('tracks relative partition imports against the compiler-adopted module name', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "cond.cppm");
+        // Conditional module declaration: first candidate is "a", second is
+        // "b", and the compiler selects "b". Both a-p.eifc and b-p.eifc
+        // exist; editing b-p.eifc must invalidate "b".
+        fs.writeFileSync(source, "#ifdef USE_B\nexport module b;\n#else\nexport module a;\n#endif\nexport import :p;\n");
+        const partA: string = path.join(dir, "a-p.eifc");
+        const partB: string = path.join(dir, "b-p.eifc");
+        fs.writeFileSync(partA, "partition-a-v1");
+        fs.writeFileSync(partB, "partition-b-v1");
+        const compiler: string = writeFakeCompiler(dir, "b");
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: ["-DUSE_B"], cppStandard: undefined };
+
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(first.generated, [source]);
+        // Unchanged: skipped.
+        const second: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(second.generated, []);
+        deepStrictEqual(second.skipped, [source]);
+        // Dependency watcher scan covers b-p.eifc.
+        const tracked: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
+        strictEqual(tracked.includes(partB), true);
+        // Editing b-p.eifc (even preserving its timestamp) rebuilds b.
+        const savedStat: fs.Stats = fs.statSync(partB);
+        fs.writeFileSync(partB, "partition-b-v2");
+        fs.utimesSync(partB, savedStat.atime, savedStat.mtime);
+        const afterPartBEdit: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(afterPartBEdit.generated, [source]);
+    });
+
+    it('extracts module search directories and resolves imports in EDG search order', async () => {
+        deepStrictEqual(
+            extractModuleDirs(["--modules_directory", "/sdk/one", "-I/inc", "--modules_directory=/sdk/two"]),
+            ["/sdk/one", "/sdk/two"]);
+
+        const root: string = makeTempDir();
+        const srcDir: string = path.join(root, "src");
+        const sdkDir1: string = path.join(root, "sdk1");
+        const sdkDir2: string = path.join(root, "sdk2");
+        const targetDir: string = path.join(root, "out");
+        fs.mkdirSync(srcDir);
+        fs.mkdirSync(sdkDir1);
+        fs.mkdirSync(sdkDir2);
+        fs.mkdirSync(targetDir);
+
+        const source: string = path.join(srcDir, "app.cppm");
+        fs.writeFileSync(source, "export module app;\nimport vendor;\n");
+        const sdk2Vendor: string = path.join(sdkDir2, "vendor.eifc");
+        const sdk1Vendor: string = path.join(sdkDir1, "vendor.eifc");
+        const srcVendor: string = path.join(srcDir, "vendor.eifc");
+        fs.writeFileSync(sdk2Vendor, "vendor-v1");
+
+        const compiler: string = writeFakeCompiler(targetDir, "app");
+        const extraArgs: string[] = ["--modules_directory", sdkDir1, `--modules_directory=${sdkDir2}`];
+        const options: ModuleCompilerOptions = { compilerPath: compiler, extraArgs, cppStandard: undefined };
+
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(first.generated, [source]);
+
+        // Unchanged vendor.eifc in sdkDir2: skipped.
+        const second: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(second.generated, []);
+        deepStrictEqual(second.skipped, [source]);
+
+        // Watcher dependency scan tracks the resolved sdkDir2/vendor.eifc
+        // AND higher-priority candidate locations (srcDir and sdkDir1).
+        const tracked: string[] = (await collectTrackedDependencies(
+            [source], targetDir, { moduleDirs: extractModuleDirs(extraArgs) })).dependencies;
+        strictEqual(tracked.includes(sdk2Vendor), true);
+        strictEqual(tracked.includes(sdk1Vendor), true);
+        strictEqual(tracked.includes(srcVendor), true);
+
+        // Replacing sdkDir2/vendor.eifc with different content (even
+        // preserving timestamp) invalidates app.
+        const savedStat: fs.Stats = fs.statSync(sdk2Vendor);
+        fs.writeFileSync(sdk2Vendor, "vendor-v2");
+        fs.utimesSync(sdk2Vendor, savedStat.atime, savedStat.mtime);
+        const afterSdkEdit: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterSdkEdit.generated, [source]);
+
+        // A higher-priority vendor.eifc appearing in sdkDir1 shadows sdkDir2
+        // and invalidates app.
+        fs.writeFileSync(sdk1Vendor, "vendor-override");
+        const afterShadow: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterShadow.generated, [source]);
+
+        // A vendor.eifc next to the source file takes highest priority.
+        fs.writeFileSync(srcVendor, "vendor-local");
+        const afterLocalShadow: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterLocalShadow.generated, [source]);
+    });
+
+    it('skips an unchanged failed unit on a post-stop startup run but still rebuilds if an external header changed', async () => {
+        const dir: string = makeTempDir();
+        const includeDir: string = makeTempDir();
+        const header: string = path.join(includeDir, "ext.h");
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(header, "#define BROKEN 1\n");
+        fs.writeFileSync(source, "module;\n#include <ext.h>\nexport module math;\n");
+
+        const goodCompiler: string = writeFakeCompiler(dir, "math");
+        const baseOptions: ModuleCompilerOptions = { compilerPath: goodCompiler, extraArgs: ["-I", includeDir], cppStandard: undefined };
+        deepStrictEqual((await generateModuleFiles(baseOptions, [source], dir, () => {})).generated, [source]);
+
+        // Now compilation fails without modifying math.eifc (leaving the
+        // previous output on disk).
+        const failingCompiler: string = path.join(dir, process.platform === "win32" ? "failOnce.cmd" : "failOnce.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(failingCompiler, "@echo off\r\nexit /b 1\r\n");
+        } else {
+            fs.writeFileSync(failingCompiler, "#!/bin/sh\nexit 1\n");
+            fs.chmodSync(failingCompiler, "755");
+        }
+        const failedOptions: ModuleCompilerOptions = { compilerPath: failingCompiler, extraArgs: ["-I", includeDir], cppStandard: undefined };
+        const failedRun: ModuleFileGenerationResult = await generateModuleFiles(failedOptions, [source], dir, () => {});
+        strictEqual(failedRun.failed.length, 1);
+        strictEqual(fs.existsSync(moduleFile), true);
+
+        // Post-stop startup run (assumeUnknownDependenciesUnchanged: true,
+        // deferExistingOutputs: true) with nothing changed: skips the failed
+        // unit instead of re-deferring math.eifc into an infinite restart
+        // loop, while keeping it in failedSources.
+        const postStopUnchanged: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...failedOptions, assumeUnknownDependenciesUnchanged: true, deferExistingOutputs: true },
+            [source], dir, () => {});
+        deepStrictEqual(postStopUnchanged.generated, []);
+        deepStrictEqual(postStopUnchanged.outputsInUse, []);
+        deepStrictEqual(postStopUnchanged.skipped, [source]);
+
+        // Editing the external header invalidates the failed snapshot even
+        // when assumeUnknownDependenciesUnchanged is true.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(header, "#define BROKEN 0\n");
+        const postStopChanged: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...failedOptions, assumeUnknownDependenciesUnchanged: true, deferExistingOutputs: true },
+            [source], dir, () => {});
+        deepStrictEqual(postStopChanged.outputsInUse, [moduleFile]);
     });
 
     it('compares the recorded standard through the front-end arguments it selects', async () => {

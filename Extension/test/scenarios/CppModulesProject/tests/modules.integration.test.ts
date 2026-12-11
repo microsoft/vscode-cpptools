@@ -858,14 +858,17 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         } finally {
             // Remove the unit for the remaining tests: the poll notices it,
             // and the generation removes its module interface file again.
-            await util.deleteFile(unitSource);
+            const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== 'win32') {
                 await util.chmodAsync(compilerScript, '755');
             }
+            await util.deleteFile(unitSource);
             if (fs.existsSync(excludedDirectory)) {
                 await util.deleteDirectory(excludedDirectory);
             }
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the excluded unit was removed again");
         }
     });
@@ -985,6 +988,8 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             }
         };
         try {
+            const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+            const beforeCompilerSwap: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
             await writeHeaderRecordingModuleCompiler(headers, logFile, { moduleName: markerModule, startedFile: markerStartedFile });
             for (const [index, header] of headers.entries()) {
                 await util.writeFileText(header, headerContent(index, 0));
@@ -1004,7 +1009,9 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             }
             await util.writeFileText(markerSource, `export module ${markerModule};\nmodule;\n`);
             await util.writeFileText(targetSource, `export module aaa_target;\nmodule;\n${includeOf(0)}\n`);
-            // The generation that the new units trigger compiles them.
+            // The generation that the new units trigger compiles them (and
+            // rebuilds existing units for the swapped compiler revision).
+            await waitForModuleFileRegeneration(mathModuleFile, beforeCompilerSwap);
             await awaitGenerationIdle("after the units of the during-generation test were added");
             // The state of the headers the target unit must be generated
             // from next.
@@ -1081,7 +1088,14 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         } finally {
             // Remove the units and the headers for the remaining tests: the
             // generation their removal triggers removes their module
-            // interface files.
+            // interface files and rebuilds existing units with the restored
+            // compiler script.
+            const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
             await util.deleteFile(targetSource);
             await util.deleteFile(markerSource);
             for (const heavySource of heavySources) {
@@ -1102,12 +1116,9 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             if (fs.existsSync(lateIncludeDirectory())) {
                 await util.deleteDirectory(lateIncludeDirectory());
             }
-            await util.writeFileText(compilerScript, originalScript);
-            if (process.platform !== 'win32') {
-                await util.chmodAsync(compilerScript, '755');
-            }
             await util.deleteFile(logFile);
             await util.deleteFile(markerStartedFile);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the units of the during-generation test were removed");
         }
     });

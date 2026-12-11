@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
 import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
@@ -3276,27 +3276,22 @@ export class DefaultClient implements Client {
                 : await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles);
             const polledChangedSinceStoppedGeneration: boolean = stoppedGenerationPolledStamps !== undefined
                 && changedFileStamps(stoppedGenerationPolledStamps, this.snapshotFileStamps(stoppedGenerationPolledStamps.keys())).length > 0;
-            if (inputsUnchangedSinceStoppedGeneration
-                && stampsBeforeCompilation !== undefined
+            // Always run generateModuleFiles so every unit's actual inputs
+            // (including external, non-excluded headers edited between
+            // recreateClients() disposing the old dependency watchers and
+            // the new client installing replacements) are validated against
+            // disk. Only assume unknowable dependencies and previously failed
+            // units are unchanged when neither a watcher request, a polled
+            // input change, nor a C++ standard change occurred since the
+            // stopped-server generation.
+            const assumeUnchangedSinceStoppedGeneration: boolean = inputsUnchangedSinceStoppedGeneration
                 && !polledChangedSinceStoppedGeneration
-                && DefaultClient.moduleFileOutputsLockedExternally.size === 0
-                && effectiveStandard === DefaultClient.moduleFileStoppedGenerationStandard) {
-                // Nothing has changed since the generation with the stopped
-                // language server that preceded this client's recreation (no
-                // watcher event, no polled input change, no standard change,
-                // and no externally locked output waiting for retry): the
-                // watchers, artifacts, and poll are now in place, and
-                // re-running the generator would either redundantly rebuild
-                // units with unknowable dependencies or re-defer a failed
-                // unit whose previous output still sits on disk (which would
-                // restart the language server in a loop).
-                return { generated: [], skipped: [...interfaceFiles], failed: [], removed: [], outputsInUse: [] };
-            }
+                && effectiveStandard === DefaultClient.moduleFileStoppedGenerationStandard;
             const result: ModuleFileGenerationResult = await generateModuleFiles(
                 {
                     ...generationSettings,
                     cppStandard: effectiveStandard,
-                    assumeUnknownDependenciesUnchanged: inputsUnchangedSinceStoppedGeneration,
+                    assumeUnknownDependenciesUnchanged: assumeUnchangedSinceStoppedGeneration,
                     // On Linux and macOS, POSIX permits overwriting a mapped
                     // .eifc in place, which truncates the file under the
                     // running language server's live mapping (partial reads
@@ -3557,7 +3552,13 @@ export class DefaultClient implements Client {
         // UNKNOWABLE dependencies, and as the conservative fallback when the
         // dependency scan fails (both below).
         const searchedDirectories: Set<string> = new Set<string>();
-        for (const dir of extractIncludeDirs(generationSettings.extraArgs)) {
+        const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
+        const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
+        const moduleDirs: string[] = extractModuleDirs(generationSettings.extraArgs);
+        for (const dir of includeDirs) {
+            searchedDirectories.add(path.resolve(generationSettings.targetDir, dir));
+        }
+        for (const dir of moduleDirs) {
             searchedDirectories.add(path.resolve(generationSettings.targetDir, dir));
         }
         for (const interfaceFile of interfaceFiles) {
@@ -3567,10 +3568,8 @@ export class DefaultClient implements Client {
         let hasUnknownDependencies: boolean = false;
         let dependencyScanFailed: boolean = false;
         try {
-            const includeDirs: string[] = extractIncludeDirs(generationSettings.extraArgs);
-            const preincludeFiles: string[] = extractPreincludeFiles(generationSettings.extraArgs);
             const tracked: TrackedDependencies = await collectTrackedDependencies(
-                interfaceFiles, generationSettings.targetDir, { includeDirs, preincludeFiles });
+                interfaceFiles, generationSettings.targetDir, { includeDirs, preincludeFiles, moduleDirs });
             dependencies = tracked.dependencies;
             hasUnknownDependencies = tracked.hasUnknownDependencies;
         } catch {
