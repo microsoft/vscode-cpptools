@@ -292,6 +292,19 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "COPY", expected);
     });
 
+    test("Keep two names that differ only by case for a target that is not Windows", () => {
+        // A Windows host reaches a Linux target through a pipeTransport, and HTTP_PROXY and
+        // http_proxy are two different variables there. Folding them would drop the first one.
+        const content: string = "HTTP_PROXY=http://upper\nhttp_proxy=http://lower\nCOPY=${http_proxy}";
+        const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(
+            content, "TestEnvFileName", [], false);
+
+        assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+        assertEnvironmentEqual(result.Env, "HTTP_PROXY", "http://upper");
+        assertEnvironmentEqual(result.Env, "http_proxy", "http://lower");
+        assertEnvironmentEqual(result.Env, "COPY", "http://lower");
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the

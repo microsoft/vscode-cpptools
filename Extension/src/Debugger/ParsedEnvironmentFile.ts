@@ -23,12 +23,20 @@ export class ParsedEnvironmentFile {
         this.Warning = warning;
     }
 
-    public static CreateFromFile(envFile: string, initialEnv?: Environment[]): ParsedEnvironmentFile {
+    public static CreateFromFile(envFile: string, initialEnv?: Environment[], caseInsensitiveNames?: boolean): ParsedEnvironmentFile {
         const content: string = fs.readFileSync(envFile, "utf8");
-        return this.CreateFromContent(content, envFile, initialEnv);
+        return this.CreateFromContent(content, envFile, initialEnv, caseInsensitiveNames);
     }
 
-    public static CreateFromContent(content: string, envFile: string, initialEnv?: Environment[]): ParsedEnvironmentFile {
+    /**
+     * @param caseInsensitiveNames whether the debuggee treats environment names as
+     * case-insensitive. It is not the same question as the platform this extension runs on: a
+     * Windows host debugs Linux targets over a pipeTransport, and there HTTP_PROXY and
+     * http_proxy are two different variables. Defaults to the host platform, which is right
+     * for a local launch.
+     */
+    public static CreateFromContent(content: string, envFile: string, initialEnv?: Environment[], caseInsensitiveNames?: boolean): ParsedEnvironmentFile {
+        const foldNames: boolean = caseInsensitiveNames ?? (process.platform === "win32");
 
         // Remove UTF-8 BOM if present
         if (content.charAt(0) === '\uFEFF') {
@@ -88,13 +96,13 @@ export class ParsedEnvironmentFile {
                 if (singleQuoted) {
                     value = value.replace(/\$\{/g, "${dollar}{");
                 } else {
-                    value = ParsedEnvironmentFile.resolveReferences(value, (name: string) => ParsedEnvironmentFile.lookup(name, env));
+                    value = ParsedEnvironmentFile.resolveReferences(value, (name: string) => ParsedEnvironmentFile.lookup(name, env, foldNames));
                 }
 
-                // On Windows the name is case-insensitive, so a file that defines PATH has to
-                // replace a Path that came from the initial environment instead of sitting next
-                // to it: a later ${Path} would otherwise read the old value.
-                if (process.platform === "win32") {
+                // When the names are case-insensitive, a file that defines PATH has to replace a
+                // Path that came from the initial environment instead of sitting next to it: a
+                // later ${Path} would otherwise read the old value.
+                if (foldNames) {
                     const folded: string = key.toLowerCase();
                     for (const existing of [...env.keys()]) {
                         if (existing !== key && existing.toLowerCase() === folded) {
@@ -159,14 +167,14 @@ export class ParsedEnvironmentFile {
     /**
      * Environment variable names are case-insensitive on Windows, and the launch configuration
      * may have spelled the name differently than the reference does, so Path and PATH have to
-     * find each other there.
+     * find each other there. `foldNames` says whether the debuggee is one of those places.
      */
-    private static lookup(name: string, env: Map<string, any>): string | undefined {
+    private static lookup(name: string, env: Map<string, any>, foldNames: boolean): string | undefined {
         if (env.has(name)) {
             return env.get(name);
         }
 
-        if (process.platform === "win32") {
+        if (foldNames) {
             const folded: string = name.toLowerCase();
             for (const key of env.keys()) {
                 if (key.toLowerCase() === folded) {
