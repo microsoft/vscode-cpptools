@@ -3595,7 +3595,7 @@ export class DefaultClient implements Client {
             // config is marked as 'any' because it is untrusted data coming from a 3rd-party. We need to sanitize it before sending it to the language server.
             if (timeoutOccured || !config || config instanceof Array) {
                 if (!timeoutOccured) {
-                    console.log("Received an invalid browse configuration from configuration provider.");
+                    getOutputChannelLogger().appendLine("Received an invalid browse configuration from configuration provider.");
                 }
                 const configValue: WorkspaceBrowseConfiguration | undefined = this.lastCustomBrowseConfiguration.Value;
                 if (configValue) {
@@ -3611,7 +3611,7 @@ export class DefaultClient implements Client {
             const browseConfig: InternalWorkspaceBrowseConfiguration = config as InternalWorkspaceBrowseConfiguration;
             sanitized = deepCopy(browseConfig);
             if (!this.isWorkspaceBrowseConfiguration(sanitized) || sanitized.browsePath.length === 0) {
-                console.log("Received an invalid browse configuration from configuration provider: " + JSON.stringify(sanitized));
+                getOutputChannelLogger().appendLine("Received an invalid browse configuration from configuration provider: " + JSON.stringify(sanitized));
                 const configValue: WorkspaceBrowseConfiguration | undefined = this.lastCustomBrowseConfiguration.Value;
                 if (configValue) {
                     sanitized = configValue;
