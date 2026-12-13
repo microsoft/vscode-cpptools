@@ -563,7 +563,7 @@ export class CppProperties implements vscode.Disposable {
                             }
                         } catch (errJS) {
                             const err: Error = errJS as Error;
-                            console.log('readNodeAddonIncludeLocations', err.message);
+                            getOutputChannelLogger().appendLine(`readNodeAddonIncludeLocations: ${err.message}`);
                         }
                     }
                 }
@@ -575,7 +575,7 @@ export class CppProperties implements vscode.Disposable {
         if (error) {
             if (pdjFound) {
                 // only log an error if package.json exists.
-                console.log('readNodeAddonIncludeLocations', error.message);
+                getOutputChannelLogger().appendLine(`readNodeAddonIncludeLocations: ${error.message}`);
             }
         } else {
             this.handleConfigurationChange();

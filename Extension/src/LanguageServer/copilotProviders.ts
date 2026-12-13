@@ -114,7 +114,7 @@ export async function registerRelatedFilesProvider(): Promise<void> {
                 );
             }
         } catch {
-            console.log("Failed to register Copilot related files provider.");
+            logger.getOutputChannelLogger().appendLine("Failed to register Copilot related files provider.");
         }
     }
 }

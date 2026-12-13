@@ -19,7 +19,7 @@ import { logAndReturn } from '../Utility/Async/returns';
 import * as util from '../common';
 import { isWindows } from '../constants';
 import { instrument } from '../instrumentation';
-import { getCrashCallStacksChannel } from '../logger';
+import { getCrashCallStacksChannel, getOutputChannelLogger } from '../logger';
 import { PlatformInformation } from '../platform';
 import * as telemetry from '../telemetry';
 import { CopilotHoverProvider } from './Providers/CopilotHoverProvider';
@@ -86,11 +86,11 @@ async function initVcpkgDatabase(): Promise<VcpkgDatabase> {
                 database[relativeHeader].push(portName);
             });
         } catch {
-            console.log("Unable to parse vcpkg database file.");
+            getOutputChannelLogger().appendLine("Unable to parse vcpkg database file.");
         }
         await zip.close();
     } catch {
-        console.log("Unable to open vcpkg database file.");
+        getOutputChannelLogger().appendLine("Unable to open vcpkg database file.");
     }
     return database;
 }
@@ -1763,7 +1763,7 @@ async function onCopilotHover(): Promise<void> {
         );
     } catch (err) {
         if (err instanceof vscode.LanguageModelError) {
-            console.log(err.message, err.code, err.cause);
+            getOutputChannelLogger().appendLine(err.message);
             await reportCopilotFailure(copilotHoverProvider, hoverDocument, hoverPosition, err.code);
         } else {
             throw err;
@@ -1785,10 +1785,10 @@ async function onCopilotHover(): Promise<void> {
         }
     } catch (err) {
         if (err instanceof vscode.LanguageModelError) {
-            console.log(err.message, err.code, err.cause);
+            getOutputChannelLogger().appendLine(err.message);
             await reportCopilotFailure(copilotHoverProvider, hoverDocument, hoverPosition, err.code);
         } else if (err instanceof Error) {
-            console.log(err.message, err.cause);
+            getOutputChannelLogger().appendLine(err.message);
             await reportCopilotFailure(copilotHoverProvider, hoverDocument, hoverPosition, err.name);
         }
         return;
