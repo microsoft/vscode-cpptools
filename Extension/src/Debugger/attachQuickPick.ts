@@ -33,7 +33,7 @@ export interface AttachItem extends vscode.QuickPickItem {
 // We should not await on this function.
 export async function showQuickPick(getAttachItems: () => Promise<AttachItem[]>): Promise<string | undefined> {
     const processEntries: AttachItem[] = await getAttachItems();
-    return new Promise<string | undefined>((resolve, reject) => {
+    return new Promise<string | undefined>(resolve => {
         const quickPick: vscode.QuickPick<AttachItem> = vscode.window.createQuickPick<AttachItem>();
         quickPick.title = localize("attach.to.process", "Attach to process");
         quickPick.canSelectMany = false;
@@ -48,7 +48,10 @@ export async function showQuickPick(getAttachItems: () => Promise<AttachItem[]>)
 
         quickPick.onDidAccept(() => {
             if (quickPick.selectedItems.length !== 1) {
-                reject(new Error(localize("process.not.selected", "Process not selected.")));
+                disposables.forEach(item => item.dispose());
+                quickPick.dispose();
+                resolve(undefined);
+                return;
             }
 
             const selectedId: string | undefined = quickPick.selectedItems[0].id;
@@ -63,7 +66,8 @@ export async function showQuickPick(getAttachItems: () => Promise<AttachItem[]>)
             disposables.forEach(item => item.dispose());
             quickPick.dispose();
 
-            reject(new Error(localize("process.not.selected", "Process not selected.")));
+            // The user cancelled the picker. Return undefined so the debug session stops without an error dialog.
+            resolve(undefined);
         }, undefined, disposables);
 
         quickPick.show();
