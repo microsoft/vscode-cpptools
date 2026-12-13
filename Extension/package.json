@@ -59,6 +59,8 @@
         "onCommand:extension.pickRemoteNativeProcess",
         "onDebugResolve:cppdbg",
         "onDebugResolve:cppvsdbg",
+        "onDebugDynamicConfigurations:cppdbg",
+        "onDebugDynamicConfigurations:cppvsdbg",
         "workspaceContains:/.vscode/c_cpp_properties.json",
         "onFileSystem:cpptools-schema"
     ],
