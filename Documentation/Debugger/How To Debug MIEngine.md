@@ -31,9 +31,50 @@ The symbol files are as follows:
 * vscode\OpenDebugAD7.exe.mdb
 * vscode\Microsoft.DebugEngineHost.dll.mdb
 
+### Debugging with VS Code
+
+You can debug OpenDebugAD7 from VS Code with the [C# extension](https://marketplace.visualstudio.com/items?itemName=ms-dotnettools.csharp) on Windows, Linux, macOS and Remote SSH.
+
+1. Install the C# extension.
+2. Add this configuration to your `launch.json`:
+```json
+{
+    "name": ".NET Core Attach",
+    "type": "coreclr",
+    "request": "attach",
+    "processName": "OpenDebugAD7"
+}
+```
+3. Start the `cppdbg` debug session so that OpenDebugAD7 starts, then start `.NET Core Attach`. If OpenDebugAD7 exits before you can attach, add `--pauseForDebugger` to the adapter arguments as described below.
+
+To build and publish OpenDebugAD7 into the extension's `debugAdapters/bin` folder, add this build task to `tasks.json`:
+```json
+"tasks": [
+    {
+        "label": "build",
+        "command": "./PublishOpenDebugAD7.sh -c ${input:buildtype} -o ~/.vscode-server/extensions/ms-vscode.cpptools-*/debugAdapters/bin",
+        "type": "shell",
+        "group": {
+            "kind": "build",
+            "isDefault": true
+        },
+        "problemMatcher": "$msCompile"
+    }
+],
+"inputs": [
+    {
+        "id": "buildtype",
+        "type": "pickString",
+        "options": [ "Debug", "Release" ],
+        "default": "Debug"
+    }
+]
+```
+`PublishOpenDebugAD7.sh` is in the root of the MIEngine repository. The output path above is for a Remote SSH install. For a local install, use `~/.vscode/extensions/ms-vscode.cpptools-*/debugAdapters/bin`.
+
 ### Debugging On Windows
 
-On Windows, the easiest way to debug is to use Visual Studio. Locate the **src\Debugger\extension.ts** file in the **Extension** folder and open it in an editor.
+On Windows, you can also debug with Visual Studio. Locate the **src\Debugger\extension.ts** file in the **Extension** folder and open it in an editor.
 
 If you are not building the extension, Locate the **out\src\Debugger\extension.ts** file in the **.vscode\extensions\ms-vscode.cpptools** folder and open it in an editor.
 
