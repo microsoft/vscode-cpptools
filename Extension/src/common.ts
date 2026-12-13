@@ -104,7 +104,7 @@ export async function getRawJson(path: string | undefined): Promise<any> {
     const fileContents: string = await readFileText(path);
     let rawElement: any = {};
     try {
-        rawElement = jsonc.parse(fileContents, undefined, true);
+        rawElement = jsonc.parse(fileContents);
     } catch {
         throw new Error(failedToParseJson);
     }
