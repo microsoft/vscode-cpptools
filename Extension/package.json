@@ -1316,6 +1316,13 @@
                         "markdownDescription": "%c_cpp.configuration.default.configurationProvider.markdownDescription%",
                         "scope": "resource"
                     },
+                    "C_Cpp.configurationProviderTimeout": {
+                        "type": "number",
+                        "default": 2000,
+                        "minimum": 1,
+                        "markdownDescription": "%c_cpp.configuration.configurationProviderTimeout.markdownDescription%",
+                        "scope": "resource"
+                    },
                     "C_Cpp.default.mergeConfigurations": {
                         "type": "boolean",
                         "default": false,

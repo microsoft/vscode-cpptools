@@ -689,6 +689,12 @@
             "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
         ]
     },
+    "c_cpp.configuration.configurationProviderTimeout.markdownDescription": {
+        "message": "The timeout in milliseconds for a custom configuration provider to return a configuration. The default is 2000 (2 seconds). Increase this value if the provider is slow.",
+        "comment": [
+            "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
+        ]
+    },
     "c_cpp.configuration.default.configurationProvider.markdownDescription": {
         "message": "The value to use in a configuration if `configurationProvider` is either not specified or set to `${default}`.",
         "comment": [

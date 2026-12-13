@@ -76,7 +76,6 @@ const localize: nls.LocalizeFunc = nls.loadMessageBundle();
 
 let ui: LanguageStatusUI;
 let timeStamp: number = 0;
-const configProviderTimeout: number = 2000;
 let initializedClientCount: number = 0;
 
 // Compiler paths that are known to be acceptable to execute.
@@ -2143,6 +2142,7 @@ export class DefaultClient implements Client {
 
     public async updateCustomBrowseConfiguration(requestingProvider?: CustomConfigurationProvider1): Promise<void> {
         await this.ready;
+        const configProviderTimeout: number = new CppSettings(this.RootUri).configurationProviderTimeout;
 
         if (!this.configurationProvider) {
             return;
@@ -2400,6 +2400,7 @@ export class DefaultClient implements Client {
             }
             return undefined;
         };
+        const configProviderTimeout: number = new CppSettings(this.RootUri).configurationProviderTimeout;
         let result: string = "success";
         try {
             let configs: SourceFileConfigurationItem[] | undefined;
