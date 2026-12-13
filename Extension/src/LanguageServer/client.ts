@@ -49,6 +49,7 @@ import {
     removeCodeAnalysisProblems
 } from './codeAnalysis';
 import { Location, TextEdit, WorkspaceEdit } from './commonTypes';
+import { isCompilerPathInList } from './compilerPaths';
 import * as configs from './configurations';
 import { CopilotCompletionContextFeatures, CopilotCompletionContextProvider } from './copilotCompletionContextProvider';
 import { CustomConfigurationProvider1, getCustomConfigProviders, isSameProviderExtensionId } from './customProviders';
@@ -1144,6 +1145,11 @@ export class DefaultClient implements Client {
                     paths.push(path);
                 }
             }
+        }
+        // Include the compiler from the current configuration if detection did not find it.
+        const currentCompiler: string | undefined = this.configuration.CurrentConfiguration?.compilerPath;
+        if (currentCompiler && currentCompiler !== "${default}" && !util.isCl(currentCompiler) && !isCompilerPathInList(paths, currentCompiler)) {
+            paths.push(currentCompiler);
         }
         const compilersIndex: number = paths.length;
         const compilerCount: number = compilersIndex === compileCommandsIndex ? 0 : compilersIndex - compileCommandsIndex - 1;
