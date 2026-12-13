@@ -868,17 +868,17 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
         return detailedConfigs;
     }
 
-    private getLaunchJsonPath(): string | undefined {
-        return util.getJsonPath("launch.json");
+    private getLaunchJsonPath(folder?: vscode.WorkspaceFolder): string | undefined {
+        return util.getJsonPath("launch.json", folder);
     }
 
-    private getRawLaunchJson(): Promise<any> {
-        const path: string | undefined = this.getLaunchJsonPath();
+    private getRawLaunchJson(folder?: vscode.WorkspaceFolder): Promise<any> {
+        const path: string | undefined = this.getLaunchJsonPath(folder);
         return util.getRawJson(path);
     }
 
-    public async writeDebugConfig(config: vscode.DebugConfiguration, isExistingConfig: boolean, _folder?: vscode.WorkspaceFolder): Promise<void> {
-        const launchJsonPath: string | undefined = this.getLaunchJsonPath();
+    public async writeDebugConfig(config: vscode.DebugConfiguration, isExistingConfig: boolean, folder?: vscode.WorkspaceFolder): Promise<void> {
+        const launchJsonPath: string | undefined = this.getLaunchJsonPath(folder);
 
         if (isExistingConfig) {
             if (launchJsonPath) {
@@ -889,7 +889,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
             }
             return;
         }
-        const rawLaunchJson: any = await this.getRawLaunchJson();
+        const rawLaunchJson: any = await this.getRawLaunchJson(folder);
         if (!rawLaunchJson.configurations) {
             rawLaunchJson.configurations = [];
         }
@@ -922,11 +922,13 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
     }
 
     public async addDebugConfiguration(textEditor: vscode.TextEditor): Promise<void> {
-        const folder: vscode.WorkspaceFolder | undefined = vscode.workspace.getWorkspaceFolder(textEditor.document.uri);
+        // Use the active file's workspace folder or, for a file outside the workspace, the default workspace folder.
+        const folder: vscode.WorkspaceFolder | undefined = vscode.workspace.getWorkspaceFolder(textEditor.document.uri) ?? vscode.workspace.workspaceFolders?.[0];
         if (!folder) {
+            void vscode.window.showWarningMessage(localize("add.debug.configuration.not.available.for.single.file", "Add debug configuration is not available for single file."));
             return;
         }
-        const selectedConfig: vscode.DebugConfiguration | undefined = await this.selectConfiguration(textEditor, false, true);
+        const selectedConfig: vscode.DebugConfiguration | undefined = await this.selectConfiguration(textEditor, false, true, folder);
         if (!selectedConfig) {
             Telemetry.logDebuggerEvent(DebuggerEvent.addConfigGear, { "configSource": ConfigSource.workspaceFolder, "configMode": ConfigMode.launchConfig, "cancelled": "true", "succeeded": "true" });
             return; // User canceled it.
@@ -974,8 +976,8 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
         await vscode.debug.startDebugging(folder, selectedConfig, { noDebug: !debugModeOn });
     }
 
-    private async selectConfiguration(textEditor: vscode.TextEditor, pickDefault: boolean = true, onlyWorkspaceFolder: boolean = false): Promise<CppDebugConfiguration | undefined> {
-        const folder: vscode.WorkspaceFolder | undefined = vscode.workspace.getWorkspaceFolder(textEditor.document.uri);
+    private async selectConfiguration(textEditor: vscode.TextEditor, pickDefault: boolean = true, onlyWorkspaceFolder: boolean = false, folderOverride?: vscode.WorkspaceFolder): Promise<CppDebugConfiguration | undefined> {
+        const folder: vscode.WorkspaceFolder | undefined = folderOverride ?? vscode.workspace.getWorkspaceFolder(textEditor.document.uri);
         if (!util.isCppOrCFile(textEditor.document.uri, textEditor.document.languageId)) {
             void vscode.window.showErrorMessage(localize("cannot.build.non.cpp", 'Cannot build and debug because the active file is not a C or C++ source file.'));
             return;
