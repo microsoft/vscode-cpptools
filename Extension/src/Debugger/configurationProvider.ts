@@ -24,6 +24,7 @@ import * as Telemetry from '../telemetry';
 import { AttachItem, showQuickPick } from './attachQuickPick';
 import { AttachItemsProvider, AttachPicker, RemoteAttachPicker } from './attachToProcess';
 import { ConfigMenu, ConfigMode, ConfigSource, CppDebugConfiguration, DebuggerEvent, DebuggerType, DebugType, IConfiguration, IConfigurationSnippet, isDebugLaunchStr, MIConfigurations, PipeTransportConfigurations, TaskStatus, WindowsConfigurations, WSLConfigurations } from './configurations';
+import { isMissingDebugContext } from './debugContext';
 import { NativeAttachItemsProviderFactory } from './nativeAttach';
 import { Environment, ParsedEnvironmentFile } from './ParsedEnvironmentFile';
 import * as debugUtils from './utils';
@@ -139,6 +140,14 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
      */
     async resolveDebugConfiguration(folder: vscode.WorkspaceFolder | undefined, config: CppDebugConfiguration, _token?: vscode.CancellationToken): Promise<CppDebugConfiguration | null | undefined> {
         if (!config || !config.type) {
+            // Without a folder and without a C/C++ file, there is nothing to build or debug.
+            // Report an error instead of returning a template config, which makes VS Code open settings.json.
+            const activeEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
+            const hasCppEditor: boolean = !!activeEditor && util.isCppOrCFile(activeEditor.document.uri, activeEditor.document.languageId);
+            if (isMissingDebugContext(!!folder, !!vscode.workspace.workspaceFolders?.length, hasCppEditor)) {
+                void vscode.window.showErrorMessage(localize("open.folder.to.debug", "Open a folder that contains your C/C++ source file before you start debugging."));
+                return undefined;
+            }
             // When DebugConfigurationProviderTriggerKind is Dynamic, this function will be called with an empty config.
             // Hence, providing debug configs, and start debugging should be done manually.
             // resolveDebugConfiguration will be automatically called after calling provideDebugConfigurations.
