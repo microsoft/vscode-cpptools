@@ -1435,6 +1435,12 @@
                         ],
                         "scope": "resource"
                     },
+                    "C_Cpp.alwaysShowConfigurationInStatusBar": {
+                        "type": "boolean",
+                        "default": false,
+                        "markdownDescription": "%c_cpp.configuration.alwaysShowConfigurationInStatusBar.markdownDescription%",
+                        "scope": "window"
+                    },
                     "C_Cpp.exclusionPolicy": {
                         "type": "string",
                         "enum": [

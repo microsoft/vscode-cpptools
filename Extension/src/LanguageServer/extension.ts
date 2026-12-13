@@ -308,6 +308,9 @@ async function onDidChangeSettings(event: vscode.ConfigurationChangeEvent): Prom
             defaultClient.getCopilotHoverProvider()?.reset();
         }
     }
+    if (event.affectsConfiguration("C_Cpp.alwaysShowConfigurationInStatusBar")) {
+        ui.didChangeActiveEditor();
+    }
 }
 
 function onDidChangeTextDocument(event: vscode.TextDocumentChangeEvent): void {
