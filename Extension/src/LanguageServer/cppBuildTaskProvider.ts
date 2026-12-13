@@ -4,6 +4,7 @@
  * ------------------------------------------------------------------------------------------ */
 
 import * as cp from "child_process";
+import * as jsonc from 'comment-json';
 import * as os from 'os';
 import * as path from 'path';
 import { CustomExecution, Disposable, Event, EventEmitter, ProcessExecution, Pseudoterminal, ShellExecution, Task, TaskDefinition, TaskEndEvent, TaskExecution, TaskGroup, TaskProvider, tasks, TaskScope, TerminalDimensions, TextEditor, window, workspace, WorkspaceFolder } from 'vscode';
@@ -360,8 +361,7 @@ export class CppBuildTaskProvider implements TaskProvider {
         if (!tasksJsonPath) {
             throw new Error("Failed to get tasksJsonPath in checkBuildTaskExists()");
         }
-        // Vs Code removes the comments in tasks.json, microsoft/vscode#29453
-        await util.writeFileText(tasksJsonPath, JSON.stringify(rawTasksJson, null, settings.editorTabSize));
+        await util.writeFileText(tasksJsonPath, jsonc.stringify(rawTasksJson, null, settings.editorTabSize));
     }
 
     public async runBuildTask(taskLabel: string): Promise<void> {
