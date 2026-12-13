@@ -23,6 +23,7 @@ import { rsync, scp, ssh } from '../SSH/commands';
 import * as Telemetry from '../telemetry';
 import { AttachItem, showQuickPick } from './attachQuickPick';
 import { AttachItemsProvider, AttachPicker, RemoteAttachPicker } from './attachToProcess';
+import { isConfigurationForType } from './configurationFilter';
 import { ConfigMenu, ConfigMode, ConfigSource, CppDebugConfiguration, DebuggerEvent, DebuggerType, DebugType, IConfiguration, IConfigurationSnippet, isDebugLaunchStr, MIConfigurations, PipeTransportConfigurations, TaskStatus, WindowsConfigurations, WSLConfigurations } from './configurations';
 import { NativeAttachItemsProviderFactory } from './nativeAttach';
 import { Environment, ParsedEnvironmentFile } from './ParsedEnvironmentFile';
@@ -864,7 +865,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
                 return item;
             }));
         }
-        detailedConfigs = detailedConfigs.filter((config: any) => config.name && config.request === "launch" && type ? (config.type === type) : true);
+        detailedConfigs = detailedConfigs.filter((config: any) => isConfigurationForType(config, type));
         return detailedConfigs;
     }
 
