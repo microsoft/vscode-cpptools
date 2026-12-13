@@ -1,11 +1,8 @@
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <iostream>
-#include <unistd.h>
-#include <sys/types.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-#include <string.h>
+#include <thread>
 
 #include "thread.h"
 
@@ -18,13 +15,12 @@ int main(int argc, char **argv)
 {
     srand(time(NULL));
 
-    static char pidText[] = "PID: ";
     std::string helpText = "Attach a debugger and execute 'set foo=0' to continue";
     char helloText[] = "Hello World!";
 
     std::cout << helloText << std::endl;
 
-    pthread_t threads[THREAD_COUNT];
+    std::thread threads[THREAD_COUNT];
 
     if (argc == 2 && !strcmp(block, argv[1]))
     {
@@ -38,17 +34,18 @@ int main(int argc, char **argv)
     {
         int foo = 0;
         int bar = 1 / foo;
+        (void)bar;
     }
 
     for (int i = 0; i < THREAD_COUNT; i++)
     {
         std::cout << "Test " << i << std::endl;
-        pthread_create(&threads[i], NULL, &thread_proc, NULL);
+        threads[i] = std::thread(thread_proc);
     }
 
     for (int i = 0; i < THREAD_COUNT; i++)
     {
-        pthread_join(threads[i], NULL);
+        threads[i].join();
         test++;
     }
 

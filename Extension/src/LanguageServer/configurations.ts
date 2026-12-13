@@ -22,6 +22,7 @@ import * as telemetry from '../telemetry';
 import { DefaultClient } from './client';
 import { CustomConfigurationProviderCollection, getCustomConfigProviders } from './customProviders';
 import { PersistentFolderState } from './persistentState';
+import { findExistingPropertiesFile } from './propertiesFile';
 import { CppSettings, OtherSettings } from './settings';
 import { SettingsPanel } from './settingsPanel';
 import { ConfigurationType, getUI } from './ui';
@@ -1400,6 +1401,12 @@ export class CppProperties implements vscode.Disposable {
         if (this.propertiesFile && await util.checkFileExists(this.propertiesFile.fsPath)) {
             return;
         } else {
+            // The file watcher can miss a create event, so check the disk before writing a new file.
+            const existingPropertiesFile: string | undefined = findExistingPropertiesFile(this.configFolder);
+            if (existingPropertiesFile) {
+                this.propertiesFile = vscode.Uri.file(existingPropertiesFile);
+                return;
+            }
             try {
                 if (!await util.checkDirectoryExists(this.configFolder)) {
                     fs.mkdirSync(this.configFolder);

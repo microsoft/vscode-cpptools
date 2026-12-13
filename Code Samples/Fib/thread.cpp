@@ -1,47 +1,37 @@
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
-#include <unistd.h>
-#include <sys/types.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-#include <string.h>
+#include <thread>
 
 #include "thread.h"
 
-static int g_tid = 0;
+static std::atomic<int> g_tid(0);
 
-static int fib(int n){
+static int fib(int n) {
     switch (n) {
         case 0: return 1;
         case 1: return 1;
-        default: return (fib(n-2) + fib(n-1));
+        default: return (fib(n - 2) + fib(n - 1));
     }
 }
 
-void * thread_proc(void* ctx)
+void thread_proc()
 {
     int tid = g_tid++;
 
     char thread_name[16];
-    sprintf(thread_name, "Thread %d", tid);
-#ifdef __APPLE__
-    pthread_setname_np(thread_name);
-#else
-    pthread_setname_np(pthread_self(), thread_name);
-#endif
+    std::snprintf(thread_name, sizeof(thread_name), "Thread %d", tid);
 
-    // Random delay, 0 - 0.5 sec
-    timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 500000000 + ((float)rand() / (float)RAND_MAX) * 500000000;
-    nanosleep(&ts, NULL);
+    // Random delay, 0.5 - 1.0 sec
+    const std::chrono::milliseconds delay(500 + static_cast<int>((static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX)) * 500));
 
-    volatile int i = 0;
+    int i = 0;
     while (i <= 30) {
         std::cout << "Thread " << tid << ": fib(" << i << ") = " << fib(i) << std::endl;
         i++;
-        nanosleep(&ts, NULL);
+        std::this_thread::sleep_for(delay);
     }
 
     std::cout << thread_name << " exited!" << std::endl;
