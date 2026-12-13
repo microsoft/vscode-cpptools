@@ -37,6 +37,7 @@ import { getLanguageConfig } from './languageConfig';
 import { CppConfigurationLanguageModelTool } from './lmTool';
 import { getLocaleId } from './localization';
 import { PersistentState } from './persistentState';
+import { resetMemento } from './persistentStateReset';
 import { NodeType, TreeNode } from './referencesModel';
 import { CppSettings, trackedSections } from './settings';
 import { LanguageStatusUI, getUI } from './ui';
@@ -395,6 +396,7 @@ export async function registerCommands(enabled: boolean): Promise<void> {
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.SwitchHeaderSource', enabled ? onSwitchHeaderSource : onDisabledCommand));
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.SelectTranslationUnit', enabled ? onSelectTranslationUnit : onDisabledCommand));
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.ResetDatabase', enabled ? onResetDatabase : onDisabledCommand));
+    commandDisposables.push(vscode.commands.registerCommand('C_Cpp.ResetExtensionState', enabled ? onResetExtensionState : onDisabledCommand));
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.SelectIntelliSenseConfiguration', enabled ? selectIntelliSenseConfiguration : onDisabledCommand));
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.InstallCompiler', enabled ? installCompiler : onDisabledCommand));
     commandDisposables.push(vscode.commands.registerCommand('C_Cpp.ConfigurationSelect', enabled ? onSelectConfiguration : onDisabledCommand));
@@ -672,6 +674,21 @@ async function selectClient(): Promise<Client> {
 
 async function onResetDatabase(): Promise<void> {
     return clients.ActiveClient.resetDatabase();
+}
+
+async function onResetExtensionState(): Promise<void> {
+    const resetLabel: string = localize("reset.extension.state.button", "Reset");
+    const answer: string | undefined = await vscode.window.showWarningMessage(
+        localize("reset.extension.state.confirm", "Reset the persistent state of the C/C++ extension? This does not change your settings or configuration files."),
+        { modal: true }, resetLabel);
+    if (answer !== resetLabel) {
+        return;
+    }
+    if (util.extensionContext) {
+        await resetMemento(util.extensionContext.globalState);
+        await resetMemento(util.extensionContext.workspaceState);
+    }
+    void vscode.window.showInformationMessage(localize("reset.extension.state.done", "The C/C++ extension state was reset. Reload the window to apply the reset."));
 }
 
 async function onRescanCompilers(sender?: any): Promise<void> {
