@@ -144,7 +144,7 @@
         ]
     },
     "c_cpp.configuration.codeAnalysis.runAutomatically.markdownDescription": {
-        "message": "If `true`, code analysis will run automatically on a file after it is opened or saved.",
+        "message": "If `true`, code analysis will run automatically on a file after it is opened or saved. This applies to the linters that are enabled, such as `clang-tidy` when `#C_Cpp.codeAnalysis.clangTidy.enabled#` is `true`.",
         "comment": [
             "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
         ]
@@ -173,7 +173,7 @@
         ]
     },
     "c_cpp.configuration.codeAnalysis.clangTidy.enabled.markdownDescription": {
-        "message": "If `true`, code analysis using `clang-tidy` will be enabled and will run after a file is opened or saved if `#C_Cpp.codeAnalysis.runAutomatically#` is `true` (the default).",
+        "message": "If `true`, code analysis using `clang-tidy` is enabled. It runs automatically after a file is opened or saved only when `#C_Cpp.codeAnalysis.runAutomatically#` is also `true` (the default). This setting is separate from `#C_Cpp.codeAnalysis.runAutomatically#` so that other linters can add their own `enabled` settings.",
         "comment": [
             "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
         ]
