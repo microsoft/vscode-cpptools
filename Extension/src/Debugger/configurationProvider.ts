@@ -864,7 +864,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
                 return item;
             }));
         }
-        detailedConfigs = detailedConfigs.filter((config: any) => config.name && config.request === "launch" && type ? (config.type === type) : true);
+        detailedConfigs = detailedConfigs.filter((config: any) => config.name && (!type || config.type === type));
         return detailedConfigs;
     }
 
