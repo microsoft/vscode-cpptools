@@ -1187,7 +1187,13 @@ export class DefaultClient implements Client {
             }
             const showButtonSender: string = "quickPick";
             if (index === paths.length - 3 || (!installShown && index === paths.length - 2)) {
-                const result: vscode.Uri[] | undefined = await vscode.window.showOpenDialog();
+                const result: vscode.Uri[] | undefined = await vscode.window.showOpenDialog({
+                    title: localize("select.compiler.dialog.title", "Select a compiler"),
+                    openLabel: localize("select.compiler.dialog.openLabel", "Select Compiler"),
+                    canSelectFiles: true,
+                    canSelectFolders: false,
+                    canSelectMany: false
+                });
                 if (result === undefined || result.length === 0) {
                     action = "browse dismissed";
                     return;
