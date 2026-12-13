@@ -6054,8 +6054,11 @@
                     "launch": {
                         "type": "object",
                         "required": [
-                            "program",
                             "cwd"
+                        ],
+                        "anyOf": [
+                            { "required": [ "program" ] },
+                            { "required": [ "dumpPath" ] }
                         ],
                         "properties": {
                             "program": {
