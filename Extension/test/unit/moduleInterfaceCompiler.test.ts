@@ -2684,9 +2684,10 @@ describe('module file generation configuration invalidation', () => {
 
         const source: string = path.join(srcDir, "app.cppm");
         fs.writeFileSync(source, "export module app;\nimport vendor;\n");
-        const sdk2Vendor: string = path.join(sdkDir2, "vendor.eifc");
-        const sdk1Vendor: string = path.join(sdkDir1, "vendor.eifc");
         const srcVendor: string = path.join(srcDir, "vendor.eifc");
+        const targetVendor: string = path.join(targetDir, "vendor.eifc");
+        const sdk1Vendor: string = path.join(sdkDir1, "vendor.eifc");
+        const sdk2Vendor: string = path.join(sdkDir2, "vendor.eifc");
         fs.writeFileSync(sdk2Vendor, "vendor-v1");
 
         const compiler: string = writeFakeCompiler(targetDir, "app");
@@ -2701,32 +2702,90 @@ describe('module file generation configuration invalidation', () => {
         deepStrictEqual(second.generated, []);
         deepStrictEqual(second.skipped, [source]);
 
-        // Watcher dependency scan tracks the resolved sdkDir2/vendor.eifc
-        // AND higher-priority candidate locations (srcDir and sdkDir1).
+        // Watcher dependency scan tracks the resolved sdkDir2/vendor.eifc AND
+        // the higher-priority candidate locations (the source directory, the
+        // output directory as the compiler's working directory, and sdkDir1).
         const tracked: string[] = (await collectTrackedDependencies(
             [source], targetDir, { moduleDirs: extractModuleDirs(extraArgs) })).dependencies;
         strictEqual(tracked.includes(sdk2Vendor), true);
         strictEqual(tracked.includes(sdk1Vendor), true);
         strictEqual(tracked.includes(srcVendor), true);
+        strictEqual(tracked.includes(targetVendor), true);
 
         // Replacing sdkDir2/vendor.eifc with different content (even
-        // preserving timestamp) invalidates app.
-        const savedStat: fs.Stats = fs.statSync(sdk2Vendor);
+        // preserving its timestamp) invalidates app while it is the copy the
+        // compilation consumes.
+        const savedSdk2Stat: fs.Stats = fs.statSync(sdk2Vendor);
         fs.writeFileSync(sdk2Vendor, "vendor-v2");
-        fs.utimesSync(sdk2Vendor, savedStat.atime, savedStat.mtime);
+        fs.utimesSync(sdk2Vendor, savedSdk2Stat.atime, savedSdk2Stat.mtime);
         const afterSdkEdit: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
         deepStrictEqual(afterSdkEdit.generated, [source]);
 
-        // A higher-priority vendor.eifc appearing in sdkDir1 shadows sdkDir2
-        // and invalidates app.
-        fs.writeFileSync(sdk1Vendor, "vendor-override");
-        const afterShadow: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
-        deepStrictEqual(afterShadow.generated, [source]);
+        // A vendor.eifc in the output directory shadows every configured
+        // module directory: EDG prepends the compiler's working directory
+        // (the output directory) to the module search path before the
+        // --modules_directory entries (see init_module_search_path).
+        fs.writeFileSync(targetVendor, "vendor-cwd");
+        const afterCwdCopy: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterCwdCopy.generated, [source]);
 
-        // A vendor.eifc next to the source file takes highest priority.
+        // Replacing the shadowed sdkDir2 copy no longer invalidates app: the
+        // compilation consumes the output-directory copy.
+        const savedSdk2Stat2: fs.Stats = fs.statSync(sdk2Vendor);
+        fs.writeFileSync(sdk2Vendor, "vendor-shadowed");
+        fs.utimesSync(sdk2Vendor, savedSdk2Stat2.atime, savedSdk2Stat2.mtime);
+        const afterShadowedEdit: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterShadowedEdit.generated, []);
+        deepStrictEqual(afterShadowedEdit.skipped, [source]);
+
+        // Replacing the output-directory copy -- the one the compilation
+        // consumes -- invalidates app, a timestamp-preserving replacement
+        // included.
+        const savedTargetStat: fs.Stats = fs.statSync(targetVendor);
+        fs.writeFileSync(targetVendor, "vendor-cwd-v2");
+        fs.utimesSync(targetVendor, savedTargetStat.atime, savedTargetStat.mtime);
+        const afterCwdEdit: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterCwdEdit.generated, [source]);
+
+        // A vendor.eifc next to the source file still takes the highest
+        // priority: the directory of the file containing the import.
         fs.writeFileSync(srcVendor, "vendor-local");
         const afterLocalShadow: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
         deepStrictEqual(afterLocalShadow.generated, [source]);
+    });
+
+    it('excludes own outputs from the watched dependencies when the search path uses a symbolic link spelling', async () => {
+        const root: string = makeTempDir();
+        const real: string = path.join(root, "real");
+        const link: string = path.join(root, "link");
+        fs.mkdirSync(real);
+        fs.symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+        // The output directory is configured through the LINK spelling (like
+        // ${workspaceFolder} of a workspace opened through the link), while
+        // the units are discovered -- and imports beside their sources
+        // resolved -- through the REAL path. dep.eifc (the generator's own
+        // output, resolved through the real spelling beside dep.cppm) must
+        // not become a watched dependency: a per-file watcher on it would
+        // feed every regeneration's own write back into the next run.
+        const appSource: string = path.join(real, "app.cppm");
+        const depSource: string = path.join(real, "dep.cppm");
+        fs.writeFileSync(appSource, "export module app;\nimport dep;\n");
+        fs.writeFileSync(depSource, "export module dep;\n");
+        fs.writeFileSync(path.join(real, "dep.eifc"), "generated");
+
+        const tracked: string[] = (await collectTrackedDependencies([appSource, depSource], link)).dependencies;
+        strictEqual(tracked.some((dependency: string): boolean => dependency.toLowerCase().endsWith("dep.eifc")), false,
+            "the generator's own output must not become a watched dependency, whatever spelling it is resolved in");
+
+        // A user-supplied .eifc beside the sources -- not one of the units'
+        // outputs -- is still watched in the real spelling it is resolved
+        // in.
+        const foreign: string = path.join(real, "foreign.eifc");
+        fs.writeFileSync(foreign, "user-supplied");
+        fs.writeFileSync(appSource, "export module app;\nimport dep;\nimport foreign;\n");
+        const trackedWithForeign: string[] = (await collectTrackedDependencies([appSource, depSource], link)).dependencies;
+        strictEqual(trackedWithForeign.includes(foreign), true);
+        strictEqual(trackedWithForeign.some((dependency: string): boolean => dependency.toLowerCase().endsWith("dep.eifc")), false);
     });
 
     it('skips an unchanged failed unit on a post-stop startup run but still rebuilds if an external header changed', async () => {

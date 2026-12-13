@@ -487,23 +487,28 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     // make every regeneration schedule another run (an endless loop for a
     // unit with a macro include, which recompiles on every run).
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
-    // Both sides of the comparison below are normalized: an absolute search
-    // path ending in a separator is preserved by the search-path resolution,
-    // while path.dirname (of a dependency) and path.join (of an own output)
-    // strip it -- a raw string comparison would fail and turn the
-    // generator's own .eifc outputs into watched dependencies (which, for
-    // an imported module with a macro include, would schedule a run after
-    // every regeneration indefinitely).
-    const normalizedTargetDir: string = path.resolve(targetDir);
-    const ownOutputs: Set<string> = new Set<string>();
+    // Both sides of the own-output comparison below are CANONICAL keys: the
+    // real path (symbolic links resolved, also through the nearest existing
+    // directory of an output that does not exist yet), normalized with the
+    // platform's native path semantics (see canonicalArtifactKey). A
+    // workspace opened through a symbolic link is known under two spellings:
+    // the configured search path keeps the link's spelling (that of the
+    // workspace folder and of ${workspaceFolder}), while the units are
+    // discovered -- and their imports beside the sources resolved -- through
+    // the real path. Comparing raw spellings would not recognize the
+    // generator's own outputs, so per-file watchers would be installed on
+    // them -- and a generation's own writes would then schedule the next run
+    // (endlessly for a unit with a macro include, which recompiles on every
+    // run) and re-defer its in-use outputs into language server restarts.
+    const ownOutputKeys: Set<string> = new Set<string>();
     for (const interfaceFilePath of interfaceFilePaths) {
         const source: string = await fs.promises.readFile(interfaceFilePath, "utf8").catch(() => "");
         for (const candidate of parseModuleFileCandidates(source)) {
-            ownOutputs.add(path.join(normalizedTargetDir, `${candidate}.eifc`));
+            ownOutputKeys.add(canonicalArtifactKey(path.join(targetDir, `${candidate}.eifc`)));
         }
         const recordedFile: string | undefined = metadata?.units?.[interfaceFilePath]?.file;
         if (recordedFile !== undefined) {
-            ownOutputs.add(path.join(normalizedTargetDir, recordedFile));
+            ownOutputKeys.add(canonicalArtifactKey(path.join(targetDir, recordedFile)));
         }
     }
     const dependencies: Set<string> = new Set<string>();
@@ -513,22 +518,18 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
             interfaceFilePath, targetDir, scanOptions?.includeDirs ?? [], scanOptions?.preincludeFiles ?? [], scanOptions?.moduleDirs ?? []);
         hasUnknownDependencies = hasUnknownDependencies || scan.hasUnknownDependencies;
         for (const dependency of scan.dependencies) {
-            if (dependency.toLowerCase().endsWith(".eifc") && path.dirname(dependency) === normalizedTargetDir) {
-                if (ownOutputs.has(path.join(normalizedTargetDir, path.basename(dependency)))) {
-                    // This generator's own output: not an input to watch.
-                    continue;
-                }
-                // A user-supplied or other-workspace module interface
-                // file: watch it so its replacement triggers a
-                // regeneration.
-                dependencies.add(dependency);
+            if (dependency.toLowerCase().endsWith(".eifc") && ownOutputKeys.has(canonicalArtifactKey(dependency))) {
+                // This generator's own output: not an input to watch.
                 continue;
             }
+            // A user-supplied or other-workspace module interface file (or
+            // one resolved from a configured module directory or beside the
+            // sources): watch it so its replacement triggers a
+            // regeneration.
             dependencies.add(dependency);
         }
         for (const candidate of scan.watchedCandidates) {
-            if (candidate.toLowerCase().endsWith(".eifc") && path.dirname(candidate) === normalizedTargetDir
-                && ownOutputs.has(path.join(normalizedTargetDir, path.basename(candidate)))) {
+            if (candidate.toLowerCase().endsWith(".eifc") && ownOutputKeys.has(canonicalArtifactKey(candidate))) {
                 continue;
             }
             dependencies.add(candidate);
@@ -594,6 +595,22 @@ export function getCompilerByProductFiles(interfaceFilePath: string, targetDir: 
 function artifactPathKey(filePath: string): string {
     const resolvedPath: string = path.resolve(filePath);
     return process.platform === "win32" ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
+/**
+ * The canonical key of a path for comparing the generator's own outputs with
+ * scanned dependencies: the real path -- symbolic links resolved, also
+ * through the nearest existing directory of a file that does not exist (yet)
+ * -- normalized with the platform's native path semantics (case-insensitive
+ * on Windows). A workspace opened through a symbolic link is known under two
+ * spellings: the configured search path keeps the link's spelling (that of
+ * the workspace folder and of ${workspaceFolder}), while the module
+ * interface units are discovered -- and their imports beside the sources
+ * resolved -- through the real path. Comparing one spelling with the other
+ * recognizes nothing.
+ */
+function canonicalArtifactKey(filePath: string): string {
+    return artifactPathKey(realPathOf(filePath));
 }
 
 /**
@@ -1253,16 +1270,24 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
 
     const moduleFileCandidates: (moduleFileBase: string, importingDir: string) => string[] =
         (moduleFileBase: string, importingDir: string): string[] => {
-            // Match EDG's module search order for an import directive:
+            // Match EDG's module search order for an import directive (see
+            // init_module_search_path in the front end's host_envir.c):
             // 1. Directory containing the file with the import
-            // 2. Directories given by --modules_directory (in CLI order,
-            //    relative paths resolved against targetDir, the compiler's cwd)
-            // 3. targetDir (the output directory / EDG_MODULES_PATH)
+            // 2. The compiler's WORKING DIRECTORY -- EDG prepends it to the
+            //    module search path before the --modules_directory entries,
+            //    and the compiler is invoked with targetDir as its working
+            //    directory, so a copy there shadows every configured module
+            //    directory's copy
+            // 3. Directories given by --modules_directory (in CLI order,
+            //    relative paths resolved against targetDir, the compiler's
+            //    working directory)
+            // 4. The EDG_MODULES_PATH environment variable -- the target
+            //    directory again in this setup, so it is deduplicated away
             const fileName: string = `${moduleFileBase}.eifc`;
             const ordered: string[] = [
                 path.resolve(importingDir, fileName),
-                ...moduleDirs.map((dir: string): string => path.resolve(targetDir, dir, fileName)),
-                path.resolve(targetDir, fileName)
+                path.resolve(targetDir, fileName),
+                ...moduleDirs.map((dir: string): string => path.resolve(targetDir, dir, fileName))
             ];
             const unique: string[] = [];
             for (const candidate of ordered) {
