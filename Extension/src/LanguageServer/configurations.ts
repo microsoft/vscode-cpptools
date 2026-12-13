@@ -21,6 +21,7 @@ import { getOutputChannelLogger } from '../logger';
 import * as telemetry from '../telemetry';
 import { DefaultClient } from './client';
 import { CustomConfigurationProviderCollection, getCustomConfigProviders } from './customProviders';
+import { InternalConfigurationProperties, removeInternalConfigurationProperties, restoreInternalConfigurationProperties } from './internalConfigurationProperties';
 import { PersistentFolderState } from './persistentState';
 import { CppSettings, OtherSettings } from './settings';
 import { SettingsPanel } from './settingsPanel';
@@ -2394,7 +2395,8 @@ export class CppProperties implements vscode.Disposable {
     }
 
     private writeToJson(): void {
-        // Set aside IsExplicit values, and restore them after writing.
+        // Set aside internal and IsExplicit values, and restore them after writing.
+        const savedInternalProperties: InternalConfigurationProperties[] = [];
         const savedCompilerPathIsExplicit: boolean[] = [];
         const savedCStandardIsExplicit: boolean[] = [];
         const savedCppStandardIsExplicit: boolean[] = [];
@@ -2404,6 +2406,7 @@ export class CppProperties implements vscode.Disposable {
 
         if (this.configurationJson) {
             this.configurationJson.configurations.forEach(e => {
+                savedInternalProperties.push(removeInternalConfigurationProperties(e));
                 savedCompilerPathIsExplicit.push(!!e.compilerPathIsExplicit);
                 if (e.compilerPathIsExplicit !== undefined) {
                     delete e.compilerPathIsExplicit;
@@ -2438,6 +2441,7 @@ export class CppProperties implements vscode.Disposable {
 
         if (this.configurationJson) {
             for (let i: number = 0; i < this.configurationJson.configurations.length; i++) {
+                restoreInternalConfigurationProperties(this.configurationJson.configurations[i], savedInternalProperties[i]);
                 this.configurationJson.configurations[i].compilerPathIsExplicit = savedCompilerPathIsExplicit[i];
                 this.configurationJson.configurations[i].cStandardIsExplicit = savedCStandardIsExplicit[i];
                 this.configurationJson.configurations[i].cppStandardIsExplicit = savedCppStandardIsExplicit[i];
