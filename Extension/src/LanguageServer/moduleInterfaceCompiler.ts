@@ -1411,9 +1411,15 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // processed) cannot be reproduced here without knowing which
         // header the directive was found in. Mark the unit as having
         // unknown dependencies (conservatively stale on every run) and
-        // record the include name as unresolved.
-        for (const match of commentFree.matchAll(/^\s*#\s*include_next\s+([<"])([^">]+)[">]/gm)) {
-            unresolvedIncludes.push(match[2]);
+        // record the include name as unresolved. Every operand form is
+        // recognized: with or without whitespace between the directive and
+        // its operand ("#include_next<api.h>" is valid), and a macro operand
+        // ("#include_next API_HEADER") like the angle and quoted forms --
+        // none of them is matched by the include regexes above or below.
+        for (const match of commentFree.matchAll(/^\s*#\s*include_next\b[ \t]*(.*)$/gm)) {
+            const operand: string = match[1].trim();
+            const namedInclude: RegExpMatchArray | null = operand.match(/^[<"]([^">]+)[">]$/);
+            unresolvedIncludes.push(namedInclude !== null ? namedInclude[1] : operand);
             hasUnknownDependencies = true;
         }
         // Nonliteral includes ("#include API_HEADER"): the macro's expansion
@@ -3509,6 +3515,24 @@ async function killProcessTree(child: ChildProcess): Promise<void> {
 
 async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
     lockLost?: () => Promise<boolean>): Promise<CompilerInvocationResult> {
+    // Resolve the command the way the launch resolves it (see
+    // resolveCompilerExecutablePath): on Windows a bare command such as
+    // "eccp" can resolve to a batch file ("eccp.cmd") in the working
+    // directory or on PATH, which direct spawning cannot launch. The launch
+    // branch (cmd.exe or a direct spawn) is therefore chosen for the
+    // RESOLVED executable, not for the configured spelling, and the
+    // resolved path is what gets invoked.
+    const resolvedCompilerPath: string = await resolveCompilerExecutablePath(compilerPath, cwd) ?? compilerPath;
+    return invokeResolvedCompiler(resolvedCompilerPath, args, cwd, lockLost);
+}
+
+/**
+ * Run the RESOLVED compiler executable (see invokeCompiler): batch files
+ * (".cmd"/".bat") on Windows go through cmd.exe, everything else is spawned
+ * directly.
+ */
+function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: string,
+    lockLost?: () => Promise<boolean>): Promise<CompilerInvocationResult> {
     return new Promise<CompilerInvocationResult>((resolve) => {
         let output: string = "";
         const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
@@ -3520,6 +3544,7 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
         };
 
         let child: ChildProcess;
+        // compilerPath is the RESOLVED executable (see invokeCompiler).
         const isCmdScript: boolean = process.platform === "win32" && /\.(cmd|bat)$/i.test(compilerPath);
         if (isCmdScript) {
             // cmd scripts cannot be spawned directly on Windows. The

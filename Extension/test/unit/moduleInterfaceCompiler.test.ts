@@ -649,6 +649,39 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
     });
 
+    it('marks the compact and macro-operand forms of #include_next as unknown dependencies too', async () => {
+        // "#include_next<api.h>" (no whitespace between the directive and
+        // its operand) and "#include_next API_HEADER" (a macro operand) are
+        // valid: neither matches the plain include regexes, so they used to
+        // pass unnoticed -- the unit's dependencies looked fully known, and
+        // a change to the forwarded header could not invalidate it.
+        const forms: string[] = [
+            "#include_next<api.h>",
+            "#include_next \"api.h\"",
+            "#include_next API_HEADER",
+            "#include_next\tMACRO_HEADER"
+        ];
+        for (const [index, form] of forms.entries()) {
+            const dir: string = makeTempDir();
+            const source: string = path.join(dir, "math.cppm");
+            fs.writeFileSync(source, `export module math;\n${form}\n`);
+            const moduleFile: string = path.join(dir, "math.eifc");
+            fs.writeFileSync(moduleFile, "ifc");
+            await new Promise(r => setTimeout(r, 10));
+            fs.writeFileSync(moduleFile, "ifc");
+            strictEqual(await moduleFileNeedsRegeneration(source, dir), true, `form ${index}: ${form}`);
+            const tracked = await collectTrackedDependencies([source], dir);
+            strictEqual(tracked.hasUnknownDependencies, true, `form ${index}: ${form}`);
+        }
+        // A line that merely contains an identifier starting with
+        // "include_next" is not an #include_next directive.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "plain.cppm");
+        fs.writeFileSync(source, "export module plain;\n#define include_next_value 1\nint use_include_next_value = include_next_value;\n");
+        strictEqual((await collectTrackedDependencies([source], dir)).hasUnknownDependencies, false,
+            "an identifier that merely starts with the directive name is not a directive");
+    });
+
     it('flags unknown dependencies for the include-directory watchers', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -1091,6 +1124,37 @@ describe('module file generation configuration invalidation', () => {
         const afterUpgrade: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
         deepStrictEqual(afterUpgrade.generated, [source]);
         strictEqual(afterUpgrade.failed.length, 0);
+    });
+
+    it('launches a PATH-resolved cmd wrapper given as a bare command on Windows', async () => {
+        // A bare compiler command such as "eccp" can resolve to "eccp.cmd"
+        // on PATH (or in the working directory). Direct spawning cannot
+        // launch a batch file: the launch branch must be chosen for the
+        // RESOLVED executable.
+        if (process.platform !== "win32") {
+            return;
+        }
+        const toolsDir: string = makeTempDir();
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(path.join(toolsDir, "eccp.cmd"), `@echo off\r\necho fake > "%CD%\\math.eifc"\r\nexit /b 0\r\n`);
+        const originalPath: string | undefined = process.env.PATH;
+        process.env.PATH = `${toolsDir};${originalPath ?? ""}`;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: "eccp", extraArgs: [], cppStandard: undefined },
+                [source], dir, () => {});
+            strictEqual(result.failed.length, 0, `the compiler failed to launch: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+        } finally {
+            if (originalPath === undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = originalPath;
+            }
+        }
     });
 
     it('skips a unit with a stable set of unresolved includes on later runs', async () => {

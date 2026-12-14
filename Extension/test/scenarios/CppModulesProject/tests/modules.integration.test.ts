@@ -376,17 +376,37 @@ async function writeHeaderRecordingModuleCompiler(headers: string[], logFile: st
 // output file's timestamp staying unchanged for longer than the generation
 // debounce: an output rewritten by a pending generation resets the
 // observation.
+/**
+ * The modification time of the given module interface file, or undefined
+ * while it does not exist. On Linux/macOS the generation moves an existing
+ * output aside while the compiler runs (see moduleInterfaceCompiler.ts), so
+ * a module interface file can be briefly absent while a generation is in
+ * progress: the waits below treat that as a change still in progress rather
+ * than fail.
+ */
+function mtimeOfModuleFile(moduleFile: string): number | undefined {
+    try {
+        return fs.statSync(moduleFile).mtimeMs;
+    } catch {
+        return undefined;
+    }
+}
+
 async function awaitGenerationQuiescence(moduleFile: string, context: string): Promise<void> {
     const deadline: number = Date.now() + testHelpers.defaultTimeout;
-    let lastMtime: number = -1;
+    let lastMtime: number | undefined;
     let stableSince: number = Date.now();
     while (Date.now() < deadline) {
-        const mtime: number = fs.statSync(moduleFile).mtimeMs;
-        if (mtime !== lastMtime) {
+        // An output that does not exist at the moment is a generation in
+        // progress (see mtimeOfModuleFile): the stability timer restarts,
+        // and quiescence is not declared until the file is back and its
+        // timestamp has stayed unchanged.
+        const mtime: number | undefined = mtimeOfModuleFile(moduleFile);
+        if (mtime === undefined || mtime !== lastMtime) {
             lastMtime = mtime;
             stableSince = Date.now();
         }
-        if (Date.now() - stableSince > 3000) {
+        if (mtime !== undefined && Date.now() - stableSince > 3000) {
             return;
         }
         await testHelpers.delay(500);
@@ -428,11 +448,14 @@ async function awaitGenerationIdle(context: string): Promise<void> {
 // Waits (bounded) for the regeneration that a change triggers, as observed
 // through the given module interface file: the fake compiler rewrites the
 // module interface files on every invocation. Returns whether the file was
-// rewritten in time.
+// rewritten in time. An output that does not exist at the moment (moved
+// aside by a generation in progress, see mtimeOfModuleFile) counts as still
+// pending, never as regenerated.
 async function waitForModuleFileRegeneration(moduleFile: string, mtimeBefore: number): Promise<boolean> {
     const deadline: number = Date.now() + testHelpers.defaultTimeout;
     while (Date.now() < deadline) {
-        if (fs.statSync(moduleFile).mtimeMs !== mtimeBefore) {
+        const mtime: number | undefined = mtimeOfModuleFile(moduleFile);
+        if (mtime !== undefined && mtime !== mtimeBefore) {
             return true;
         }
         await testHelpers.delay(250);
@@ -686,7 +709,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // and let the regeneration the restores trigger run to
             // completion before the test returns.
             const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            const beforeRestore: number = mtimeOfModuleFile(mathModuleFile) ?? 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== "win32") {
                 await util.chmodAsync(compilerScript, '755');
@@ -718,7 +741,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         const geometryModuleFile: string = path.join(generatedModulesDir(), "geometry.eifc");
         const excludedDirectory: string = path.join(workspacePath(), "excluded");
         const header: string = path.join(excludedDirectory, "geometry_config.h");
-        const mtimeOfGeometryModule: () => number = (): number => fs.statSync(geometryModuleFile).mtimeMs;
+        const mtimeOfGeometryModule: () => number = (): number => mtimeOfModuleFile(geometryModuleFile) ?? -1;
         const originalSource: string = await util.readFileText(geometrySource);
         try {
             const beforeInclude: number = mtimeOfGeometryModule();
@@ -770,7 +793,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         const header: string = path.join(outsideDir, "api.h");
         const mathSource: string = path.join(workspacePath(), "math.cppm");
         const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
         const originalSource: string = await util.readFileText(mathSource);
         try {
             fs.mkdirSync(outsideDir, { recursive: true });
@@ -805,6 +828,79 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
     });
 
+    test("a module interface unit reached through an in-workspace directory symlink is watched", async function(): Promise<void> {
+        // VS Code's file search follows directory symlinks: a unit behind
+        // "linked" (a link to a directory outside the workspace) is
+        // discovered and generated. The recursive workspace watcher does
+        // not follow the link, though, so without a watcher of its own an
+        // edit of that unit would never schedule a regeneration. Like
+        // uncovered headers, uncovered units get a per-file watcher at
+        // their real path.
+        const outsideDir: string = path.join(os.tmpdir(), `cpptools-cppmodules-symlinked-unit-${process.pid}`);
+        const linkedDir: string = path.join(workspacePath(), "linked");
+        const unitSource: string = path.join(outsideDir, "linked_unit.cppm");
+        const unitSourceContent: (comment: string) => string = (comment: string): string =>
+            `export module linked_unit;\nexport int linked_value();\n${comment}`;
+        const unitModuleFile: string = path.join(generatedModulesDir(), "linked_unit.eifc");
+        const geometrySource: string = path.join(workspacePath(), "math.ixx");
+        const originalGeometrySource: string = await util.readFileText(geometrySource);
+        // The default fake compiler produces only the checked-in fixtures'
+        // module interface files; the declaration-aware one produces the
+        // file of the DECLARED module (the "math" fixture for "linked_unit").
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const logFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-symlinked-unit.log");
+        // Waits until the unit's module interface file is in the given
+        // state, and the generation that brought it there is finished.
+        const awaitUnitModuleFile: (exists: boolean, context: string) => Promise<void> = async (exists: boolean, context: string): Promise<void> => {
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && util.checkFileExistsSync(unitModuleFile) !== exists) {
+                await testHelpers.delay(250);
+            }
+            assert.strictEqual(util.checkFileExistsSync(unitModuleFile), exists,
+                `expected the module interface file of the linked unit ${exists ? "to exist" : "to be gone"} ${context}`);
+            await awaitGenerationIdle(context);
+        };
+        try {
+            await writeHeaderRecordingModuleCompiler([], logFile);
+            fs.mkdirSync(outsideDir, { recursive: true });
+            fs.writeFileSync(unitSource, unitSourceContent("// created by the test\n"));
+            fs.symlinkSync(outsideDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
+            // Nothing reports the unit's creation (the workspace watcher
+            // does not follow the link): an unrelated edit brings it to a
+            // generation, which discovers the unit behind the link...
+            await util.writeFileText(geometrySource, originalGeometrySource);
+            // ...and generates its module interface file.
+            await awaitUnitModuleFile(true, "after a unit behind an in-workspace directory symlink was added");
+            // Editing the unit at its REAL location (outside the workspace)
+            // triggers a regeneration through its own watcher.
+            const beforeUnitEdit: number = mtimeOfModuleFile(unitModuleFile) ?? -1;
+            await util.writeFileText(unitSource, unitSourceContent("// edited by the test\n"));
+            await awaitModuleFileRegeneration(unitModuleFile, beforeUnitEdit, "after a unit reached through an in-workspace directory symlink changed");
+        } finally {
+            // Remove the link and the unit, and restore the compiler: an
+            // unrelated edit brings the next generation to no longer
+            // discover the unit, whereupon it removes the module interface
+            // file.
+            if (fs.existsSync(linkedDir)) {
+                // Removes the link, not what it points to.
+                if (process.platform === "win32") {
+                    fs.rmdirSync(linkedDir);
+                } else {
+                    fs.unlinkSync(linkedDir);
+                }
+            }
+            fs.rmSync(outsideDir, { recursive: true, force: true });
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.writeFileText(geometrySource, originalGeometrySource);
+            await awaitUnitModuleFile(false, "after the unit behind an in-workspace directory symlink was removed");
+            await util.deleteFile(logFile);
+        }
+    });
+
     test("a header outside the workspace whose name contains glob metacharacters still triggers a regeneration", async function(): Promise<void> {
         // VS Code matches the pattern of a file watcher as a glob. The
         // per-file watcher of a header outside the workspace names the file
@@ -821,14 +917,15 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // (see the suite settings), outside the workspace.
         const includeDirectory: string = lateIncludeDirectory();
         const header: string = path.join(includeDirectory, "values[1]{v2}.h");
-        const mtimeOfGeometryModule: () => number = (): number => fs.statSync(geometryModuleFile).mtimeMs;
+        const mtimeOfGeometryModule: () => number = (): number => mtimeOfModuleFile(geometryModuleFile) ?? -1;
         const originalSource: string = await util.readFileText(geometrySource);
         try {
             await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 1\n");
+            const beforeInclude: number = mtimeOfGeometryModule();
             await util.writeFileText(geometrySource, `module;\n#include <values[1]{v2}.h>\n\n${originalSource}`);
             // The unit's own change is reported by the workspace watcher:
             // the regeneration it triggers gives the header its watcher...
-            await awaitModuleFileRegeneration(geometryModuleFile, mtimeOfGeometryModule(), "after the unit acquired a header outside the workspace");
+            await awaitModuleFileRegeneration(geometryModuleFile, beforeInclude, "after the unit acquired a header outside the workspace");
             // ...through which an edit of the header triggers a regeneration.
             const beforeHeaderEdit: number = mtimeOfGeometryModule();
             await util.writeFileText(header, "#define GEOMETRY_CONFIGURED 2\n");
@@ -908,7 +1005,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // Remove the unit for the remaining tests: the poll notices it,
             // and the generation removes its module interface file again.
             const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            const beforeRestore: number = mtimeOfModuleFile(mathModuleFile) ?? 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== 'win32') {
                 await util.chmodAsync(compilerScript, '755');
@@ -1038,7 +1135,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         };
         try {
             const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-            const beforeCompilerSwap: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            const beforeCompilerSwap: number = mtimeOfModuleFile(mathModuleFile) ?? 0;
             await writeHeaderRecordingModuleCompiler(headers, logFile, { moduleName: markerModule, startedFile: markerStartedFile });
             for (const [index, header] of headers.entries()) {
                 await util.writeFileText(header, headerContent(index, 0));
@@ -1140,7 +1237,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // interface files and rebuilds existing units with the restored
             // compiler script.
             const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            const beforeRestore: number = mtimeOfModuleFile(mathModuleFile) ?? 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== 'win32') {
                 await util.chmodAsync(compilerScript, '755');
@@ -1268,7 +1365,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             // and let the regeneration the restore triggers run to
             // completion before the test returns.
             const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
-            const beforeRestore: number = fs.existsSync(mathModuleFile) ? fs.statSync(mathModuleFile).mtimeMs : 0;
+            const beforeRestore: number = mtimeOfModuleFile(mathModuleFile) ?? 0;
             await util.writeFileText(compilerScript, originalScript);
             if (process.platform !== 'win32') {
                 await util.chmodAsync(compilerScript, '755');
@@ -1470,7 +1567,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         const document: vscode.TextDocument | undefined = vscode.workspace.textDocuments.find(
             (open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp"));
         assert.ok(document, "expected main.cpp to be open from the import resolution test");
-        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
         const originalSource: string = await util.readFileText(mathSource);
         try {
             const beforeEdit: number = mtimeOfMathModule();
@@ -1512,7 +1609,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         // regenerated.
         const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
         const mathSource: string = path.join(workspacePath(), "math.cppm");
-        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
         const originalSource: string = await util.readFileText(mathSource);
         assert.ok(
             vscode.workspace.textDocuments.some((open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp")),
@@ -1602,7 +1699,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         const compilerScript: string = fakeModuleCompilerPath();
         const fixturesDir: string = moduleFilesDir();
         const counterFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-unknowable-dependencies-count.txt");
-        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
         const invocationCount: () => number = (): number => {
             try {
                 return fs.readFileSync(counterFile, "utf8").split(/\r?\n/).filter((line: string): boolean => line.trim() !== "").length;
@@ -1637,8 +1734,9 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             const withProbeHeader: string =
                 `module;\n#define MATH_GENERATION_PROBE_HEADER "math_generation_probe.inc"\n#include MATH_GENERATION_PROBE_HEADER\n\n${originalSource}`;
             await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            const beforeProbeHeader: number = mtimeOfMathModule();
             await util.writeFileText(mathSource, withProbeHeader);
-            await awaitModuleFileRegeneration(mathModuleFile, mtimeOfMathModule(), "after the unit acquired a macro-included header");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeProbeHeader, "after the unit acquired a macro-included header");
             const document: vscode.TextDocument | undefined = vscode.workspace.textDocuments.find(
                 (open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp"));
             assert.ok(document, "expected main.cpp to be open from the previous tests");

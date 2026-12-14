@@ -3618,11 +3618,21 @@ export class DefaultClient implements Client {
             }
         }
         for (const interfaceFile of interfaceFiles) {
-            if (this.isWatcherExcluded(interfaceFile)) {
-                wanted.add(interfaceFile);
+            const watcherExcluded: boolean = this.isWatcherExcluded(interfaceFile);
+            if (watcherExcluded) {
                 polledInputs.add(interfaceFile);
                 // Remembered beyond this generation: see below.
                 DefaultClient.moduleFileExcludedInterfaceUnits.add(interfaceFile);
+            }
+            // The same coverage check as for header dependencies: a unit
+            // that the recursive workspace watcher does not report -- under
+            // a "files.watcherExclude" pattern, or discovered by the file
+            // search through an in-workspace directory symbolic link, which
+            // the workspace watcher does not follow -- gets a per-file
+            // watcher at its real path, so editing it schedules a
+            // regeneration.
+            if (!this.isModuleDependencyCoveredByWorkspaceWatcher(interfaceFile, watcherExcluded)) {
+                wanted.add(realPathOf(interfaceFile));
             }
         }
         // A module interface unit under a watcher-excluded path that was
