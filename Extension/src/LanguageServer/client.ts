@@ -3607,7 +3607,14 @@ export class DefaultClient implements Client {
                 polledInputs.add(dependency);
             }
             if (!this.isModuleDependencyCoveredByWorkspaceWatcher(dependency, watcherExcluded)) {
-                wanted.add(dependency);
+                // The watcher is installed on the dependency's REAL path: a
+                // dependency reached through a symbolic link ("linked/api.h"
+                // with "linked" a link to a directory outside the workspace)
+                // is watched at its actual location, which VS Code's
+                // watchers observe -- a watcher rooted at a link's spelling
+                // may not report the edits of the real file (VS Code's
+                // watchers do not follow directory symlinks).
+                wanted.add(realPathOf(dependency));
             }
         }
         for (const interfaceFile of interfaceFiles) {
@@ -3663,12 +3670,13 @@ export class DefaultClient implements Client {
             // excluded path is picked up by the next scheduled generation
             // rather than triggering one.)
             for (const directory of searchedDirectories) {
-                wanted.add(directory);
+                wanted.add(realPathOf(directory));
             }
-            // The directories of every resolved header dependency likewise.
+            // The directories of every resolved header dependency likewise
+            // (through their real paths, like the per-file watchers above).
             for (const dependency of dependencies) {
                 if (fs.existsSync(dependency) && fs.statSync(dependency).isFile()) {
-                    wanted.add(path.dirname(dependency));
+                    wanted.add(realPathOf(path.dirname(dependency)));
                 }
             }
         }
@@ -3960,14 +3968,20 @@ export class DefaultClient implements Client {
      * Whether the given path is inside this client's workspace folder, using
      * the platform's native path semantics (path.relative compares
      * case-insensitively on Windows and case-sensitively on Linux, matching
-     * the filesystem).
+     * the filesystem). The containment is checked through the file's REAL
+     * path (see realPathOf): a path inside the workspace folder that reaches
+     * through a symbolic LINK to a directory outside it ("linked/api.h",
+     * with "linked" a link) is lexically inside the workspace, but VS
+     * Code's recursive workspace watcher does not follow directory
+     * symlinks, so the file it denotes is NOT covered -- the caller must
+     * watch (or poll) it individually.
      */
     private isPathInWorkspace(filePath: string): boolean {
         const rootRealPath: string | undefined = this.rootRealPath;
         if (!rootRealPath) {
             return false;
         }
-        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(filePath));
+        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(realPathOf(filePath)));
         return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
     }
 

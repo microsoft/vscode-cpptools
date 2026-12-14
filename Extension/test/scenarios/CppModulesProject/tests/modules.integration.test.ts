@@ -756,6 +756,55 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
     });
 
+    test("a header reached through an in-workspace directory symlink is watched", async function(): Promise<void> {
+        // VS Code's recursive workspace watcher does not follow directory
+        // symlinks: "linked" inside the workspace is a link to a directory
+        // OUTSIDE it, and a unit including "linked/api.h" consumes that
+        // outside file. Lexically the path lies inside the workspace, so
+        // without resolving the link the dependency scan would take it for
+        // covered -- and an edit of the outside file would leave the
+        // generated module stale. The containment is therefore checked
+        // through the real path, and the header gets a per-file watcher.
+        const outsideDir: string = path.join(os.tmpdir(), `cpptools-cppmodules-symlinked-header-${process.pid}`);
+        const linkedDir: string = path.join(workspacePath(), "linked");
+        const header: string = path.join(outsideDir, "api.h");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mtimeOfMathModule: () => number = (): number => fs.statSync(mathModuleFile).mtimeMs;
+        const originalSource: string = await util.readFileText(mathSource);
+        try {
+            fs.mkdirSync(outsideDir, { recursive: true });
+            fs.writeFileSync(header, "#define LINKED_API 1\n");
+            fs.symlinkSync(outsideDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
+            // The unit acquires the dependency through the link; the
+            // regeneration its own change triggers compiles it.
+            const beforeUnitEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#include "linked/api.h"\n\n${originalSource}`);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeUnitEdit, "after the unit acquired a header through an in-workspace directory symlink");
+            // Editing the header at its REAL location (outside the
+            // workspace) triggers a regeneration.
+            const beforeHeaderEdit: number = mtimeOfMathModule();
+            await util.writeFileText(header, "#define LINKED_API 2\n");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeHeaderEdit, "after a header reached through an in-workspace directory symlink changed");
+        } finally {
+            // Restore the unit, remove the link and the outside directory,
+            // and let the regeneration the restore triggers finish.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            if (fs.existsSync(linkedDir)) {
+                // Removes the link, not what it points to.
+                if (process.platform === "win32") {
+                    fs.rmdirSync(linkedDir);
+                } else {
+                    fs.unlinkSync(linkedDir);
+                }
+            }
+            fs.rmSync(outsideDir, { recursive: true, force: true });
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the sources of the in-workspace symlink test were restored");
+        }
+    });
+
     test("a header outside the workspace whose name contains glob metacharacters still triggers a regeneration", async function(): Promise<void> {
         // VS Code matches the pattern of a file watcher as a glob. The
         // per-file watcher of a header outside the workspace names the file

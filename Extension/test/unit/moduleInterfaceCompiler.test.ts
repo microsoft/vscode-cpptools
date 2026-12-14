@@ -23,6 +23,7 @@ import {
     getEdgStandardArgs,
     getCompilerByProductFiles,
     getGeneratorArtifactFiles,
+    isCaseInsensitiveDirectory,
     isGeneratorArtifact,
     isModuleInterfaceFileName,
     ModuleCompilerOptions,
@@ -1012,7 +1013,11 @@ describe('module file generation configuration invalidation', () => {
         const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
             [upper, lower], dir, () => {});
-        if (process.platform === "win32") {
+        // The collision is a property of the FILE SYSTEM the target
+        // directory lives on (detected the same way the generator detects
+        // it), not of the platform.
+        const caseInsensitive: boolean = await isCaseInsensitiveDirectory(dir);
+        if (caseInsensitive) {
             // The second declaration is a duplicate of the first one's
             // output: only the first unit is generated, and the collision
             // is reported (before the fix, both units compiled and each
@@ -1048,6 +1053,44 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(fs.readFileSync(path.join(dir, "Math.eifc"), "utf8"), "a_upper.cppm");
             strictEqual(fs.readFileSync(path.join(dir, "math.eifc"), "utf8"), "b_lower.cppm");
         }
+    });
+
+    it('fingerprints a path-qualified relative compiler against the target directory', async () => {
+        const srcDir: string = makeTempDir();
+        const targetDir: string = makeTempDir();
+        const source: string = path.join(srcDir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // The compiler is invoked with the target directory as its working
+        // directory: a relative, path-qualified command resolves there, not
+        // against the extension host's working directory.
+        const compilerPath: string = writeFakeCompiler(targetDir, "math");
+        const relativeCompilerPath: string = `.${path.sep}${path.basename(compilerPath)}`;
+        const options: ModuleCompilerOptions = { compilerPath: relativeCompilerPath, extraArgs: [], cppStandard: undefined };
+
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(first.generated, [source]);
+        // The revision fingerprint of the executable in the target directory
+        // is recorded (before the fix it was undefined: the command was
+        // resolved against the extension host's working directory).
+        const metadata: { units: Record<string, { compilerRevision?: string }> } =
+            JSON.parse(fs.readFileSync(path.join(targetDir, ".cpptools-module-generation.json"), "utf8"));
+        strictEqual(typeof metadata.units[source]?.compilerRevision, "string");
+        strictEqual((await generateModuleFiles(options, [source], targetDir, () => {})).skipped.length, 1);
+
+        // Replace the compiler at that relative location (even preserving
+        // its modification time): the revision changes and the cached output
+        // is regenerated.
+        const statBefore: fs.Stats = fs.statSync(compilerPath);
+        const originalScript: string = fs.readFileSync(compilerPath, "utf8");
+        fs.writeFileSync(compilerPath, `${originalScript}\n${process.platform === "win32" ? "rem upgraded" : "# upgraded"}\n`);
+        if (process.platform !== "win32") {
+            fs.chmodSync(compilerPath, "755");
+        }
+        fs.utimesSync(compilerPath, statBefore.atime, statBefore.mtime);
+
+        const afterUpgrade: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
+        deepStrictEqual(afterUpgrade.generated, [source]);
+        strictEqual(afterUpgrade.failed.length, 0);
     });
 
     it('skips a unit with a stable set of unresolved includes on later runs', async () => {

@@ -599,17 +599,37 @@ function artifactPathKey(filePath: string): string {
 
 /**
  * The comparison key of a module interface file name (a ".eifc" base name)
- * with the file system's semantics: lower-cased on Windows, whose file
- * systems are case-insensitive, and unchanged on case-sensitive ones. Two
- * units whose declarations differ only in case ("Math" and "math") map to
- * the same key -- and thus write to the same file -- on Windows although
- * their module names differ; on Linux and macOS they are distinct files.
- * Every comparison of module interface file names (duplicate detection,
- * output ownership, and orphan cleanup) uses these keys, so a
- * case-insensitive collision cannot slip through as two distinct outputs.
+ * with the file system's semantics (see isCaseInsensitiveDirectory): on a
+ * case-insensitive file system, "Math.eifc" and "math.eifc" are the same
+ * file although the module names differ, so the names are lower-cased; on a
+ * case-sensitive one they are distinct files and unchanged. Every
+ * comparison of module interface file names (duplicate detection, output
+ * ownership, and orphan cleanup) uses these keys, so a case-insensitive
+ * collision cannot slip through as two distinct outputs.
  */
-function moduleFileNameKey(fileName: string): string {
-    return process.platform === "win32" ? fileName.toLowerCase() : fileName;
+function moduleFileNameKey(fileName: string, caseInsensitive: boolean): string {
+    return caseInsensitive ? fileName.toLowerCase() : fileName;
+}
+
+/**
+ * Whether the file system that holds the given directory treats file names
+ * case-insensitively (Windows file systems and macOS's default HFS+/APFS
+ * volumes do; Linux file systems and case-sensitive APFS volumes do not).
+ * Determined by stat'ing the directory through a case-variant spelling of
+ * its own path: on a case-insensitive file system both spellings resolve to
+ * the same file (the same device and inode), while on a case-sensitive one
+ * the variant either does not exist or denotes a different file. When the
+ * directory itself cannot be stat'ed, the platform's default is assumed.
+ */
+export async function isCaseInsensitiveDirectory(directory: string): Promise<boolean> {
+    const resolved: string = path.resolve(directory);
+    const variant: string = resolved.toUpperCase() !== resolved ? resolved.toUpperCase() : resolved.toLowerCase();
+    const dirStat: fs.Stats | undefined = await fs.promises.stat(resolved).catch(() => undefined);
+    if (dirStat === undefined) {
+        return process.platform === "win32" || process.platform === "darwin";
+    }
+    const variantStat: fs.Stats | undefined = await fs.promises.stat(variant).catch(() => undefined);
+    return variantStat !== undefined && dirStat.dev === variantStat.dev && dirStat.ino === variantStat.ino;
 }
 
 /**
@@ -2002,28 +2022,47 @@ export async function getGenerationMetadataHash(targetDir: string): Promise<stri
 
 /**
  * Resolve a compiler command to an executable file on disk so its revision
- * can be fingerprinted: paths with a separator are used directly, while bare
- * command names are located on PATH (honoring PATHEXT on Windows).
+ * can be fingerprinted, the way the compiler invocation resolves it (see
+ * invokeCompiler, which runs it with targetDir as its working directory):
+ * absolute paths are used directly; path-qualified RELATIVE commands
+ * ("./eccp", "tools/eccp") resolve against targetDir, not against the
+ * extension host's working directory; bare command names are located on
+ * PATH (honoring PATHEXT on Windows) -- except on Windows, where both
+ * cmd.exe and CreateProcess search the working directory before PATH.
  */
-async function resolveCompilerExecutablePath(compilerPath: string): Promise<string | undefined> {
-    if (compilerPath.includes("/") || compilerPath.includes("\\") || path.isAbsolute(compilerPath)) {
+async function resolveCompilerExecutablePath(compilerPath: string, targetDir: string): Promise<string | undefined> {
+    if (path.isAbsolute(compilerPath)) {
         return compilerPath;
     }
-    const envPath: string = process.env.PATH ?? "";
-    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0);
+    if (compilerPath.includes("/") || compilerPath.includes("\\")) {
+        return path.resolve(targetDir, compilerPath);
+    }
     const extensions: string[] = process.platform === "win32" && path.extname(compilerPath) === ""
         ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => ext.length > 0)
         : [""];
+    const isFileAt: (candidate: string) => Promise<boolean> = async (candidate): Promise<boolean> => {
+        try {
+            const stat: fs.Stats = await fs.promises.stat(candidate);
+            return stat.isFile();
+        } catch {
+            return false;
+        }
+    };
+    if (process.platform === "win32") {
+        for (const ext of extensions) {
+            const candidate: string = path.join(targetDir, `${compilerPath}${ext}`);
+            if (await isFileAt(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    const envPath: string = process.env.PATH ?? "";
+    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0);
     for (const dir of dirs) {
         for (const ext of extensions) {
             const candidate: string = path.join(dir, `${compilerPath}${ext}`);
-            try {
-                const stat: fs.Stats = await fs.promises.stat(candidate);
-                if (stat.isFile()) {
-                    return candidate;
-                }
-            } catch {
-                // Try the next candidate.
+            if (await isFileAt(candidate)) {
+                return candidate;
             }
         }
     }
@@ -2034,11 +2073,12 @@ async function resolveCompilerExecutablePath(compilerPath: string): Promise<stri
  * Compute a revision fingerprint for the configured compiler executable
  * (resolved real path, size, modification time, and content SHA-1) so that
  * rebuilding or upgrading the compiler at the same path invalidates cached
- * module interface files. Returns undefined when the executable cannot be
- * located or read.
+ * module interface files. The command is resolved against the compiler's
+ * working directory (see resolveCompilerExecutablePath). Returns undefined
+ * when the executable cannot be located or read.
  */
-async function computeCompilerRevision(compilerPath: string): Promise<string | undefined> {
-    const executablePath: string | undefined = await resolveCompilerExecutablePath(compilerPath);
+async function computeCompilerRevision(compilerPath: string, targetDir: string): Promise<string | undefined> {
+    const executablePath: string | undefined = await resolveCompilerExecutablePath(compilerPath, targetDir);
     if (executablePath === undefined) {
         return undefined;
     }
@@ -2225,7 +2265,8 @@ export async function waitForFilesReleased(files: readonly string[], timeoutMs: 
 }
 
 async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileKeys: Set<string>, interfaceFilePaths: Set<string>,
-    metadata: ModuleGenerationMetadata | undefined, lock: GenerationLock, log: (message: string) => void): Promise<OrphanCleanupResult> {
+    metadata: ModuleGenerationMetadata | undefined, lock: GenerationLock, caseInsensitiveModuleFiles: boolean,
+    log: (message: string) => void): Promise<OrphanCleanupResult> {
     const removed: string[] = [];
     const inUse: OrphanCleanupResult["inUse"] = [];
     if (!metadata) {
@@ -2235,12 +2276,13 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileKey
         let orphaned: boolean = false;
         if (!fs.existsSync(sourcePath)) {
             orphaned = true;
-        } else if (interfaceFilePaths.has(sourcePath) && !currentModuleFileKeys.has(moduleFileNameKey(record.file))) {
+        } else if (interfaceFilePaths.has(sourcePath)
+            && !currentModuleFileKeys.has(moduleFileNameKey(record.file, caseInsensitiveModuleFiles))) {
             // The source is one of this workspace's units but no longer
             // produces this module. The file names are compared with the
-            // file system's semantics: on a case-insensitive Windows file
-            // system, a record's "Math.eifc" and a unit's current
-            // "math.eifc" are the same file.
+            // file system's semantics: on a case-insensitive file system, a
+            // record's "Math.eifc" and a unit's current "math.eifc" are the
+            // same file.
             orphaned = true;
         }
         if (orphaned) {
@@ -2388,6 +2430,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // actual output.
     // Collect the module names of the current interface units (used for the
     // orphan cleanup, as file-system-aware keys -- see moduleFileNameKey).
+    // The case sensitivity is that of the file system holding the target
+    // directory (see isCaseInsensitiveDirectory): macOS's default volumes
+    // are case-insensitive like Windows file systems.
+    const caseInsensitiveModuleFiles: boolean = await isCaseInsensitiveDirectory(targetDir);
     const currentModuleFileKeys: Set<string> = new Set<string>();
     const moduleFileNames: Map<string, string> = new Map<string, string>();
     // All the module interface file names each unit's declaration could
@@ -2413,7 +2459,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 moduleFileName = recordedBaseName;
             }
         }
-        currentModuleFileKeys.add(moduleFileNameKey(`${moduleFileName}.eifc`));
+        currentModuleFileKeys.add(moduleFileNameKey(`${moduleFileName}.eifc`, caseInsensitiveModuleFiles));
         moduleFileNames.set(interfaceFilePath, moduleFileName);
     }
 
@@ -2421,7 +2467,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // removed (outputs of another workspace sharing the directory are
     // preserved).
     const orphanCleanup: OrphanCleanupResult = await removeOrphanedModuleFiles(
-        targetDir, currentModuleFileKeys, new Set<string>(interfaceFilePaths), metadata, lock, log);
+        targetDir, currentModuleFileKeys, new Set<string>(interfaceFilePaths), metadata, lock, caseInsensitiveModuleFiles, log);
     result.removed = orphanCleanup.removed;
     if (orphanCleanup.lockLost) {
         log("module interface file generation aborted: the generation lock was taken over by another process");
@@ -2452,7 +2498,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // yet been compiled with the current configuration: after a successful
     // compilation, normal dependency-based freshness checks resume for that
     // unit.
-    const compilerRevision: string | undefined = await computeCompilerRevision(options.compilerPath);
+    const compilerRevision: string | undefined = await computeCompilerRevision(options.compilerPath, targetDir);
     let configChangedCount: number = 0;
     for (const interfaceFilePath of interfaceFilePaths) {
         const record: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
@@ -2575,13 +2621,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
             const moduleFile: string = `${moduleFileName}.eifc`;
             // The map is keyed with the file system's semantics (see
-            // moduleFileNameKey): on a case-insensitive Windows file system,
+            // moduleFileNameKey): on a case-insensitive file system,
             // "Math.eifc" and "math.eifc" are the same file although the
             // module names differ, so the later declaration is a duplicate
             // of the earlier one's output.
-            const firstUnit: string | undefined = firstUnitOfCertainModuleFile.get(moduleFileNameKey(moduleFile));
+            const firstUnit: string | undefined = firstUnitOfCertainModuleFile.get(moduleFileNameKey(moduleFile, caseInsensitiveModuleFiles));
             if (firstUnit === undefined) {
-                firstUnitOfCertainModuleFile.set(moduleFileNameKey(moduleFile), interfaceFilePath);
+                firstUnitOfCertainModuleFile.set(moduleFileNameKey(moduleFile, caseInsensitiveModuleFiles), interfaceFilePath);
             } else {
                 const duplicateError: string = duplicateModuleError(moduleFile, firstUnit);
                 result.failed.push({ file: interfaceFilePath, error: duplicateError });
@@ -2925,7 +2971,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         if (candidateFile !== expectedOutput && changedCandidateFiles.includes(candidateFile)) {
                             const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
                             moduleFileNames.set(interfaceFilePath, candidate);
-                            currentModuleFileKeys.add(moduleFileNameKey(`${candidate}.eifc`));
+                            currentModuleFileKeys.add(moduleFileNameKey(`${candidate}.eifc`, caseInsensitiveModuleFiles));
                             log(`module interface file for ${path.basename(interfaceFilePath)} resolves to branch candidate '${candidate}'`);
                             producedByThisInvocation = true;
                             // A branch switch (e.g. compiler arguments changed
@@ -2938,7 +2984,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                             // replaced by the user or another workspace) and
                             // no other source owns it.
                             if (previousRecord !== undefined && previousRecord.file !== `${candidate}.eifc`
-                                && !isOwnedByOtherUnit(previousRecord.file, interfaceFilePath, metadata, moduleFileNames)) {
+                                && !isOwnedByOtherUnit(previousRecord.file, interfaceFilePath, metadata, moduleFileNames, caseInsensitiveModuleFiles)) {
                                 const supersededFile: string = path.join(targetDir, previousRecord.file);
                                 const supersededIdentityMatches: boolean = previousRecord.outputIdentity === undefined
                                     || await outputIdentityMatches(supersededFile, previousRecord.outputIdentity);
@@ -2960,13 +3006,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // declarations, whose inactive-branch names differ from
                 // what the compiler produces). The comparison uses the file
                 // system's semantics (see moduleFileNameKey): on a
-                // case-insensitive Windows file system, "Math.eifc" and
-                // "math.eifc" collide although the module names differ.
+                // case-insensitive file system, "Math.eifc" and "math.eifc"
+                // collide although the module names differ.
                 const resolvedModuleFile: string = `${moduleFileNames.get(interfaceFilePath) ?? ""}.eifc`;
-                const resolvedModuleFileKey: string = moduleFileNameKey(resolvedModuleFile);
+                const resolvedModuleFileKey: string = moduleFileNameKey(resolvedModuleFile, caseInsensitiveModuleFiles);
                 let conflictingUnit: string | undefined;
                 for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
-                    if (otherUnit !== interfaceFilePath && moduleFileNameKey(otherModuleFile) === resolvedModuleFileKey) {
+                    if (otherUnit !== interfaceFilePath
+                        && moduleFileNameKey(otherModuleFile, caseInsensitiveModuleFiles) === resolvedModuleFileKey) {
                         conflictingUnit = otherUnit;
                         break;
                     }
@@ -3094,9 +3141,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // comparison uses the file system's semantics (see
                     // moduleFileNameKey): a case-insensitive collision is a
                     // collision, whatever the spellings.
-                    const changedFileKey: string = moduleFileNameKey(path.basename(changedFile));
+                    const changedFileKey: string = moduleFileNameKey(path.basename(changedFile), caseInsensitiveModuleFiles);
                     for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
-                        if (otherUnit !== interfaceFilePath && moduleFileNameKey(otherModuleFile) === changedFileKey) {
+                        if (otherUnit !== interfaceFilePath
+                            && moduleFileNameKey(otherModuleFile, caseInsensitiveModuleFiles) === changedFileKey) {
                             outputOverwritten.add(otherUnit);
                             overwroteOwnerOutput = true;
                         }
@@ -3375,15 +3423,17 @@ function duplicateModuleError(moduleFile: string, firstUnit: string): string {
  * (see moduleFileNameKey), so a case-insensitive collision counts.
  */
 function isOwnedByOtherUnit(moduleFile: string, interfaceFilePath: string,
-    metadata: ModuleGenerationMetadata | undefined, moduleFileNames: Map<string, string>): boolean {
-    const moduleFileKey: string = moduleFileNameKey(moduleFile);
+    metadata: ModuleGenerationMetadata | undefined, moduleFileNames: Map<string, string>,
+    caseInsensitiveModuleFiles: boolean): boolean {
+    const moduleFileKey: string = moduleFileNameKey(moduleFile, caseInsensitiveModuleFiles);
     for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
-        if (sourcePath !== interfaceFilePath && moduleFileNameKey(record.file) === moduleFileKey) {
+        if (sourcePath !== interfaceFilePath && moduleFileNameKey(record.file, caseInsensitiveModuleFiles) === moduleFileKey) {
             return true;
         }
     }
     for (const [sourcePath, predictedName] of moduleFileNames) {
-        if (sourcePath !== interfaceFilePath && moduleFileNameKey(`${predictedName}.eifc`) === moduleFileKey) {
+        if (sourcePath !== interfaceFilePath
+            && moduleFileNameKey(`${predictedName}.eifc`, caseInsensitiveModuleFiles) === moduleFileKey) {
             return true;
         }
     }
