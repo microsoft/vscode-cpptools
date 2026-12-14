@@ -598,6 +598,21 @@ function artifactPathKey(filePath: string): string {
 }
 
 /**
+ * The comparison key of a module interface file name (a ".eifc" base name)
+ * with the file system's semantics: lower-cased on Windows, whose file
+ * systems are case-insensitive, and unchanged on case-sensitive ones. Two
+ * units whose declarations differ only in case ("Math" and "math") map to
+ * the same key -- and thus write to the same file -- on Windows although
+ * their module names differ; on Linux and macOS they are distinct files.
+ * Every comparison of module interface file names (duplicate detection,
+ * output ownership, and orphan cleanup) uses these keys, so a
+ * case-insensitive collision cannot slip through as two distinct outputs.
+ */
+function moduleFileNameKey(fileName: string): string {
+    return process.platform === "win32" ? fileName.toLowerCase() : fileName;
+}
+
+/**
  * The canonical key of a path for comparing the generator's own outputs with
  * scanned dependencies: the real path -- symbolic links resolved, also
  * through the nearest existing directory of a file that does not exist (yet)
@@ -2209,7 +2224,7 @@ export async function waitForFilesReleased(files: readonly string[], timeoutMs: 
     return false;
 }
 
-async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNames: Set<string>, interfaceFilePaths: Set<string>,
+async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileKeys: Set<string>, interfaceFilePaths: Set<string>,
     metadata: ModuleGenerationMetadata | undefined, lock: GenerationLock, log: (message: string) => void): Promise<OrphanCleanupResult> {
     const removed: string[] = [];
     const inUse: OrphanCleanupResult["inUse"] = [];
@@ -2220,9 +2235,12 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileNam
         let orphaned: boolean = false;
         if (!fs.existsSync(sourcePath)) {
             orphaned = true;
-        } else if (interfaceFilePaths.has(sourcePath) && !currentModuleFileNames.has(record.file)) {
+        } else if (interfaceFilePaths.has(sourcePath) && !currentModuleFileKeys.has(moduleFileNameKey(record.file))) {
             // The source is one of this workspace's units but no longer
-            // produces this module.
+            // produces this module. The file names are compared with the
+            // file system's semantics: on a case-insensitive Windows file
+            // system, a record's "Math.eifc" and a unit's current
+            // "math.eifc" are the same file.
             orphaned = true;
         }
         if (orphaned) {
@@ -2368,7 +2386,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // first candidate. When the compiler then produces a different
     // candidate's file, the output adoption below adopts it as the unit's
     // actual output.
-    const currentModuleFileNames: Set<string> = new Set<string>();
+    // Collect the module names of the current interface units (used for the
+    // orphan cleanup, as file-system-aware keys -- see moduleFileNameKey).
+    const currentModuleFileKeys: Set<string> = new Set<string>();
     const moduleFileNames: Map<string, string> = new Map<string, string>();
     // All the module interface file names each unit's declaration could
     // produce (every candidate, in file-name spelling): the output
@@ -2393,7 +2413,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 moduleFileName = recordedBaseName;
             }
         }
-        currentModuleFileNames.add(`${moduleFileName}.eifc`);
+        currentModuleFileKeys.add(moduleFileNameKey(`${moduleFileName}.eifc`));
         moduleFileNames.set(interfaceFilePath, moduleFileName);
     }
 
@@ -2401,7 +2421,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // removed (outputs of another workspace sharing the directory are
     // preserved).
     const orphanCleanup: OrphanCleanupResult = await removeOrphanedModuleFiles(
-        targetDir, currentModuleFileNames, new Set<string>(interfaceFilePaths), metadata, lock, log);
+        targetDir, currentModuleFileKeys, new Set<string>(interfaceFilePaths), metadata, lock, log);
     result.removed = orphanCleanup.removed;
     if (orphanCleanup.lockLost) {
         log("module interface file generation aborted: the generation lock was taken over by another process");
@@ -2499,9 +2519,6 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // regenerated in the next pass, so the first declaration's interface --
     // not the duplicate's -- is the one left on disk.
     const outputOverwritten: Set<string> = new Set<string>();
-    // Record the start of the compilation loop: only files whose mtime is
-    // at or after this time are considered produced by this run.
-    const compilationStartTime: number = Date.now();
     // Each pass must compile at least one unit for another pass to run.
     const maxPasses: number = interfaceFilePaths.length + 1;
 
@@ -2557,9 +2574,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 continue;
             }
             const moduleFile: string = `${moduleFileName}.eifc`;
-            const firstUnit: string | undefined = firstUnitOfCertainModuleFile.get(moduleFile);
+            // The map is keyed with the file system's semantics (see
+            // moduleFileNameKey): on a case-insensitive Windows file system,
+            // "Math.eifc" and "math.eifc" are the same file although the
+            // module names differ, so the later declaration is a duplicate
+            // of the earlier one's output.
+            const firstUnit: string | undefined = firstUnitOfCertainModuleFile.get(moduleFileNameKey(moduleFile));
             if (firstUnit === undefined) {
-                firstUnitOfCertainModuleFile.set(moduleFile, interfaceFilePath);
+                firstUnitOfCertainModuleFile.set(moduleFileNameKey(moduleFile), interfaceFilePath);
             } else {
                 const duplicateError: string = duplicateModuleError(moduleFile, firstUnit);
                 result.failed.push({ file: interfaceFilePath, error: duplicateError });
@@ -2568,7 +2590,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // the failure itself is already recorded above.
                 lastError.set(interfaceFilePath, duplicateError);
                 pending.delete(interfaceFilePath);
-                log(`module interface file generation failed for ${interfaceFilePath}: duplicate module name '${moduleFileName}' (also declared by ${firstUnit})`);
+                log(`module interface file generation failed for ${interfaceFilePath}: ${duplicateError}`);
             }
         }
     }
@@ -2903,7 +2925,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         if (candidateFile !== expectedOutput && changedCandidateFiles.includes(candidateFile)) {
                             const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
                             moduleFileNames.set(interfaceFilePath, candidate);
-                            currentModuleFileNames.add(`${candidate}.eifc`);
+                            currentModuleFileKeys.add(moduleFileNameKey(`${candidate}.eifc`));
                             log(`module interface file for ${path.basename(interfaceFilePath)} resolves to branch candidate '${candidate}'`);
                             producedByThisInvocation = true;
                             // A branch switch (e.g. compiler arguments changed
@@ -2936,11 +2958,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // sources produce the same module interface file (the
                 // up-front detection cannot see this for ambiguous
                 // declarations, whose inactive-branch names differ from
-                // what the compiler produces).
+                // what the compiler produces). The comparison uses the file
+                // system's semantics (see moduleFileNameKey): on a
+                // case-insensitive Windows file system, "Math.eifc" and
+                // "math.eifc" collide although the module names differ.
                 const resolvedModuleFile: string = `${moduleFileNames.get(interfaceFilePath) ?? ""}.eifc`;
+                const resolvedModuleFileKey: string = moduleFileNameKey(resolvedModuleFile);
                 let conflictingUnit: string | undefined;
                 for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
-                    if (otherUnit !== interfaceFilePath && otherModuleFile === resolvedModuleFile) {
+                    if (otherUnit !== interfaceFilePath && moduleFileNameKey(otherModuleFile) === resolvedModuleFileKey) {
                         conflictingUnit = otherUnit;
                         break;
                     }
@@ -3064,9 +3090,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // (whose declaration is conditionally ambiguous, so the
                     // collision could not be detected up front). The partial
                     // output is removed like any other, and the owner
-                    // regenerates its output in the next pass.
+                    // regenerates its output in the next pass. The
+                    // comparison uses the file system's semantics (see
+                    // moduleFileNameKey): a case-insensitive collision is a
+                    // collision, whatever the spellings.
+                    const changedFileKey: string = moduleFileNameKey(path.basename(changedFile));
                     for (const [otherUnit, otherModuleFile] of resolvedModuleFileNames) {
-                        if (otherUnit !== interfaceFilePath && path.join(targetDir, otherModuleFile) === changedFile) {
+                        if (otherUnit !== interfaceFilePath && moduleFileNameKey(otherModuleFile) === changedFileKey) {
                             outputOverwritten.add(otherUnit);
                             overwroteOwnerOutput = true;
                         }
@@ -3158,49 +3188,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
         // re-check completed: not a failure.
     }
 
-    // Determine the module interface files this extension owns (with their
-    // owning sources and generation configuration), for the next run's
-    // orphan cleanup and per-unit staleness checks.
-    const ownedFiles: Record<string, string> = {};
-    // Files from this run's successful compilations: only files that were
-    // actually written by the compiler (mtime updated during this run) are
-    // claimed -- a compilation that exits successfully without producing the
-    // output does not claim a pre-existing user-supplied file.
-    for (const interfaceFilePath of everCompiled) {
-        const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
-        if (moduleFileName) {
-            const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
-            try {
-                const stat: fs.Stats = await fs.promises.stat(moduleFile);
-                if (stat.mtimeMs >= compilationStartTime) {
-                    ownedFiles[`${moduleFileName}.eifc`] = interfaceFilePath;
-                }
-            } catch {
-                // The file does not exist: the compilation did not produce
-                // it (the module file is not claimed).
-            }
-        }
-    }
-    // Files from the previous metadata that are still current: their owning
-    // source still exists, and the entry was not orphaned in this run (the
-    // source is not one of this workspace's units, or it still produces
-    // this module). This preserves the outputs of another workspace
-    // sharing the directory.
+    // The interface sources of this workspace, for the metadata-writing
+    // loop below. (The module interface files this extension owns are the
+    // records the loop writes -- keyed by SOURCE, not by file name, so a
+    // case-insensitive collision between two file-name spellings cannot
+    // produce two owners of the same file.)
     const interfaceFilePathSet: Set<string> = new Set<string>(interfaceFilePaths);
-    if (metadata) {
-        for (const [sourcePath, record] of Object.entries(metadata.units)) {
-            if (record.file in ownedFiles) {
-                continue;
-            }
-            const filePath: string = path.join(targetDir, record.file);
-            if (!fs.existsSync(filePath) || !fs.existsSync(sourcePath)) {
-                continue;
-            }
-            if (!interfaceFilePathSet.has(sourcePath) || currentModuleFileNames.has(record.file)) {
-                ownedFiles[record.file] = sourcePath;
-            }
-        }
-    }
     // Write the metadata for the next run's staleness, failure retry, and
     // orphan checks. A unit that compiled successfully (or was skipped as
     // up to date) gets a record with the CURRENT configuration and the
@@ -3362,13 +3355,15 @@ function pickUnusedCmdEnvVar(baseName: string, env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * The failure reported for a unit that declares a module name another unit
- * of the workspace also declares: the module interface files are named only
- * by module name, so importing code cannot distinguish the outputs. The
- * unit earlier in file order (the given one) is the one generated.
+ * The failure reported for a unit whose module interface file another unit
+ * of the workspace also produces -- the same module name, or a name that
+ * differs only in case on a case-insensitive file system (the files are
+ * named only by module name, so importing code cannot distinguish the
+ * outputs). The unit earlier in file order (the given one) is the one
+ * generated.
  */
 function duplicateModuleError(moduleFile: string, firstUnit: string): string {
-    return `duplicate module name '${moduleFile.substring(0, moduleFile.length - ".eifc".length)}' (also declared by ${firstUnit}); only the first declaration is generated`;
+    return `duplicate module interface file '${moduleFile}' (also declared by ${firstUnit}); only the first declaration is generated`;
 }
 
 /**
@@ -3376,17 +3371,19 @@ function duplicateModuleError(moduleFile: string, firstUnit: string): string {
  * given one: recorded in the last generation's metadata (including other
  * workspaces' records) or predicted as an output by another unit of this
  * run. A superseded output that another source still owns must not be
- * removed.
+ * removed. The file names are compared with the file system's semantics
+ * (see moduleFileNameKey), so a case-insensitive collision counts.
  */
 function isOwnedByOtherUnit(moduleFile: string, interfaceFilePath: string,
     metadata: ModuleGenerationMetadata | undefined, moduleFileNames: Map<string, string>): boolean {
+    const moduleFileKey: string = moduleFileNameKey(moduleFile);
     for (const [sourcePath, record] of Object.entries(metadata?.units ?? {})) {
-        if (sourcePath !== interfaceFilePath && record.file === moduleFile) {
+        if (sourcePath !== interfaceFilePath && moduleFileNameKey(record.file) === moduleFileKey) {
             return true;
         }
     }
     for (const [sourcePath, predictedName] of moduleFileNames) {
-        if (sourcePath !== interfaceFilePath && `${predictedName}.eifc` === moduleFile) {
+        if (sourcePath !== interfaceFilePath && moduleFileNameKey(`${predictedName}.eifc`) === moduleFileKey) {
             return true;
         }
     }

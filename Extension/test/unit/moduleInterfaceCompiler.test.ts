@@ -991,7 +991,63 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.generated[0], first);
         strictEqual(result.failed.length, 1);
         strictEqual(result.failed[0].file, second);
-        ok(result.failed[0].error.includes("duplicate module name 'dup'"));
+        ok(result.failed[0].error.includes("duplicate module interface file 'dup.eifc'"));
+    });
+
+    it('detects output collisions between case-variant module names on case-insensitive file systems', async () => {
+        const dir: string = makeTempDir();
+        // Two units whose declarations differ only in case: their module
+        // names are distinct, but their outputs collide on a
+        // case-INSENSITIVE file system ("Math.eifc" and "math.eifc" are the
+        // same file there) while being distinct files on a case-sensitive
+        // one. The declaration compiler writes the file named after the
+        // DECLARED module (like the EDG front end does), with the source's
+        // base name as content.
+        const upper: string = path.join(dir, "a_upper.cppm");
+        const lower: string = path.join(dir, "b_lower.cppm");
+        fs.writeFileSync(upper, "export module Math;\n");
+        fs.writeFileSync(lower, "export module math;\n");
+        const compiler: string = writeDeclarationCompiler(dir);
+
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            [upper, lower], dir, () => {});
+        if (process.platform === "win32") {
+            // The second declaration is a duplicate of the first one's
+            // output: only the first unit is generated, and the collision
+            // is reported (before the fix, both units compiled and each
+            // silently overwrote the other's output).
+            deepStrictEqual(result.generated, [upper]);
+            strictEqual(result.failed.length, 1);
+            strictEqual(result.failed[0].file, lower);
+            ok(result.failed[0].error.includes("duplicate module interface file"));
+            // The first declaration's output is the one on disk, and only
+            // it is recorded in the metadata.
+            strictEqual(fs.readFileSync(path.join(dir, "Math.eifc"), "utf8"), "a_upper.cppm");
+            const metadata: { units: Record<string, { file: string }> } =
+                JSON.parse(fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8"));
+            strictEqual(metadata.units[upper]?.file, "Math.eifc");
+            strictEqual(metadata.units[lower], undefined);
+            // A later run reports the same collision again -- this time
+            // before anything is compiled: the first unit is up to date
+            // (its output is the one on disk), and the duplicate neither
+            // compiles nor overwrites it, so nothing is regenerated.
+            const secondRun: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+                [upper, lower], dir, () => {});
+            deepStrictEqual(secondRun.generated, []);
+            deepStrictEqual(secondRun.skipped, [upper]);
+            strictEqual(secondRun.failed.length, 1);
+            strictEqual(secondRun.failed[0].file, lower);
+            strictEqual(fs.readFileSync(path.join(dir, "Math.eifc"), "utf8"), "a_upper.cppm");
+        } else {
+            // Case-sensitive file system: the two names are distinct files,
+            // and both units are generated.
+            deepStrictEqual(result.generated, [upper, lower]);
+            strictEqual(result.failed.length, 0);
+            strictEqual(fs.readFileSync(path.join(dir, "Math.eifc"), "utf8"), "a_upper.cppm");
+            strictEqual(fs.readFileSync(path.join(dir, "math.eifc"), "utf8"), "b_lower.cppm");
+        }
     });
 
     it('skips a unit with a stable set of unresolved includes on later runs', async () => {
@@ -1774,7 +1830,7 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.generated[0], certain);
         strictEqual(result.failed.length, 1);
         strictEqual(result.failed[0].file, ambiguous);
-        ok(result.failed[0].error.includes("duplicate module name 'dup' (also declared by " + certain));
+        ok(result.failed[0].error.includes("duplicate module interface file 'dup.eifc' (also declared by " + certain));
         // The duplicate compiled AFTER the first declaration and overwrote
         // its module interface file: the first declaration's output is
         // regenerated, so it is the one left on disk.
@@ -1799,7 +1855,7 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.generated[0], ambiguous);
         strictEqual(result.failed.length, 1);
         strictEqual(result.failed[0].file, certain);
-        ok(result.failed[0].error.includes("duplicate module name 'dup'"));
+        ok(result.failed[0].error.includes("duplicate module interface file 'dup.eifc'"));
         strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "a.cppm");
     });
 
@@ -1825,7 +1881,7 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(result.generated[0], certain, `run ${run}: generated unit`);
             strictEqual(result.failed.length, 1, `run ${run}: failed`);
             strictEqual(result.failed[0].file, ambiguous, `run ${run}: failed unit`);
-            ok(result.failed[0].error.includes("duplicate module name 'dup'"), `run ${run}: error`);
+            ok(result.failed[0].error.includes("duplicate module interface file 'dup.eifc'"), `run ${run}: error`);
             strictEqual(fs.readFileSync(path.join(dir, "dup.eifc"), "utf8"), "b.cppm", `run ${run}: output on disk`);
         }
     });
