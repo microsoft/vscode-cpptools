@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
 import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
@@ -960,16 +960,57 @@ export class DefaultClient implements Client {
     /** How often the files that no watcher reports, and the outputs held by another process, are polled. */
     private static readonly moduleFilePolledInputsIntervalMs: number = 5000;
     /**
-     * The module interface units under a watcher-excluded path seen so far
-     * (see updateModuleFileDependencyWatchers): their paths stay polled even
-     * once a unit is deleted and no longer discovered, so that restoring it
-     * is noticed. A path leaves the set when it is no longer excluded.
+     * The module interface units discovered by this workspace's file search
+     * that the recursive workspace watcher does not report (see
+     * updateModuleFileDependencyWatchers): units under a watcher-excluded
+     * path, and units reached through an in-workspace directory symbolic
+     * link, which the workspace watcher does not follow. Their paths stay
+     * watched -- and polled while they are missing or excluded -- even once
+     * a unit is deleted and no longer discovered, so that restoring it is
+     * noticed. A path leaves the set when the unit exists and is covered by
+     * the workspace watcher again.
      *
      * Static, so that it spans client instances: a recreated client's
      * discovery sees the file system only, and a deleted unit is not part
      * of it.
      */
-    private static readonly moduleFileExcludedInterfaceUnits: Set<string> = new Set<string>();
+    private static readonly moduleFileUncoveredInterfaceUnits: Set<string> = new Set<string>();
+    /**
+     * Whether a module interface file generation is in flight -- a run is
+     * in progress on the generation chain. Static: the chain spans client
+     * instances.
+     */
+    private static moduleFileGenerationRunning: boolean = false;
+    /**
+     * The module interface files in the output directory (as event keys,
+     * see moduleOutputEventKey) that events were reported about while a
+     * generation was in flight. They are decided once the run is over: an
+     * event about a file the run wrote or removed was the generator's own
+     * (possibly transient) write, anything else was somebody else's change,
+     * which must still schedule a regeneration.
+     */
+    private static moduleFileQueuedOutputEvents: string[] = [];
+    /**
+     * The module interface files in the output directory the last generation
+     * wrote or removed in place without recording them as its outputs --
+     * partial outputs of failed compilations, candidates of conditionally
+     * ambiguous declarations (see ModuleFileGenerationResult.touchedOutputs).
+     * The file system can report such a write a second time a few seconds
+     * later (Windows, when a file's timestamps settle): those events are
+     * still the generator's own and must not schedule a run. The set is
+     * dropped after a grace period, so that a later replacement of one of
+     * the files by the user is reported.
+     */
+    private static moduleFileTransientOutputs: Set<string> = new Set<string>();
+    /** Clears moduleFileTransientOutputs when its grace period is over. */
+    private static moduleFileTransientOutputsTimer: NodeJS.Timeout | undefined;
+    /**
+     * How long the transient writes of the last generation are still taken
+     * for its own: longer than the few seconds after which Windows can
+     * report a file change a second time, when the file's timestamps settle
+     * in the directory index.
+     */
+    private static readonly moduleFileTransientOutputsGraceMs: number = 30000;
     /**
      * How long no generation may find a module interface file in use before
      * the language server is stopped for the regeneration.
@@ -3254,12 +3295,20 @@ export class DefaultClient implements Client {
             DefaultClient.moduleFileStoppedGenerationPolledStamps = undefined;
         }
         const out: Logger = getOutputChannelLogger();
+        // A generation is in flight from here until the run is over: an
+        // event about a module interface file in the output directory
+        // arriving in the meantime is taken for the generator's own write
+        // until the run's list of touched files proves otherwise (see
+        // isModuleFileOwnWrite).
+        DefaultClient.moduleFileGenerationRunning = true;
+        let touchedOutputs: string[] | undefined;
         try {
             const interfaceFiles: string[] = await findModuleInterfaceFiles(this.rootRealPath);
-            // Recognize the files this run is about to write -- the outputs
-            // of a module added or renamed since the last generation -- from
-            // their very first event: the events of the run's own writes can
-            // arrive before the run has completed and refreshed the set.
+            // Recognize the files this run is about to write -- the recorded
+            // outputs, and those of a module added or renamed since the last
+            // generation -- from their very first event: the events of the
+            // run's own writes can arrive before the run has completed and
+            // refreshed the set.
             await this.refreshModuleFileGeneratorArtifacts(generationSettings, interfaceFiles);
             // BEFORE anything is compiled, bring the dependency watchers and
             // the poll in line with the units' current dependencies, and
@@ -3302,6 +3351,7 @@ export class DefaultClient implements Client {
                     deferExistingOutputs: !languageServerStopped && process.platform !== "win32"
                 },
                 interfaceFiles, generationSettings.targetDir, (message: string) => out.appendLine(message));
+            touchedOutputs = result.touchedOutputs ?? [];
             if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
                 // The IntelliSense engine keeps a module interface file it
                 // has read memory-mapped for the lifetime of its process, so
@@ -3328,7 +3378,93 @@ export class DefaultClient implements Client {
             out.appendLine(`module interface file generation failed: ${error instanceof Error ? error.message : String(error)}`);
             // No output was examined (see ModuleFileGenerationResult.outputsInUse).
             return { generated: [], skipped: [], failed: [], removed: [] };
+        } finally {
+            this.finishModuleFileGeneration(touchedOutputs);
         }
+    }
+
+    /**
+     * A generation run is over (see generateModuleInterfaceFiles): decide
+     * the events about module interface files in the output directory that
+     * arrived while it was in flight. Those about files the run wrote or
+     * removed were the generator's own writes and are dropped; every other
+     * one was somebody else's change and schedules a regeneration after
+     * all. The files the run touched without recording them as its outputs
+     * are remembered for a grace period, during which the file system can
+     * still report their writes a second time (see
+     * moduleFileTransientOutputs).
+     */
+    private finishModuleFileGeneration(touchedOutputs: string[] | undefined): void {
+        DefaultClient.moduleFileGenerationRunning = false;
+        const touched: Set<string> = new Set<string>();
+        for (const touchedOutput of touchedOutputs ?? []) {
+            touched.add(moduleOutputEventKey(touchedOutput));
+        }
+        const queued: string[] = DefaultClient.moduleFileQueuedOutputEvents;
+        DefaultClient.moduleFileQueuedOutputEvents = [];
+        for (const key of queued) {
+            if (!touched.has(key)) {
+                this.scheduleModuleFileRegeneration();
+            }
+        }
+        if (touched.size === 0) {
+            return;
+        }
+        DefaultClient.moduleFileTransientOutputs = touched;
+        if (DefaultClient.moduleFileTransientOutputsTimer !== undefined) {
+            clearTimeout(DefaultClient.moduleFileTransientOutputsTimer);
+        }
+        DefaultClient.moduleFileTransientOutputsTimer = setTimeout(() => {
+            DefaultClient.moduleFileTransientOutputsTimer = undefined;
+            DefaultClient.moduleFileTransientOutputs = new Set<string>();
+        }, DefaultClient.moduleFileTransientOutputsGraceMs);
+    }
+
+    /**
+     * Whether a change to the given file is the generator's own write, which
+     * must not schedule another run (see updateModuleFileDependencyWatchers).
+     *
+     * A RECURSIVE watcher of a searched directory may cover the output
+     * directory: every generator artifact is filtered there (see
+     * isGeneratorArtifact). A PER-FILE watcher is filtered for module
+     * interface files in the output directory only -- its other subjects are
+     * never the generator's. Such a file is the generator's own when it is
+     * one of its recorded outputs, or one of the transient writes the last
+     * run is still being reported about -- or when the event arrives while a
+     * generation is in flight: the event is queued then and decided when the
+     * run is over, since an unrecorded file may be the compiler's partial
+     * output, a candidate of a conditionally ambiguous declaration being
+     * adopted, or a user-supplied file that the run did not touch at all.
+     */
+    private isModuleFileOwnWrite(filePath: string, directoryWatcher: boolean): boolean {
+        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
+        if (!generationSettings) {
+            return false;
+        }
+        if (directoryWatcher) {
+            if (this.isModuleFileGeneratorArtifact(filePath)) {
+                return true;
+            }
+        } else if (/\.eifc$/i.test(filePath) && this.isModuleFileGeneratorArtifact(filePath)) {
+            return true;
+        }
+        // Only module interface files directly in the output directory can
+        // be the generator's transient writes.
+        if (!/\.eifc$/i.test(filePath)
+            || path.dirname(realPathOf(filePath)) !== realPathOf(generationSettings.targetDir)) {
+            return false;
+        }
+        const key: string = moduleOutputEventKey(filePath);
+        if (DefaultClient.moduleFileTransientOutputs.has(key)) {
+            return true;
+        }
+        if (DefaultClient.moduleFileGenerationRunning) {
+            if (!DefaultClient.moduleFileQueuedOutputEvents.includes(key)) {
+                DefaultClient.moduleFileQueuedOutputEvents.push(key);
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -3621,8 +3757,6 @@ export class DefaultClient implements Client {
             const watcherExcluded: boolean = this.isWatcherExcluded(interfaceFile);
             if (watcherExcluded) {
                 polledInputs.add(interfaceFile);
-                // Remembered beyond this generation: see below.
-                DefaultClient.moduleFileExcludedInterfaceUnits.add(interfaceFile);
             }
             // The same coverage check as for header dependencies: a unit
             // that the recursive workspace watcher does not report -- under
@@ -3630,31 +3764,44 @@ export class DefaultClient implements Client {
             // search through an in-workspace directory symbolic link, which
             // the workspace watcher does not follow -- gets a per-file
             // watcher at its real path, so editing it schedules a
-            // regeneration.
+            // regeneration. Remembered beyond this generation: see below.
             if (!this.isModuleDependencyCoveredByWorkspaceWatcher(interfaceFile, watcherExcluded)) {
                 wanted.add(realPathOf(interfaceFile));
+                DefaultClient.moduleFileUncoveredInterfaceUnits.add(interfaceFile);
             }
         }
-        // A module interface unit under a watcher-excluded path that was
-        // DELETED is not discovered by the next generation, and so would be
-        // dropped from the poll -- and since no watcher reports its path,
-        // restoring it would never be noticed (its module interface file
-        // would stay missing until an unrelated edit). The excluded unit
-        // paths seen so far are therefore retained, missing ones included,
-        // for as long as they are excluded.
-        for (const retainedUnit of DefaultClient.moduleFileExcludedInterfaceUnits) {
-            if (!this.isPathInWorkspace(retainedUnit)) {
+        // A module interface unit that the recursive workspace watcher does
+        // not report and that was DELETED is not discovered by the next
+        // generation, and so would drop out of the wanted set -- its
+        // per-file watcher with it -- and since nothing else reports its
+        // path, restoring it would never be noticed (its module interface
+        // file would stay missing until an unrelated edit). The paths of the
+        // uncovered units seen so far are therefore retained, missing ones
+        // included. Which workspace retains a unit is decided by the path
+        // the file search reported -- lexically inside the workspace folder
+        // -- independently of where its real path lies: a unit behind an
+        // in-workspace link to a directory OUTSIDE the workspace belongs to
+        // this workspace just the same.
+        for (const retainedUnit of DefaultClient.moduleFileUncoveredInterfaceUnits) {
+            if (!this.isDiscoveredInWorkspace(retainedUnit)) {
                 // A unit of another workspace folder: its client retains it.
                 continue;
             }
-            if (!this.isWatcherExcluded(retainedUnit)) {
-                // No longer excluded: the workspace module file watcher
-                // reports the path again.
-                DefaultClient.moduleFileExcludedInterfaceUnits.delete(retainedUnit);
+            if (fs.existsSync(retainedUnit)
+                && this.isModuleDependencyCoveredByWorkspaceWatcher(retainedUnit, this.isWatcherExcluded(retainedUnit))) {
+                // The unit exists and the workspace watcher reports it
+                // again (the exclusion pattern is gone): nothing to retain.
+                DefaultClient.moduleFileUncoveredInterfaceUnits.delete(retainedUnit);
                 continue;
             }
-            wanted.add(retainedUnit);
-            polledInputs.add(retainedUnit);
+            // Keep the unit's per-file watcher, at its real path. While the
+            // unit is missing -- or under a watcher-excluded path, where a
+            // per-file watcher is not reported on every VS Code version --
+            // it is polled for its (re)creation as well.
+            wanted.add(realPathOf(retainedUnit));
+            if (this.isWatcherExcluded(retainedUnit) || !fs.existsSync(retainedUnit)) {
+                polledInputs.add(retainedUnit);
+            }
         }
         const stampsBeforeCompilation: Map<string, FileStamp | undefined> = this.updateModuleFilePolledInputs(polledInputs);
         if (dependencyScanFailed) {
@@ -3732,22 +3879,23 @@ export class DefaultClient implements Client {
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */);
             const scheduleRegeneration: (uri?: vscode.Uri) => void = (uri?: vscode.Uri): void => {
-                if (isDirectory && uri !== undefined
-                    && this.isModuleFileGeneratorArtifact(uri.fsPath)) {
+                if (uri !== undefined && this.isModuleFileOwnWrite(uri.fsPath, isDirectory)) {
                     // The recursive watcher of a searched directory may
                     // cover the generation's own output directory (e.g. the
                     // directory of the interface sources, with an
                     // in-workspace output directory): the generation's own
                     // writes -- its module interface files, the compiler
-                    // by-products, the metadata, the lock directories --
-                    // must not schedule another run (units with unknowable
-                    // dependencies recompile on every run, so this would be
-                    // an endless compile/refresh loop). Every OTHER file
-                    // under the output directory (e.g. a compilation input
-                    // such as a macro-included header living there) still
-                    // schedules one. The decision uses the client's CURRENT
-                    // artifact set (moduleFileGeneratorArtifacts), not a
-                    // snapshot taken when this watcher was created.
+                    // by-products, the metadata, the lock and staging
+                    // directories -- must not schedule another run (units
+                    // with unknowable dependencies recompile on every run,
+                    // so this would be an endless compile/refresh loop).
+                    // Every OTHER file under the output directory (e.g. a
+                    // compilation input such as a macro-included header
+                    // living there) still schedules one, and so does the
+                    // replacement of a user-supplied module interface file
+                    // an importer depends on. The decision uses the client's
+                    // CURRENT artifact set (moduleFileGeneratorArtifacts),
+                    // not a snapshot taken when this watcher was created.
                     return;
                 }
                 this.scheduleModuleFileRegeneration();
@@ -3840,7 +3988,12 @@ export class DefaultClient implements Client {
      * against the path an event is reported with -- the workspace folder's
      * spelling of the path, which differs from the real path this client
      * discovers its files through when the folder is a symbolic link -- and,
-     * for a symbolic link itself, against the real path.
+     * for a symbolic link itself, against the real path. A file that does
+     * not exist (any more) is resolved through its nearest existing
+     * directory (see realPathOf): a header behind "linked" -- an in-workspace
+     * link to a directory outside the workspace named "excluded", say --
+     * keeps its exclusion while it is missing, so it stays polled and its
+     * restoration is noticed.
      */
     private isWatcherExcluded(filePath: string): boolean {
         const spellings: string[] = [filePath];
@@ -3852,11 +4005,7 @@ export class DefaultClient implements Client {
                 spellings.push(path.join(rootFolderPath, relativePath));
             }
         }
-        try {
-            spellings.push(fs.realpathSync(filePath));
-        } catch {
-            // The file does not exist (yet): its real path is not known.
-        }
+        spellings.push(realPathOf(filePath));
         return spellings.some((spelling: string): boolean => this.moduleFileWatcherExclusions.excludes(spelling));
     }
 
@@ -3992,6 +4141,25 @@ export class DefaultClient implements Client {
             return false;
         }
         const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(realPathOf(filePath)));
+        return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
+    }
+
+    /**
+     * Whether the given path lies inside this client's workspace folder as
+     * the file search reports it -- LEXICALLY, symbolic links not resolved.
+     * This decides which workspace a discovered file belongs to (whose
+     * client retains a deleted unit, see updateModuleFileDependencyWatchers),
+     * independently of whether the workspace watcher covers it (see
+     * isPathInWorkspace): a unit behind an in-workspace directory link to a
+     * directory outside the workspace is this workspace's unit, although
+     * its real path lies elsewhere.
+     */
+    private isDiscoveredInWorkspace(filePath: string): boolean {
+        const rootRealPath: string | undefined = this.rootRealPath;
+        if (!rootRealPath) {
+            return false;
+        }
+        const relativePath: string = path.relative(path.resolve(rootRealPath), path.resolve(filePath));
         return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
     }
 

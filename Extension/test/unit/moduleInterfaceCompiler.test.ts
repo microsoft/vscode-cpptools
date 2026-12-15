@@ -682,6 +682,47 @@ describe('module file regeneration check', () => {
             "an identifier that merely starts with the directive name is not a directive");
     });
 
+    it('applies line splicing before scanning dependencies', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "app.cppm");
+        // An import and an include directive continued with a
+        // backslash-newline, which the front end splices into one logical
+        // line (translation phase 2) before it scans for directives; and a
+        // line comment that continues onto the next line the same way, so
+        // the include on that line is commented out.
+        fs.writeFileSync(source, [
+            "export module app;",
+            "im\\",
+            "port dep;",
+            "#inc\\",
+            "lude \"api.h\"",
+            "// a comment \\",
+            "#include \"phantom.h\"",
+            "#include \"plain.h\""
+        ].join("\n") + "\n");
+        fs.writeFileSync(path.join(dir, "dep.eifc"), "dep-v1");
+        fs.writeFileSync(path.join(dir, "api.h"), "#define API 1\n");
+        fs.writeFileSync(path.join(dir, "phantom.h"), "#define PHANTOM 1\n");
+        fs.writeFileSync(path.join(dir, "plain.h"), "#define PLAIN 1\n");
+        // The declaration of a module can be spliced as well.
+        strictEqual(parseModuleName("export \\\nmodule spliced;"), "spliced");
+        strictEqual(parseModuleFileName("export module \\\n  spliced : parts ;"), "spliced-parts");
+        const moduleFile: string = path.join(dir, "app.eifc");
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), false);
+        const tracked: string[] = (await collectTrackedDependencies([source], dir)).dependencies;
+        strictEqual(tracked.includes(path.join(dir, "dep.eifc")), true, "the spliced import is a dependency");
+        strictEqual(tracked.includes(path.join(dir, "api.h")), true, "the spliced include is a dependency");
+        strictEqual(tracked.includes(path.join(dir, "plain.h")), true);
+        strictEqual(tracked.includes(path.join(dir, "phantom.h")), false, "the include in the continued comment is not a dependency");
+        // A change to the spliced import's module interface file makes the
+        // unit stale.
+        await new Promise(r => setTimeout(r, 10));
+        fs.writeFileSync(path.join(dir, "dep.eifc"), "dep-v2");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+    });
+
     it('flags unknown dependencies for the include-directory watchers', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -775,6 +816,62 @@ describe('module file generation configuration invalidation', () => {
             fs.chmodSync(wrapperPath, "755");
         }
         return wrapperPath;
+    }
+
+    /**
+     * A fake front end that writes the module interface file where it is
+     * asked to ("--create_module_interface <file>", see the staging in
+     * generateModuleFiles) and answers a "--preprocess" pass with the given
+     * preprocessed text, like the EDG front end does. Without the output
+     * request it writes "<module>.eifc" into the working directory. The
+     * module is the last "export module" declaration of the source. The
+     * file's content records the module, the working directory, and whether
+     * a file named relatively ("relative_probe.inc") exists in it, so tests
+     * can tell that relative paths still resolve against the output
+     * directory. `partialMs`: the file holds "PARTIAL" for that long before
+     * the completed content is written. `fail`: exit with code 1 (leaving a
+     * partial file). `logArgs`: a file the arguments of every invocation are
+     * appended to. `inPlace`: ignore the output request and always write
+     * into the working directory, like a wrapper that does not know it.
+     */
+    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean }): string {
+        const scriptPath: string = path.join(dir, "stagedCompiler.js");
+        fs.writeFileSync(scriptPath, [
+            "const fs = require('fs');",
+            "const p = require('path');",
+            "const args = process.argv.slice(2);",
+            `const behavior = ${JSON.stringify(behavior ?? {})};`,
+            "if (behavior.logArgs) { fs.appendFileSync(behavior.logArgs, JSON.stringify(args) + '\\n'); }",
+            "if (args.includes('--preprocess') && behavior.preprocess !== undefined) {",
+            "  process.stdout.write(behavior.preprocess);",
+            "  process.exit(0);",
+            "}",
+            "const source = args[args.length - 1];",
+            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([\\w:]+)\\s*;/g), m => m[1].replace(':', '-'));",
+            "const outputIndex = behavior.inPlace ? -1 : args.indexOf('--create_module_interface');",
+            "const output = outputIndex === -1 ? p.join(process.cwd(), names[names.length - 1] + '.eifc') : args[outputIndex + 1];",
+            "const complete = names[names.length - 1] + ' built in ' + process.cwd() + ' relative:' + fs.existsSync('relative_probe.inc');",
+            "fs.writeFileSync(output, behavior.partialMs ? 'PARTIAL' : complete);",
+            "if (behavior.partialMs) {",
+            "  const end = Date.now() + behavior.partialMs;",
+            "  while (Date.now() < end) {}",
+            "  if (!behavior.fail) { fs.writeFileSync(output, complete); }",
+            "}",
+            "process.exit(behavior.fail ? 1 : 0);"
+        ].join("\n"));
+        const wrapperPath: string = path.join(dir, process.platform === "win32" ? "stagedCompiler.cmd" : "stagedCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(wrapperPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+        } else {
+            fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+            fs.chmodSync(wrapperPath, "755");
+        }
+        return wrapperPath;
+    }
+
+    /** The staging directories left in the given output directory. */
+    function stagingDirectories(dir: string): string[] {
+        return fs.readdirSync(dir).filter((name: string): boolean => name.startsWith(".cpptools-module-generation.staging."));
     }
 
     it('forces regeneration when the configuration changes and resets after compilation', async () => {
@@ -1157,6 +1254,138 @@ describe('module file generation configuration invalidation', () => {
         }
     });
 
+    it('publishes a staged module interface file atomically, with the output directory as the working directory', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // A file only a compiler running in the output directory can see
+        // through a relative path.
+        fs.writeFileSync(path.join(dir, "relative_probe.inc"), "// probe\n");
+        // The front end writes its output where it is asked to and takes a
+        // moment to complete it.
+        const compiler: string = writeStagedCompiler(dir, { partialMs: 1500 });
+        // Observe the output file from the first moment it exists: it must
+        // never hold the partial content in the output directory.
+        let firstSeenContent: string | undefined;
+        let firstSeenAfterMs: number = -1;
+        const startedAt: number = Date.now();
+        const observing: Promise<void> = (async (): Promise<void> => {
+            while (firstSeenContent === undefined && Date.now() - startedAt < 10000) {
+                if (fs.existsSync(moduleFile)) {
+                    firstSeenContent = fs.readFileSync(moduleFile, "utf8");
+                    firstSeenAfterMs = Date.now() - startedAt;
+                    return;
+                }
+                await new Promise(r => setTimeout(r, 5));
+            }
+        })();
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        await observing;
+        strictEqual(result.failed.length, 0, `the compiler failed: ${result.failed.map(failure => failure.error).join("; ")}`);
+        deepStrictEqual(result.generated, [source]);
+        ok(firstSeenContent !== undefined, "expected the module interface file to appear");
+        ok(!firstSeenContent.startsWith("PARTIAL"), `the output directory held a partially written module interface file: ${firstSeenContent}`);
+        strictEqual(firstSeenContent, fs.readFileSync(moduleFile, "utf8"));
+        // The complete file, written by a compiler that ran in the output
+        // directory: its relative paths still resolve there.
+        strictEqual(firstSeenContent, `math built in ${dir} relative:true`);
+        ok(firstSeenAfterMs >= 1000, `the file was published before the compiler completed it (${firstSeenAfterMs} ms)`);
+        // The run reports its own write, and leaves no staging directory.
+        deepStrictEqual(result.touchedOutputs, [moduleFile]);
+        deepStrictEqual(stagingDirectories(dir), []);
+        strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+    });
+
+    it('keeps the previous output when a staged compilation fails', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const argsLog: string = path.join(dir, "compilerArgs.log");
+        fs.writeFileSync(source, "export module math;\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { logArgs: argsLog }), extraArgs: [], cppStandard: undefined };
+        deepStrictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated, [source]);
+        const previousContent: string = fs.readFileSync(moduleFile, "utf8");
+        strictEqual(previousContent.startsWith("math built in"), true);
+
+        // The source changes, and the compiler now fails after writing a
+        // partial file: nothing of it reaches the output directory, and the
+        // previous output stays as it was.
+        await new Promise(r => setTimeout(r, 20));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        const failing: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { partialMs: 100, fail: true }), extraArgs: [], cppStandard: undefined };
+        const failed: ModuleFileGenerationResult = await generateModuleFiles(failing, [source], dir, () => {});
+        strictEqual(failed.failed.length, 1);
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), previousContent);
+        deepStrictEqual(failed.touchedOutputs, []);
+        deepStrictEqual(stagingDirectories(dir), []);
+    });
+
+    it('resolves a conditionally ambiguous declaration through the preprocess-only pass', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "cond.cppm");
+        // Which module the compiler builds depends on its preprocessing.
+        fs.writeFileSync(source, "#ifdef USE_FIRST\nexport module first;\n#else\nexport module second;\n#endif\n");
+        const argsLog: string = path.join(dir, "compilerArgs.log");
+        // The front end's preprocess-only pass names the module its
+        // preprocessing selects: the second candidate, not the first.
+        const compiler: string = writeStagedCompiler(dir, { preprocess: "# 1 \"cond.cppm\"\nexport module second ;\n", logArgs: argsLog });
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        deepStrictEqual(result.generated, [source]);
+        // Published under the name of the module actually built.
+        strictEqual(fs.existsSync(path.join(dir, "second.eifc")), true);
+        strictEqual(fs.existsSync(path.join(dir, "first.eifc")), false);
+        deepStrictEqual(result.touchedOutputs, [path.join(dir, "second.eifc")]);
+        const metadata: { units: Record<string, { file: string }> } =
+            JSON.parse(fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8"));
+        strictEqual(metadata.units[source]?.file, "second.eifc");
+        // Two invocations: the preprocess-only pass, then the compilation
+        // asked to write into the staging directory under that name.
+        const invocations: string[][] = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter((line: string): boolean => line !== "")
+            .map((line: string): string[] => JSON.parse(line) as string[]);
+        strictEqual(invocations.length, 2);
+        ok(invocations[0].includes("--preprocess"), "expected the preprocess-only pass first");
+        strictEqual(invocations[0][invocations[0].length - 1], source);
+        strictEqual(invocations[1].includes("--preprocess"), false);
+        const outputIndex: number = invocations[1].indexOf("--create_module_interface");
+        ok(outputIndex > 0, "expected the compilation to be asked for a staged output");
+        strictEqual(path.basename(invocations[1][outputIndex + 1]), "second.eifc");
+        strictEqual(invocations[1][invocations[1].length - 1], source);
+        deepStrictEqual(stagingDirectories(dir), []);
+    });
+
+    it('falls back to the output directory when the compiler ignores the staged output request', async () => {
+        const dir: string = makeTempDir();
+        const first: string = path.join(dir, "first.cppm");
+        const second: string = path.join(dir, "second.cppm");
+        fs.writeFileSync(first, "export module first;\n");
+        fs.writeFileSync(second, "export module second;\n");
+        // This compiler always writes into its working directory, whatever
+        // it is asked for.
+        const argsLog: string = path.join(dir, "compilerArgs.log");
+        const compiler: string = writeStagedCompiler(dir, { logArgs: argsLog, inPlace: true });
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [first, second], dir, () => {});
+        deepStrictEqual(result.failed.length, 0);
+        deepStrictEqual(result.generated.length, 2);
+        strictEqual(fs.existsSync(path.join(dir, "first.eifc")), true);
+        strictEqual(fs.existsSync(path.join(dir, "second.eifc")), true);
+        // The in-place writes are reported as touched, like published ones.
+        deepStrictEqual(result.touchedOutputs?.length, 2);
+        deepStrictEqual(stagingDirectories(dir), []);
+        // After the first compilation revealed that the compiler ignores the
+        // request, the remaining units are compiled in place: the front end
+        // names its output itself again.
+        const invocations: string[][] = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter((line: string): boolean => line !== "")
+            .map((line: string): string[] => JSON.parse(line) as string[]);
+        strictEqual(invocations.length, 2);
+        ok(invocations[0].includes("--create_module_interface"), "the first compilation asks for a staged output");
+        strictEqual(invocations[1].includes("--create_module_interface"), false);
+        ok(invocations[1].includes("--module_interface"), "the second compilation is in place");
+    });
+
     it('skips a unit with a stable set of unresolved includes on later runs', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -1335,22 +1564,37 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(fs.existsSync(path.join(dir, "actual.eifc")), false);
     });
 
-    it('excludes every candidate output from the dependency watches', async () => {
+    it('excludes only the confirmed outputs from the dependency watches', async () => {
         const dir: string = makeTempDir();
         const producer: string = path.join(dir, "producer.cppm");
         const importer: string = path.join(dir, "importer.cppm");
+        const unusedImporter: string = path.join(dir, "unused_importer.cppm");
         // The producer's declaration is conditionally ambiguous and its
         // adopted output is "actual.eifc" (not the first candidate): an
         // importer of "actual" must not watch the generator's own output.
         fs.writeFileSync(producer, "#ifdef USE_ALTERNATE\nexport module alternate;\n#else\nexport module actual;\n#endif\n");
         fs.writeFileSync(importer, "export module importer;\nimport actual;\n");
-        const compiler: string = writeFakeCompiler(dir, "actual");
-        await generateModuleFiles(
+        // The compiler emits only "actual.eifc". A file named after the
+        // OTHER candidate is not its output: when it exists in the output
+        // directory, it is a user-supplied module interface file, and a
+        // unit importing it must watch it.
+        fs.writeFileSync(path.join(dir, "alternate.eifc"), "user-supplied");
+        fs.writeFileSync(unusedImporter, "export module unused_importer;\nimport alternate;\n");
+        // The declaration compiler writes the file of each unit's declared
+        // module: "actual.eifc" for the producer (its last declaration).
+        const compiler: string = writeDeclarationCompiler(dir);
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
             { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
-            [producer], dir, () => {});
-        const tracked = await collectTrackedDependencies([producer, importer], dir);
-        strictEqual(tracked.dependencies.includes(path.join(dir, "actual.eifc")), false);
-        strictEqual(tracked.dependencies.includes(path.join(dir, "alternate.eifc")), false);
+            [producer, importer, unusedImporter], dir, () => {});
+        deepStrictEqual(result.generated.length, 3, "expected every unit to be generated");
+        const tracked: string[] = (await collectTrackedDependencies([producer, importer, unusedImporter], dir)).dependencies;
+        strictEqual(tracked.includes(path.join(dir, "actual.eifc")), false, "the recorded output is the generator's own");
+        strictEqual(tracked.includes(path.join(dir, "alternate.eifc")), true, "an unused candidate's file is user-supplied: watched");
+        // The same distinction in the artifact set that filters the
+        // generator's own events.
+        const artifactFiles: Set<string> = await getGeneratorArtifactFiles([producer, importer, unusedImporter], dir);
+        strictEqual(isGeneratorArtifact(path.join(dir, "actual.eifc"), dir, artifactFiles), true);
+        strictEqual(isGeneratorArtifact(path.join(dir, "alternate.eifc"), dir, artifactFiles), false);
     });
 
     it('excludes own outputs when the search path ends with a separator', async () => {
@@ -1385,6 +1629,8 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock", "owner"), dir, artifactFiles), true);
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.lock.stale.1.2"), dir, artifactFiles), true);
         strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-backup.1.2.1.math.eifc"), dir, artifactFiles), true);
+        // Anything inside a run's staging directory.
+        strictEqual(isGeneratorArtifact(path.join(dir, ".cpptools-module-generation.staging.1.2", "math.eifc"), dir, artifactFiles), true);
         // Any other file under the output directory is a compilation
         // input (e.g. a macro-included header living there), and anything
         // outside the directory is unrelated: neither is an artifact.
@@ -1552,11 +1798,17 @@ describe('module file generation configuration invalidation', () => {
             { compilerPath: scriptPath, extraArgs: ["--define_macro", "REBUILD"], cppStandard: "c++23" }, [source], dir, () => {});
         strictEqual(fs.existsSync(argsLog), true, "expected the compiler to be invoked");
         const args: string[] = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).map((arg: string): string => arg.trim()).filter((arg: string): boolean => arg !== "");
-        // The front-end-only request travels with the module interface
-        // options, ahead of the configured arguments and the source.
-        const expectedPrefix: string[] = ["--c++23", "--modules", "--module_interface", "--cpfe_only", "--define_macro", "REBUILD"];
+        // The front-end-only request travels with the module options, ahead
+        // of the configured arguments; the staged output is requested after
+        // them (so that it prevails over an output option of theirs), and
+        // the source comes last.
+        const expectedPrefix: string[] = ["--c++23", "--modules", "--cpfe_only", "--define_macro", "REBUILD"];
         strictEqual(args.slice(0, expectedPrefix.length).join(" "), expectedPrefix.join(" "));
-        strictEqual(args.length, expectedPrefix.length + 1);
+        strictEqual(args.length, expectedPrefix.length + 3);
+        strictEqual(args[args.length - 3], "--create_module_interface");
+        ok(args[args.length - 2].startsWith(path.join(dir, ".cpptools-module-generation.staging.")), `expected a staged output, got: ${args[args.length - 2]}`);
+        strictEqual(path.basename(args[args.length - 2]), "math.eifc");
+        strictEqual(args[args.length - 1], source);
         // Not the front-end option that also skips the lowering: it changes
         // the written module interface file.
         strictEqual(args.includes("--no_code_gen"), false);
@@ -2443,7 +2695,13 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(result.failed.length, 0);
         deepStrictEqual(result.generated, [source]);
         const received: string[] = JSON.parse(fs.readFileSync(receivedFile, "utf8"));
-        deepStrictEqual(received, ["--c++20", "--modules", "--module_interface", "--cpfe_only", ...extraArgs, source]);
+        // The configured arguments reach the wrapper verbatim, with the
+        // percent signs intact; the staged output request and the source
+        // (with its own percent sign) follow them.
+        deepStrictEqual(received.slice(0, 3 + extraArgs.length), ["--c++20", "--modules", "--cpfe_only", ...extraArgs]);
+        strictEqual(received[received.length - 3], "--create_module_interface");
+        ok(received[received.length - 2].startsWith(path.join(targetDir, ".cpptools-module-generation.staging.")));
+        strictEqual(received[received.length - 1], source);
     });
 
     it('rejects a wrapper that exits zero while a descendant holds the output pipes until the timeout', async () => {

@@ -366,6 +366,79 @@ async function writeHeaderRecordingModuleCompiler(headers: string[], logFile: st
     }
 }
 
+// Write a fake module interface "compiler" that writes where the front end
+// is asked to ("--create_module_interface <file>", see the staging in
+// moduleInterfaceCompiler.ts), publishing nothing itself: the generator
+// renames the completed file into the output directory. Like the EDG front
+// end, it runs with the output directory as its working directory. Without
+// the request it writes into the working directory, like the default fake.
+// It counts its invocations in the given file (outside the workspace).
+async function writeStagedModuleCompiler(counterFile: string): Promise<void> {
+    const fixturesDir: string = moduleFilesDir();
+    const scriptPath: string = fakeModuleCompilerPath();
+    if (process.platform === 'win32') {
+        await util.writeFileText(scriptPath, [
+            "@echo off",
+            "setlocal enabledelayedexpansion",
+            "set \"source=\"",
+            "set \"output=\"",
+            ":next",
+            "if \"%~1\"==\"\" goto run",
+            // Not inside a parenthesized block: "%~1" would be expanded
+            // before the "shift" below takes effect.
+            "if /i not \"%~1\"==\"--create_module_interface\" goto arg",
+            "shift",
+            "set \"output=%~1\"",
+            "shift",
+            "goto next",
+            ":arg",
+            "set \"source=%~1\"",
+            "shift",
+            "goto next",
+            ":run",
+            `echo invoked>>"${counterFile}"`,
+            "set \"module=\"",
+            "for /f \"tokens=3\" %%m in ('findstr /r /c:\"^export module\" \"!source!\"') do set \"module=%%m\"",
+            "if \"!module:~-1!\"==\";\" set \"module=!module:~0,-1!\"",
+            "if not defined output set \"output=%CD%\\!module!.eifc\"",
+            `if exist "${fixturesDir}\\!module!.eifc" (`,
+            `  copy /Y "${fixturesDir}\\!module!.eifc" "!output!" >nul`,
+            ") else (",
+            `  copy /Y "${fixturesDir}\\math.eifc" "!output!" >nul`,
+            ")",
+            // "copy" preserves the fixture's timestamp: the file must look
+            // written by this invocation. The self-concatenation refreshes
+            // a file in the CURRENT directory only -- hence the pushd.
+            "for %%F in (\"!output!\") do (",
+            "  pushd \"%%~dpF\"",
+            "  copy /b \"%%~nxF\"+,, >nul",
+            "  popd",
+            ")",
+            "exit /b 0"
+        ].join("\r\n") + "\r\n");
+    } else {
+        await util.writeFileText(scriptPath, [
+            "#!/bin/sh",
+            'source=""',
+            'output=""',
+            'while [ $# -gt 0 ]; do',
+            '  case "$1" in',
+            '    --create_module_interface) shift; output="$1" ;;',
+            '    *) source="$1" ;;',
+            '  esac',
+            '  shift',
+            'done',
+            `echo invoked>>"${counterFile}"`,
+            `module="$(grep -m 1 '^export module' "$source" | awk '{print $3}' | tr -d ';')"`,
+            '[ -z "$output" ] && output="$PWD/$module.eifc"',
+            `if [ -f "${fixturesDir}/$module.eifc" ]; then cp "${fixturesDir}/$module.eifc" "$output"; else cp "${fixturesDir}/math.eifc" "$output"; fi`,
+            'touch "$output"',
+            "exit 0"
+        ].join("\n") + "\n");
+        await util.chmodAsync(scriptPath, '755');
+    }
+}
+
 /* **************************************************************************** */
 
 // Wait for a generation in progress (or debounced) to become QUIESCENT: the
@@ -877,11 +950,23 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             const beforeUnitEdit: number = mtimeOfModuleFile(unitModuleFile) ?? -1;
             await util.writeFileText(unitSource, unitSourceContent("// edited by the test\n"));
             await awaitModuleFileRegeneration(unitModuleFile, beforeUnitEdit, "after a unit reached through an in-workspace directory symlink changed");
+            // Deleting the unit at its real location: the generation it
+            // triggers no longer discovers the unit and removes its module
+            // interface file -- while the unit's watcher (and, while it is
+            // missing, its poll) stays, since nothing else would report the
+            // path.
+            await util.deleteFile(unitSource);
+            await awaitUnitModuleFile(false, "after a unit reached through an in-workspace directory symlink was deleted");
+            // Restoring the unit is noticed without an unrelated edit or a
+            // reload: its module interface file is generated again.
+            await util.writeFileText(unitSource, unitSourceContent("// restored by the test\n"));
+            await awaitUnitModuleFile(true, "after a unit reached through an in-workspace directory symlink was restored");
         } finally {
             // Remove the link and the unit, and restore the compiler: an
             // unrelated edit brings the next generation to no longer
             // discover the unit, whereupon it removes the module interface
             // file.
+            const outsideDirExists: boolean = fs.existsSync(outsideDir);
             if (fs.existsSync(linkedDir)) {
                 // Removes the link, not what it points to.
                 if (process.platform === "win32") {
@@ -896,8 +981,165 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
                 await util.chmodAsync(compilerScript, '755');
             }
             await util.writeFileText(geometrySource, originalGeometrySource);
-            await awaitUnitModuleFile(false, "after the unit behind an in-workspace directory symlink was removed");
+            if (outsideDirExists) {
+                await awaitUnitModuleFile(false, "after the unit behind an in-workspace directory symlink was removed");
+            }
             await util.deleteFile(logFile);
+        }
+    });
+
+    test("replacing a user-supplied module interface file named after an unused candidate of a conditional declaration regenerates its importer", async function(): Promise<void> {
+        // A conditionally ambiguous declaration has several candidate module
+        // names, but the compiler emits only one of them. A module interface
+        // file in the output directory that is named after an UNUSED
+        // candidate is therefore not the generator's output: it is a
+        // user-supplied file, and a unit importing it must watch it like any
+        // other dependency.
+        const declSource: string = path.join(workspacePath(), "amb_decl.cppm");
+        const importerSource: string = path.join(workspacePath(), "amb_importer.cppm");
+        const unusedCandidateFile: string = path.join(generatedModulesDir(), "alt.eifc");
+        const emittedModuleFile: string = path.join(generatedModulesDir(), "real.eifc");
+        const importerModuleFile: string = path.join(generatedModulesDir(), "amb_importer.eifc");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const logFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-unused-candidate.log");
+        const fixturesDir: string = moduleFilesDir();
+        // Waits until both module interface files exist, and the generation
+        // that produced them is finished.
+        const awaitOutputs: (context: string) => Promise<void> = async (context: string): Promise<void> => {
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (Date.now() < deadline && !(util.checkFileExistsSync(emittedModuleFile) && util.checkFileExistsSync(importerModuleFile))) {
+                await testHelpers.delay(250);
+            }
+            assert.ok(util.checkFileExistsSync(emittedModuleFile), `expected the emitted module interface file ${context}: ${emittedModuleFile}`);
+            assert.ok(util.checkFileExistsSync(importerModuleFile), `expected the importer's module interface file ${context}: ${importerModuleFile}`);
+            await awaitGenerationIdle(context);
+        };
+        try {
+            // The declaration-aware fake compiler: it emits the file of the
+            // module the unit declares LAST -- here the "#else" branch's
+            // "real", not the first candidate "alt".
+            await writeHeaderRecordingModuleCompiler([], logFile);
+            // The user-supplied module interface file, named after the
+            // candidate that is not emitted.
+            fs.copyFileSync(path.join(fixturesDir, "math.eifc"), unusedCandidateFile);
+            fs.writeFileSync(declSource, "#ifdef USE_ALT\nexport module alt;\n#else\nexport module real;\n#endif\n");
+            fs.writeFileSync(importerSource, "export module amb_importer;\nimport alt;\n");
+            await awaitOutputs("after the units were added");
+            // Replacing the user-supplied file -- with different contents,
+            // even at a preserved timestamp -- is a change of the importer's
+            // input: it is regenerated.
+            const beforeReplacement: number = mtimeOfModuleFile(importerModuleFile) ?? -1;
+            const replacedStat: fs.Stats = fs.statSync(unusedCandidateFile);
+            fs.copyFileSync(path.join(fixturesDir, "geometry.eifc"), unusedCandidateFile);
+            fs.utimesSync(unusedCandidateFile, replacedStat.atime, replacedStat.mtime);
+            await awaitModuleFileRegeneration(importerModuleFile, beforeReplacement, "after a user-supplied module interface file named after an unused candidate was replaced");
+        } finally {
+            // Remove the units and restore the compiler; the emitted module
+            // interface files are removed by the orphan cleanup.
+            await util.deleteFile(declSource);
+            await util.deleteFile(importerSource);
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            if (fs.existsSync(unusedCandidateFile)) {
+                // The user-supplied file is not the generator's: remove it
+                // by hand.
+                await util.deleteFile(unusedCandidateFile);
+            }
+            await util.deleteFile(logFile);
+            await awaitGenerationIdle("after the units of the unused-candidate test were removed");
+            for (const leftover of [emittedModuleFile, importerModuleFile]) {
+                if (fs.existsSync(leftover)) {
+                    await util.deleteFile(leftover);
+                }
+            }
+        }
+    });
+
+    test("a staged module interface file is published without the generation feeding on its own writes", async function(): Promise<void> {
+        // The front end writes a module interface file into the run's
+        // staging directory -- inside the output directory -- and the
+        // generator publishes the completed file with a rename. With a unit
+        // of UNKNOWABLE dependencies (a macro include) the workspace root,
+        // and with it the output directory and the staging directory inside
+        // it, is watched recursively: neither the writes into the staging
+        // directory nor the publication may schedule another run.
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const probeHeader: string = path.join(workspacePath(), "math_staging_probe.inc");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const counterFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-staging-count.txt");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const originalSource: string = await util.readFileText(mathSource);
+        const invocationCount: () => number = (): number => {
+            try {
+                return fs.readFileSync(counterFile, "utf8").split(/\r?\n/).filter((line: string): boolean => line.trim() !== "").length;
+            } catch {
+                return 0;
+            }
+        };
+        // Waits until the compiler has not been invoked for a while, after
+        // it was invoked at least once (a second change event can follow a
+        // write a few seconds later on Windows).
+        const awaitQuietCompilations: (context: string) => Promise<void> = async (context: string): Promise<void> => {
+            const quietMs: number = 8000;
+            const deadline: number = Date.now() + testHelpers.defaultTimeout;
+            let lastCount: number = -1;
+            let stableSince: number = Date.now();
+            while (Date.now() < deadline) {
+                const count: number = invocationCount();
+                if (count !== lastCount) {
+                    lastCount = count;
+                    stableSince = Date.now();
+                }
+                if (count > 0 && Date.now() - stableSince > quietMs) {
+                    return;
+                }
+                await testHelpers.delay(250);
+            }
+            assert.fail(`the module interface compiler kept being invoked ${context}`);
+        };
+        try {
+            await writeStagedModuleCompiler(counterFile);
+            fs.writeFileSync(counterFile, "");
+            // The unit gains a macro-included header: its dependencies are
+            // unknowable, so it recompiles on every run and the workspace
+            // root is watched recursively from now on.
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            await util.writeFileText(mathSource,
+                `module;\n#define MATH_STAGING_PROBE_HEADER "math_staging_probe.inc"\n#include MATH_STAGING_PROBE_HEADER\n\n${originalSource}`);
+            // The source change triggers a generation...
+            await awaitQuietCompilations("after the interface source changed");
+            // ...whose outputs were published complete: the module
+            // interface file on disk is the fixture the staged compiler
+            // wrote, and no staging directory is left behind.
+            assert.deepStrictEqual(fs.readFileSync(mathModuleFile), fs.readFileSync(path.join(moduleFilesDir(), "math.eifc")),
+                "expected the published module interface file to be the complete staged file");
+            assert.deepStrictEqual(fs.readdirSync(generatedModulesDir()).filter((name: string): boolean => name.startsWith(".cpptools-module-generation.staging.")), [],
+                "expected no staging directory to be left in the output directory");
+            // Nothing schedules a generation any more: in particular the
+            // generation's own writes -- into the staging directory, and
+            // the publication -- which the recursive watcher of the
+            // workspace reports, must not.
+            const settledInvocations: number = invocationCount();
+            await testHelpers.delay(6000);
+            assert.strictEqual(invocationCount(), settledInvocations,
+                "the generation fed on its own writes into the staging directory, or on the publication");
+        } finally {
+            // Restore the source and the compiler, and let the regeneration
+            // the restore triggers finish before the test returns.
+            const beforeRestore: number = mtimeOfModuleFile(mathModuleFile) ?? -1;
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.writeFileText(mathSource, originalSource);
+            await util.deleteFile(probeHeader);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await util.deleteFile(counterFile);
+            await awaitGenerationIdle("after the sources of the staging test were restored");
         }
     });
 
