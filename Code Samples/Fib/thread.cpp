@@ -1,15 +1,10 @@
 #include <iostream>
-#include <unistd.h>
-#include <sys/types.h>
+#include <thread>
+#include <chrono>
+#include <cstdio>
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-#include <string.h>
 
 #include "thread.h"
-
-static int g_tid = 0;
 
 static int fib(int n){
     switch (n) {
@@ -19,29 +14,28 @@ static int fib(int n){
     }
 }
 
-void * thread_proc(void* ctx)
+void thread_proc(int tid)
 {
-    int tid = g_tid++;
-
     char thread_name[16];
-    sprintf(thread_name, "Thread %d", tid);
+    snprintf(thread_name, sizeof(thread_name), "Thread %d", tid);
+
+    // std::thread can't name a thread, so use the native call to keep the
+    // names visible in the debugger's Threads and Call Stack views.
 #ifdef __APPLE__
     pthread_setname_np(thread_name);
 #else
     pthread_setname_np(pthread_self(), thread_name);
 #endif
 
-    // Random delay, 0 - 0.5 sec
-    timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 500000000 + ((float)rand() / (float)RAND_MAX) * 500000000;
-    nanosleep(&ts, NULL);
+    // Delay of 0.5 - 0.95 sec, different for each thread
+    std::chrono::milliseconds delay(500 + tid * 50);
+    std::this_thread::sleep_for(delay);
 
     volatile int i = 0;
     while (i <= 30) {
         std::cout << "Thread " << tid << ": fib(" << i << ") = " << fib(i) << std::endl;
         i++;
-        nanosleep(&ts, NULL);
+        std::this_thread::sleep_for(delay);
     }
 
     std::cout << thread_name << " exited!" << std::endl;
