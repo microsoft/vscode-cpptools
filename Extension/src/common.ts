@@ -131,7 +131,11 @@ export function getJsonPath(jsonFilaName: string, workspaceFolder?: vscode.Works
     if (!editor) {
         return undefined;
     }
-    const folder: vscode.WorkspaceFolder | undefined = workspaceFolder ? workspaceFolder : vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    let folder: vscode.WorkspaceFolder | undefined = workspaceFolder ? workspaceFolder : vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    if (!folder) {
+        // Fall back to the default workspace folder when the active file is not part of the workspace.
+        folder = vscode.workspace.workspaceFolders?.[0];
+    }
     if (!folder) {
         return undefined;
     }
@@ -190,8 +194,9 @@ export function isCppOrCFile(uri: vscode.Uri | undefined, languageId?: string): 
 }
 
 export function isFolderOpen(uri: vscode.Uri): boolean {
+    // The active file may be outside the workspace, in which case the commands use the default workspace folder.
     const folder: vscode.WorkspaceFolder | undefined = vscode.workspace.getWorkspaceFolder(uri);
-    return folder ? true : false;
+    return folder !== undefined || (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
 }
 
 export function isEditorFileCpp(file: string): boolean {
