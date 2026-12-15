@@ -376,7 +376,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
             if (processId) {
                 config.processId = processId;
             } else {
-                void logger.getOutputChannelLogger().showErrorMessage("No process was selected.");
+                // The user cancelled process selection. Abort the session without an error dialog.
                 return undefined;
             }
         }

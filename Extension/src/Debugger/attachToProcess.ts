@@ -110,11 +110,8 @@ export class RemoteAttachPicker {
         };
 
         const item: AttachItem | undefined = await vscode.window.showQuickPick(processes, attachPickOptions);
-        if (item) {
-            return item.id;
-        } else {
-            throw new Error(localize("process.not.selected", "Process not selected."));
-        }
+        // Return undefined when the user cancels, so the debug session stops without an error dialog.
+        return item?.id;
     }
 
     // Creates a string to run on the host machine which will execute a shell script on the remote machine to retrieve OS and processes
