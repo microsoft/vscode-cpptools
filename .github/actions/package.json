@@ -31,7 +31,6 @@
     "chai": "^4.3.6",
     "eslint": "^10.10.0",
     "husky": "^8.0.1",
-    "mongodb": "^4.17.0",
     "nock": "^13.2.9",
     "prettier": "2.7.1",
     "ts-node": "^10.9.1",
@@ -40,13 +39,13 @@
   },
   "overrides": {
     "@eslint/config-array": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     },
     "eslint": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     }
   }
 }
