@@ -843,8 +843,11 @@ describe('module file generation configuration invalidation', () => {
             `const behavior = ${JSON.stringify(behavior ?? {})};`,
             "if (behavior.logArgs) { fs.appendFileSync(behavior.logArgs, JSON.stringify(args) + '\\n'); }",
             "if (args.includes('--preprocess') && behavior.preprocess !== undefined) {",
+            // No process.exit here: on Linux a pipe write is asynchronous,
+            // and exiting explicitly can cut the output short. The process
+            // ends by itself once the write is through.
             "  process.stdout.write(behavior.preprocess);",
-            "  process.exit(0);",
+            "  return;",
             "}",
             "const source = args[args.length - 1];",
             "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([\\w:]+)\\s*;/g), m => m[1].replace(':', '-'));",
@@ -2779,6 +2782,84 @@ describe('module file generation configuration invalidation', () => {
         } finally {
             compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
             compilerInvocationTimeouts.killGraceMs = originalGraceMs;
+        }
+    });
+
+    /**
+     * A wrapper (Windows: a batch file; elsewhere: a shell script) that
+     * returns at once and leaves a DETACHED process behind which holds none
+     * of the invocation's output pipes, waits about the given number of
+     * seconds, and then writes "<module>.eifc" into the working directory.
+     * On Windows the process is created through PowerShell's Start-Process,
+     * by way of a PowerShell that lives only a few hundred milliseconds.
+     */
+    function writeDetachingCompiler(dir: string, waitSeconds: number): string {
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "detachingCompiler.cmd" : "detachingCompiler.sh");
+        if (process.platform === "win32") {
+            // "ping -n N" waits about N - 1 seconds.
+            fs.writeFileSync(scriptPath, [
+                "@echo off",
+                "setlocal enabledelayedexpansion",
+                "set \"source=\"",
+                "for %%a in (%*) do set \"source=%%~a\"",
+                "set \"module=\"",
+                "for /f \"tokens=3\" %%m in ('findstr /r /c:\"^export module\" \"!source!\"') do set \"module=%%m\"",
+                "if \"!module:~-1!\"==\";\" set \"module=!module:~0,-1!\"",
+                `powershell.exe -NoProfile -NonInteractive -Command "Start-Process -WindowStyle Hidden cmd.exe -ArgumentList '/c','ping -n ${waitSeconds + 1} 127.0.0.1 >nul & echo fake > !module!.eifc'"`,
+                "exit /b 0"
+            ].join("\r\n") + "\r\n");
+        } else {
+            // A background job with its output redirected: it holds no pipe.
+            fs.writeFileSync(scriptPath, `#!/bin/sh\n(sleep ${waitSeconds}; echo fake > "$PWD/math.eifc") >/dev/null 2>&1 &\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        return scriptPath;
+    }
+
+    it('waits for a detached process the compiler left behind until its output is written', async () => {
+        // A wrapper that returns before the work is done: the process that
+        // writes the output holds none of the pipes whose closing announces
+        // the compiler's exit. The invocation must not settle -- and the
+        // generation lock must not be released -- while it can still write.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeDetachingCompiler(dir, 2);
+        const startedAt: number = Date.now();
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        const elapsedMs: number = Date.now() - startedAt;
+        // The generation waited for the detached process, and takes its
+        // output for what the compiler produced.
+        strictEqual(result.failed.length, 0, `the detached process was not waited for: ${result.failed.map(failure => failure.error).join("; ")}`);
+        deepStrictEqual(result.generated, [source]);
+        strictEqual(fs.existsSync(moduleFile), true, "expected the output the detached process writes");
+        ok(elapsedMs >= 1500, `the invocation settled before the detached process wrote its output (${elapsedMs} ms)`);
+    });
+
+    it('fails and terminates a detached process the compiler left behind that does not finish in time', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        // The detached process would write its output after a minute.
+        const compiler: string = writeDetachingCompiler(dir, 60);
+        const originalTimeoutMs: number = compilerInvocationTimeouts.timeoutMs;
+        compilerInvocationTimeouts.timeoutMs = 2000;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            // The invocation is treated as failed once the processes the
+            // compiler left behind reached its deadline.
+            strictEqual(result.failed.length, 1);
+            ok(result.failed[0].error.includes("timeout"), `expected a timeout, got: ${JSON.stringify(result.failed[0].error)}`);
+            strictEqual(fs.existsSync(moduleFile), false);
+            // They were terminated: nothing writes the output afterwards.
+            await new Promise(r => setTimeout(r, 3000));
+            strictEqual(fs.existsSync(moduleFile), false, "a process of the failed invocation wrote its output after the generation lock was released");
+        } finally {
+            compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
         }
     });
 

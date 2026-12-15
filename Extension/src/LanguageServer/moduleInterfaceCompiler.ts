@@ -7,6 +7,7 @@ import { createHash } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { processTreeTimeouts, TrackedProcess, WindowsProcessTree } from './processTree';
 
 /**
  * Generation of module interface files (.eifc) for IntelliSense import
@@ -2825,6 +2826,17 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // place then, where that compiler's behavior is known.
     let compilerIgnoresOutputRequest: boolean = false;
 
+    // On Windows the processes a compiler leaves behind are tracked through
+    // a helper of this process (see processTree.ts). It takes a moment to
+    // come up, and a wrapper that returns right away while a detached
+    // process finishes its work lives only a few hundred milliseconds: the
+    // helper is up before the first compiler starts, so that it watches
+    // from the first invocation on. When it does not come up, nothing is
+    // known about such processes.
+    if (process.platform === "win32") {
+        await WindowsProcessTree.shared.whenReady();
+    }
+
     for (let pass = 0; pass < maxPasses && pending.size > 0; ++pass) {
         let compiledThisPass = 0;
 
@@ -3933,14 +3945,71 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         // so the direct child exiting early (closing the output pipes)
         // cannot settle the invocation while descendants are still being
         // terminated -- the generation lock must not be released while they
-        // can still write.
+        // can still write. Started once, however often it is requested.
         let termination: Promise<void> | undefined;
         const terminateTree: () => void = (): void => {
-            termination = killProcessTree(child);
+            if (termination === undefined) {
+                termination = killProcessTree(child);
+            }
+        };
+        // The processes the compiler started (process id -> creation time),
+        // as observed while it ran. A compiler wrapper may return before
+        // the work is done: a process it started, with its standard output
+        // redirected, holds none of the pipes whose closing announces the
+        // compiler's exit -- nothing would wait for it, and the generation
+        // lock could be released while it still writes its output. The
+        // invocation therefore settles only once the compiler AND every
+        // process it started are gone (see awaitDescendants).
+        const descendants: Map<number, string> = new Map<number, string>();
+        // The moment the invocation times out.
+        const deadline: number = Date.now() + compilerInvocationTimeouts.timeoutMs;
+        // Terminates the compiler's known descendants on Windows (see
+        // WindowsProcessTree); nowhere else are they known individually.
+        // AFTER the compiler's own process tree: killing a batch file's
+        // child first lets the batch run on to its next line, and write its
+        // output, before the file's interpreter is terminated.
+        const terminateKnownDescendants = async (): Promise<void> => {
+            if (process.platform !== "win32" || child.pid === undefined) {
+                return;
+            }
+            await termination;
+            await WindowsProcessTree.shared.terminate(child.pid, descendants).then((): void => undefined, (): void => undefined);
+        };
+        // Observes the running compiler's process tree: every process seen
+        // alive below the compiler can be found again through its id later,
+        // also once it has ended itself. At most one observation is in
+        // flight: they are skipped while one is.
+        let observing: boolean = false;
+        const observeTree = async (): Promise<void> => {
+            if (observing || process.platform !== "win32" || child.pid === undefined || settled) {
+                return;
+            }
+            observing = true;
+            try {
+                const live: TrackedProcess[] = await WindowsProcessTree.shared.liveDescendants(child.pid, descendants).catch((): TrackedProcess[] => []);
+                for (const tracked of live) {
+                    descendants.set(tracked.pid, tracked.created);
+                }
+            } finally {
+                observing = false;
+            }
+        };
+        let observationTimer: NodeJS.Timeout | undefined;
+        if (process.platform === "win32") {
+            observationTimer = setInterval((): void => {
+                void observeTree();
+            }, processTreeTimeouts.observationIntervalMs);
+        }
+        const stopObserving = (): void => {
+            if (observationTimer !== undefined) {
+                clearInterval(observationTimer);
+                observationTimer = undefined;
+            }
         };
         const settle: (result: CompilerInvocationResult) => void = (result: CompilerInvocationResult) => {
             if (!settled) {
                 settled = true;
+                stopObserving();
                 clearTimeout(timeoutTimer);
                 clearTimeout(graceTimer);
                 if (lockMonitorTimer !== undefined) {
@@ -3962,11 +4031,64 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                         lockLostDuringInvocation = true;
                         output += "\n(generation lock lost)";
                         terminateTree();
+                        // The tree first, the rest after it (see terminateKnownDescendants).
+                        void termination?.then((): Promise<void> => terminateKnownDescendants());
                     }
                 }).catch(() => undefined);
             }, compilerInvocationTimeouts.lockMonitorIntervalMs);
         }
-        const timeoutTimer: NodeJS.Timeout = setTimeout(() => {
+        // Waits for the processes the compiler started once it has exited
+        // itself (see descendants): a wrapper that returns while a detached
+        // process finishes its work, or a script that leaves a background
+        // job behind, must not let the invocation settle -- and the
+        // generation lock be released -- while that process can still
+        // write. They get until the invocation's deadline; then they are
+        // terminated and the invocation fails (see expire). A termination
+        // already in flight (the timeout, a lost lock) is awaited instead:
+        // everything the compiler started is being killed then.
+        const awaitDescendants = async (): Promise<void> => {
+            if (child.pid === undefined || settled) {
+                return;
+            }
+            if (termination !== undefined) {
+                await terminateKnownDescendants();
+                return;
+            }
+            for (;;) {
+                if (process.platform === "win32") {
+                    const live: TrackedProcess[] = await WindowsProcessTree.shared.liveDescendants(child.pid, descendants).catch((): TrackedProcess[] => []);
+                    if (live.length === 0) {
+                        return;
+                    }
+                } else {
+                    // The compiler ran in its own process group (see the
+                    // spawn above): it is empty once everything the compiler
+                    // started has ended. (A process that left the group
+                    // cannot be attributed to the compilation.)
+                    try {
+                        process.kill(-child.pid, 0);
+                    } catch {
+                        return;
+                    }
+                }
+                if (Date.now() >= deadline) {
+                    expire();
+                    return;
+                }
+                await new Promise<void>((resolve: () => void): void => {
+                    setTimeout(resolve, processTreeTimeouts.drainIntervalMs);
+                });
+            }
+        };
+        // The invocation timed out -- or the compiler exited but left
+        // processes behind until its deadline (see awaitDescendants):
+        // everything it started is terminated, and the invocation fails. A
+        // wrapper can exit with code 0 while a descendant is still writing
+        // the output, so the exit code must not be trusted then.
+        const expire = (): void => {
+            if (timedOut) {
+                return;
+            }
             timedOut = true;
             output += "\n(timeout)";
             // Kill the process tree first (bounded, awaited): the invocation
@@ -3974,7 +4096,11 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
             // released -- while a descendant of the timed-out compiler can
             // still be writing outputs.
             terminateTree();
-            void termination?.then(() => {
+            // The compiler's own process tree first; what escaped it (a
+            // process left behind by a wrapper that already exited) after
+            // it. The invocation settles once both are over.
+            const terminated: Promise<void> = (termination ?? Promise.resolve()).then((): Promise<void> => terminateKnownDescendants());
+            void terminated.then(() => {
                 // Do not rely on the "close" event alone: a descendant
                 // retaining the stdout/stderr pipes would keep it from
                 // firing. Destroy the streams and settle after a grace
@@ -3985,14 +4111,17 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     settle({ error: new Error("timed out"), output, extracted });
                 }, compilerInvocationTimeouts.killGraceMs);
             });
-        }, compilerInvocationTimeouts.timeoutMs);
+        };
+        const timeoutTimer: NodeJS.Timeout = setTimeout(expire, compilerInvocationTimeouts.timeoutMs);
 
         child.stdout?.on('data', appendOutput);
         child.stderr?.on('data', appendOutput);
         child.on('error', (err: Error) => {
+            stopObserving();
             settle({ error: err, output, extracted });
         });
         child.on('close', (code: number | null) => {
+            stopObserving();
             const settleWithResult: () => void = (): void => {
                 if (lockLostDuringInvocation) {
                     // The compiler was killed because the generation lock was
@@ -4001,8 +4130,8 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     settle({ error: new Error("the generation lock was lost"), output, extracted });
                 } else if (timedOut) {
                     // The invocation was killed by the timeout: a wrapper can
-                    // exit with code 0 while a descendant kept the output pipes
-                    // open until it was killed. The timeout must override the
+                    // exit with code 0 while a descendant kept writing until
+                    // it was killed. The timeout must override the
                     // successful exit code -- the output may be partial.
                     settle({ error: new Error("timed out"), output, extracted });
                 } else if (code === 0) {
@@ -4011,15 +4140,9 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     settle({ error: new Error(`exited with code ${code}`), output, extracted });
                 }
             };
-            if (termination !== undefined && (timedOut || lockLostDuringInvocation)) {
-                // A process-tree termination is in flight: the direct child
-                // exiting (closing the output pipes) must not settle the
-                // invocation before the whole tree -- including descendants
-                // that can still write -- is terminated.
-                void termination.then(settleWithResult);
-            } else {
-                settleWithResult();
-            }
+            // The compiler itself has exited: the invocation settles once
+            // nothing it started is running any more.
+            void awaitDescendants().then(settleWithResult, settleWithResult);
         });
     });
 }
