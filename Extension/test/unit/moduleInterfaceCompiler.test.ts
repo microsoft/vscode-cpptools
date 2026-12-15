@@ -37,6 +37,7 @@ import {
     realPathOf,
     waitForFilesReleased
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
+import { ProcessRoot, TrackedProcess, WindowsProcessTree } from '../../src/LanguageServer/processTree';
 
 // Temp directories created during the tests.
 const tempDirs: string[] = [];
@@ -2860,6 +2861,119 @@ describe('module file generation configuration invalidation', () => {
             strictEqual(fs.existsSync(moduleFile), false, "a process of the failed invocation wrote its output after the generation lock was released");
         } finally {
             compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
+        }
+    });
+
+    /**
+     * A wrapper that returns at once and leaves a CHAIN of processes behind,
+     * none holding the invocation's output pipes: an intermediary that
+     * lives about 1.5 seconds, starts the process that writes the output
+     * (which takes another 1.5 seconds) one second into its life, and then
+     * exits before that process is done. (Windows: through PowerShell's
+     * Start-Process, by way of a PowerShell that lives a few hundred
+     * milliseconds; elsewhere: a background job with its output
+     * redirected.)
+     */
+    function writeChainedDetachingCompiler(dir: string): string {
+        const writer: string = path.join(dir, "chainedWriter.js");
+        fs.writeFileSync(writer, [
+            "const fs = require('fs');",
+            "setTimeout(() => { fs.writeFileSync(process.argv[2], 'fake'); process.exit(0); }, 1500);"
+        ].join("\n"));
+        const intermediary: string = path.join(dir, "chainedIntermediary.js");
+        fs.writeFileSync(intermediary, [
+            "const path = require('path');",
+            "const { spawn } = require('child_process');",
+            "const output = path.resolve(process.argv[2]);",
+            "setTimeout(() => { spawn(process.execPath, [path.join(__dirname, 'chainedWriter.js'), output], { stdio: 'ignore', detached: process.platform === 'win32' }); }, 1000);",
+            "setTimeout(() => process.exit(0), 1500);"
+        ].join("\n"));
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "chainedCompiler.cmd" : "chainedCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, [
+                "@echo off",
+                "setlocal enabledelayedexpansion",
+                "set \"source=\"",
+                "for %%a in (%*) do set \"source=%%~a\"",
+                "set \"module=\"",
+                "for /f \"tokens=3\" %%m in ('findstr /r /c:\"^export module\" \"!source!\"') do set \"module=%%m\"",
+                "if \"!module:~-1!\"==\";\" set \"module=!module:~0,-1!\"",
+                `powershell.exe -NoProfile -NonInteractive -Command "Start-Process -WindowStyle Hidden -FilePath '${process.execPath}' -ArgumentList '${intermediary}','!module!.eifc'"`,
+                "exit /b 0"
+            ].join("\r\n") + "\r\n");
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\n"${process.execPath}" "${intermediary}" "$PWD/math.eifc" >/dev/null 2>&1 &\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        return scriptPath;
+    }
+
+    it('waits for a process started by an intermediary that exited before the process finished', async () => {
+        // The process the compiler left behind starts another one and
+        // exits: the invocation must still wait for that other one -- it is
+        // found through the record of the process that started it (Windows),
+        // or through the compiler's process group (elsewhere) -- and must
+        // not settle while it can still write the output.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeChainedDetachingCompiler(dir);
+        const startedAt: number = Date.now();
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        const elapsedMs: number = Date.now() - startedAt;
+        strictEqual(result.failed.length, 0, `the chained process was not waited for: ${result.failed.map(failure => failure.error).join("; ")}`);
+        deepStrictEqual(result.generated, [source]);
+        strictEqual(fs.existsSync(moduleFile), true, "expected the output the chained process writes");
+        // The writer starts about a second after the compiler returned, and
+        // writes about 1.5 seconds later.
+        ok(elapsedMs >= 2400, `the invocation settled before the chained process wrote its output (${elapsedMs} ms)`);
+    });
+
+    (process.platform === "win32" ? it : it.skip)('settles a timed-out invocation only once the processes the compiler started are terminated', async () => {
+        // When the processes a compiler left behind reach the deadline, they
+        // are terminated; the invocation -- and with it the generation lock
+        // -- must not settle while that is still going on.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        // The detached process would write its output after a minute.
+        const compiler: string = writeDetachingCompiler(dir, 60);
+        const helper: WindowsProcessTree = WindowsProcessTree.shared;
+        const terminate: typeof helper.terminate = helper.terminate.bind(helper);
+        let terminationFinishedAt: number = 0;
+        let terminationError: unknown;
+        helper.terminate = async (root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): Promise<TrackedProcess[]> => {
+            try {
+                const terminated: TrackedProcess[] = await terminate(root, known);
+                // The termination "takes" a while -- longer than the grace
+                // period after the kill.
+                await new Promise(r => setTimeout(r, 3000));
+                terminationFinishedAt = Date.now();
+                return terminated;
+            } catch (error) {
+                terminationError = error;
+                throw error;
+            }
+        };
+        const originalTimeoutMs: number = compilerInvocationTimeouts.timeoutMs;
+        const originalGraceMs: number = compilerInvocationTimeouts.killGraceMs;
+        compilerInvocationTimeouts.timeoutMs = 1500;
+        compilerInvocationTimeouts.killGraceMs = 500;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            const settledAt: number = Date.now();
+            strictEqual(result.failed.length, 1);
+            ok(result.failed[0].error.includes("timeout"), `expected a timeout, got: ${JSON.stringify(result.failed[0].error)}`);
+            ok(terminationFinishedAt > 0, `the processes the compiler started were not terminated${terminationError !== undefined ? `: ${String(terminationError)}` : ""}`);
+            ok(settledAt >= terminationFinishedAt, `the invocation settled ${terminationFinishedAt - settledAt} ms before the termination of the compiler's processes was over`);
+            strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
+        } finally {
+            compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
+            compilerInvocationTimeouts.killGraceMs = originalGraceMs;
+            helper.terminate = terminate;
         }
     });
 

@@ -60,6 +60,7 @@ import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from
 import { LanguageClient } from './languageClient';
 import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
 import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
+import { Offered, WatcherHandover, WatcherOwner } from './watcherHandover';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
 import { PersistentFolderState, PersistentState, PersistentWorkspaceState } from './persistentState';
@@ -1037,8 +1038,82 @@ export class DefaultClient implements Client {
      * resolved through include directories outside the workspace, or files
      * with extensions the workspace watcher does not watch). Refreshed
      * after each generation.
+     *
+     * They OUTLIVE this client: the clients are recreated after a language
+     * server stop, and disposing their watchers would open a gap -- between
+     * the old client's disposal and the recreated client's first generation
+     * -- in which no watcher reports a dependency. A macro-included header
+     * changed in that gap would leave its module stale, since such a header
+     * is in no fingerprint. A disposed client therefore hands its watchers
+     * over (see handOverModuleFileWatchers) to the client recreated for the
+     * same workspace folder, which takes them over in its constructor; their
+     * events are that successor's from then on (see moduleFileWatcherOwner).
      */
     private moduleFileDependencyWatchers: Map<string, ModuleDependencyWatcher> = new Map<string, ModuleDependencyWatcher>();
+    /**
+     * Whose events this client's dependency watchers are: itself, or -- once
+     * it was disposed and a successor took the watchers over -- that
+     * successor (see handOverModuleFileWatchers). The watchers hold on to
+     * this cell only, not to the client that created them.
+     */
+    private moduleFileWatcherOwner: WatcherOwner<DefaultClient> = new WatcherOwner<DefaultClient>(this);
+    /** The hand-overs in progress, by workspace folder (see WatcherHandover). */
+    private static readonly moduleFileWatchersInHandover: WatcherHandover<HandedOverModuleFileWatchers, DefaultClient> = new WatcherHandover<HandedOverModuleFileWatchers, DefaultClient>();
+    /**
+     * Announce the successor of this client: the client recreated for the
+     * same workspace folder (see ClientCollection.recreateClients) takes
+     * this client's dependency watchers over when it is created. Until then
+     * -- and in case there is no successor, until this client is disposed --
+     * they stay registered, so that no dependency goes unobserved while the
+     * clients are replaced. Without this announcement a disposed client's
+     * watchers are disposed with it.
+     */
+    private handOverModuleFileWatchers(): void {
+        if (this.moduleFileDependencyWatchers.size > 0) {
+            DefaultClient.moduleFileWatchersInHandover.offer(this.watcherHandoverKey(), {
+                owner: this.moduleFileWatcherOwner,
+                payload: { watchers: this.moduleFileDependencyWatchers, artifacts: this.moduleFileGeneratorArtifacts }
+            });
+        }
+    }
+    /** The workspace folder of a hand-over: by it the successor is told apart (no folder: an empty key). */
+    private watcherHandoverKey(): string {
+        return this.rootFolder !== undefined ? util.asFolder(this.rootFolder.uri) : "";
+    }
+    /**
+     * Takes the dependency watchers of this client's announced predecessor
+     * over (see the constructor): they keep observing without a gap, and
+     * their events are this client's from now on.
+     */
+    private takeOverModuleFileWatchers(): void {
+        const offered: Offered<HandedOverModuleFileWatchers, DefaultClient> | undefined =
+            DefaultClient.moduleFileWatchersInHandover.take(this.watcherHandoverKey(), this);
+        if (offered === undefined) {
+            return;
+        }
+        this.moduleFileDependencyWatchers = offered.payload.watchers;
+        this.moduleFileWatcherOwner = offered.owner;
+        // What was the generator's own is this client's to recognize from
+        // the start: the file system may still report the last run's writes
+        // (a second time) now, and they must not pass for a change.
+        for (const artifact of offered.payload.artifacts) {
+            this.moduleFileGeneratorArtifacts.add(artifact);
+        }
+    }
+    /** Disposes this client's dependency watchers, handed over or not. */
+    private disposeModuleFileDependencyWatchers(): void {
+        this.moduleFileDependencyWatchers.forEach((watcher: ModuleDependencyWatcher) => watcher.watcher.dispose());
+        this.moduleFileDependencyWatchers.clear();
+    }
+    /**
+     * Announce the successor of the given client, before that is created
+     * (see ClientCollection.recreateClients).
+     */
+    public static handOverModuleFileWatchersOf(client: Client): void {
+        if (client instanceof DefaultClient) {
+            client.handOverModuleFileWatchers();
+        }
+    }
     /**
      * The generator's own files in the module output directory -- its module
      * interface files and the compiler by-products of its units, as the keys
@@ -1517,6 +1592,12 @@ export class DefaultClient implements Client {
 
         this.rootFolder = workspaceFolder;
         this.rootRealPath = this.RootPath ? util.checkDirectoryExistsSync(this.RootPath) ? fs.realpathSync(this.RootPath) : this.RootPath : "";
+
+        // This client may succeed a client of the same workspace folder
+        // whose successor was announced (the clients are recreated
+        // after a language server stop): it takes over that client's
+        // dependency watchers, which kept observing in the meantime.
+        this.takeOverModuleFileWatchers();
 
         this.workspaceStoragePath = util.extensionContext?.storageUri?.fsPath ?? "";
         if (this.workspaceStoragePath.length > 0) {
@@ -3878,8 +3959,16 @@ export class DefaultClient implements Client {
                     false /* ignoreCreateEvents */,
                     false /* ignoreChangeEvents */,
                     false /* ignoreDeleteEvents */);
+            // Whose events these are: the client that created the watchers,
+            // or -- once that was disposed -- the client that took them
+            // over (see handOverModuleFileWatchers). Its decision about its
+            // own writes applies, and a change is its to act on. (The cell,
+            // not the client: the watchers must not keep a disposed client
+            // alive.)
+            const ownerCell: WatcherOwner<DefaultClient> = this.moduleFileWatcherOwner;
             const scheduleRegeneration: (uri?: vscode.Uri) => void = (uri?: vscode.Uri): void => {
-                if (uri !== undefined && this.isModuleFileOwnWrite(uri.fsPath, isDirectory)) {
+                const owner: DefaultClient = ownerCell.current;
+                if (uri !== undefined && owner.isModuleFileOwnWrite(uri.fsPath, isDirectory)) {
                     // The recursive watcher of a searched directory may
                     // cover the generation's own output directory (e.g. the
                     // directory of the interface sources, with an
@@ -3893,12 +3982,23 @@ export class DefaultClient implements Client {
                     // compilation input such as a macro-included header
                     // living there) still schedules one, and so does the
                     // replacement of a user-supplied module interface file
-                    // an importer depends on. The decision uses the client's
+                    // an importer depends on. The decision uses the owner's
                     // CURRENT artifact set (moduleFileGeneratorArtifacts),
                     // not a snapshot taken when this watcher was created.
                     return;
                 }
-                this.scheduleModuleFileRegeneration();
+                if (owner.moduleFileGeneration === undefined) {
+                    // No client of this folder generates at the moment: the
+                    // successor was not created yet, or the language server
+                    // was restarted by another folder's client. Remember the
+                    // change until one does -- it cancels the assumption
+                    // that nothing changed since the generation with the
+                    // stopped language server (see
+                    // moduleFileRegenerationPending).
+                    DefaultClient.moduleFileRegenerationPending = true;
+                    return;
+                }
+                owner.scheduleModuleFileRegeneration();
             };
             watcher.onDidCreate(scheduleRegeneration);
             watcher.onDidChange(scheduleRegeneration);
@@ -5810,8 +5910,16 @@ export class DefaultClient implements Client {
         this.moduleFileGenerationInFlight = false;
         this.moduleFileGenerationDirty = false;
         this.moduleFileGenerationMetadataHash = undefined;
-        this.moduleFileDependencyWatchers.forEach((watcher: ModuleDependencyWatcher) => watcher.watcher.dispose());
-        this.moduleFileDependencyWatchers.clear();
+        // The dependency watchers are this client's to dispose only while
+        // their events still are: a successor announced for this client took
+        // them over (see handOverModuleFileWatchers) -- no dependency goes
+        // unobserved while the clients are replaced. An offer nobody can
+        // take over any more (the replacement clients cannot generate: the
+        // failsafe mode) is withdrawn, and the watchers go with this client.
+        if (this.moduleFileWatcherOwner.current === this) {
+            DefaultClient.moduleFileWatchersInHandover.cancel(this.watcherHandoverKey(), this);
+            this.disposeModuleFileDependencyWatchers();
+        }
         this.moduleFileGeneratorArtifacts.clear();
         this.inactiveRegionsDecorations.forEach(currentSet => currentSet.decoration.dispose());
         this.inactiveRegionsDecorations.clear();
@@ -5964,6 +6072,18 @@ interface ModuleFileGenerationSettings extends Omit<ModuleCompilerOptions, "cppS
 }
 
 /** A dependency watcher of the client: the watcher, and whether it watches its path as a directory (recursively). */
+/**
+ * What goes with a client's dependency watchers when they are handed over to
+ * its successor (see WatcherHandover): the watchers themselves, and what was
+ * the generator's own output as the client knew it -- the file system may
+ * still report the last run's writes when the successor's events are already
+ * its own, and they must not pass for a change there.
+ */
+interface HandedOverModuleFileWatchers {
+    watchers: Map<string, ModuleDependencyWatcher>;
+    artifacts: ReadonlySet<string>;
+}
+
 interface ModuleDependencyWatcher {
     watcher: vscode.FileSystemWatcher;
     isDirectory: boolean;

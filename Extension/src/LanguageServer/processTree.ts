@@ -7,15 +7,39 @@
 import { ChildProcess, spawn } from 'child_process';
 
 /**
- * A process that a compiler invocation started -- directly or through
- * intermediates. Its creation time tells it from an unrelated process that
- * was given the same process id after it ended: a process id must never be
- * waited for, or terminated, on its own.
+ * A process that a compiler invocation recorded. Its creation time tells it
+ * from an unrelated process that was given the same process id after it
+ * ended: a process id must never be waited for, or terminated, on its own.
  */
 export interface TrackedProcess {
     pid: number;
     /** The process's start time (UTC ticks), as the helper reports it. */
     created: string;
+    /**
+     * When the process was first seen ended (milliseconds since the epoch);
+     * undefined while it was only seen running. Windows keeps a process's
+     * id as the parent of the processes it started after it ended, so its
+     * children remain findable -- but only until its id is given to another
+     * process, whose children would then be found the same way. The ones
+     * created no later than this moment are still its own.
+     */
+    deadBy?: number;
+}
+
+/** The compiler process of an invocation (see TrackedProcess). */
+export interface ProcessRoot {
+    pid: number;
+    /** Its start time (UTC ticks), once the helper reported the process running; "" before. */
+    created: string;
+    deadBy?: number;
+}
+
+/** A process tree query's answer. */
+export interface TreeQuery {
+    /** The processes that are running now and descend from the root (the root included). */
+    live: TrackedProcess[];
+    /** Recorded processes that were seen ended for the first time. */
+    gone: number[];
 }
 
 interface PendingRequest {
@@ -25,7 +49,7 @@ interface PendingRequest {
 }
 
 /** Timeouts of the process tree helper (overridable in tests). */
-export const processTreeTimeouts: { startMs: number; requestMs: number; firstStartWaitMs: number; observationIntervalMs: number; drainIntervalMs: number } = {
+export const processTreeTimeouts: { startMs: number; requestMs: number; firstStartWaitMs: number; observationIntervalMs: number; drainIntervalMs: number; restartDelayMs: number } = {
     /** How long the helper may take to come up. */
     startMs: 15000,
     /** How long a single query may take. */
@@ -41,14 +65,18 @@ export const processTreeTimeouts: { startMs: number; requestMs: number; firstSta
     firstStartWaitMs: 5000,
     /**
      * How often a running compiler's process tree is observed: every
-     * process below the compiler that is seen alive can be found again
-     * later through its id, also once it has ended itself (Windows keeps
-     * a process's parent id), which is how the processes it started are
-     * found after it exited.
+     * process below the compiler that is seen alive is recorded, which is
+     * how the processes it started are found after it exited.
      */
     observationIntervalMs: 50,
     /** How often the processes a compiler left behind are checked once it exited itself. */
-    drainIntervalMs: 50
+    drainIntervalMs: 50,
+    /**
+     * How long a helper that failed to come up is not tried again: a
+     * missing or broken PowerShell must not be started over and over by
+     * every compilation.
+     */
+    restartDelayMs: 60000
 };
 
 /**
@@ -60,11 +88,25 @@ export const processTreeTimeouts: { startMs: number; requestMs: number; firstSta
  * the same id.
  *
  * Protocol: a request per line, a response of lines terminated by "end".
- *  - "q <root> [<pid>:<created>]...": the processes that are running now
- *    and descend from <root> or from any of the listed ones; of the listed
- *    ones, those still running with the recorded creation time.
- *  - "k <root> [<pid>:<created>]...": the same, and each of them is
- *    terminated.
+ *  - "q <entry>...": which running processes descend from the entries.
+ *  - "k <entry>...": the same, and each of them is terminated.
+ * An entry is "<pid>:<created>:<seenEnd>": the creation time the caller
+ * recorded ("-" if none) and when the caller first saw the process ended, in
+ * milliseconds (0 if never). A process id is only trusted while it is
+ * certain: the entry's process is running under its id if it was never seen
+ * ended -- the caller's handle on the process keeps its id from being given
+ * away until the caller sees its exit -- and its creation time, if recorded,
+ * is the one running now. Such a process, and everything below it, counts.
+ * A process that was seen ended, or whose id another process holds by now,
+ * is only the parent of the processes created no later than when it was
+ * seen ended -- and before the process that holds its id now began, since
+ * those below that one are its own. And nothing created before the process
+ * that holds an id began is that process's child: it was left behind by an
+ * earlier holder of the id. A process that already ended is still followed
+ * (until now, below its creation time if that was recorded): it may have
+ * left processes behind that outlive it. A recorded process seen ended for
+ * the first time is reported as "gone <pid>"; the running ones as
+ * "<pid> <created>" (the compiler's own process included).
  * The helper exits when its input ends, so it never outlives this process.
  */
 const helperScript: string = `
@@ -118,13 +160,14 @@ public static class CpptoolsProcessTree {
 }
 '@
 function Get-CreationTime([int]$processId) {
-    # The start time of a RUNNING process, or '' when it is gone.
+    # The start time of a RUNNING process (UTC ticks), or '' when it is gone.
     try {
         $process = [System.Diagnostics.Process]::GetProcessById($processId)
         if ($process.HasExited) { return '' }
         return $process.StartTime.ToUniversalTime().Ticks.ToString()
     } catch { return '' }
 }
+$epochTicks = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).Ticks
 [Console]::Out.WriteLine('ready')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
     $parts = $line.Trim() -split ' '
@@ -132,48 +175,78 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     try {
         if ($parts[0] -eq 'q' -or $parts[0] -eq 'k') {
             $children = [CpptoolsProcessTree]::Children()
-            # The processes recorded earlier. Those still running (with the
-            # same creation time) are reported themselves; ALL of them serve
-            # as roots of the search: a process that ended already left its
-            # id as the parent of the processes it started.
-            $alive = @{}
-            $roots = New-Object 'System.Collections.Generic.List[uint32]'
-            $roots.Add([uint32]$parts[1])
-            for ($index = 2; $index -lt $parts.Length; ++$index) {
-                $pair = $parts[$index] -split ':'
-                if ($pair.Length -eq 2) {
-                    [uint32]$recordedId = 0
-                    if ([uint32]::TryParse($pair[0], [ref]$recordedId)) {
-                        $roots.Add($recordedId)
-                        if ((Get-CreationTime ([int]$recordedId)) -eq $pair[1]) {
-                            $alive[[int]$recordedId] = $pair[1]
-                        }
-                    }
-                }
-            }
-            # Everything running below the root and below the recorded processes.
+            $now = [DateTime]::UtcNow.Ticks
+            $forever = [long]::MaxValue
+            # The recorded creation times, by process id.
+            $knownCreated = @{}
+            # The search frontier, as (process id, latest creation time of a process below it that still counts, earliest).
+            $frontier = New-Object 'System.Collections.Generic.List[object]'
             $seen = @{}
-            $queue = New-Object 'System.Collections.Generic.Queue[uint32]'
-            foreach ($rootId in $roots) { $queue.Enqueue($rootId) }
-            while ($queue.Count -gt 0) {
-                $current = $queue.Dequeue()
-                $kids = $children[$current]
-                if ($null -ne $kids) {
-                    foreach ($kid in $kids) {
-                        if (-not $seen.ContainsKey($kid)) {
-                            $seen[$kid] = $true
-                            $created = Get-CreationTime ([int]$kid)
-                            if ($created -ne '') { $result.Add("$kid $created") }
-                            $queue.Enqueue($kid)
-                        }
+            $accepted = New-Object 'System.Collections.Generic.List[object]'
+            for ($index = 1; $index -lt $parts.Length; ++$index) {
+                $fields = $parts[$index] -split ':'
+                if ($fields.Length -ne 3 -or $fields[0] -eq '') { continue }
+                $recordedId = [int]$fields[0]
+                $recordedCreated = $fields[1]
+                $since = [long]0
+                if ($recordedCreated -ne '-') { $since = [long]$recordedCreated; $knownCreated[$recordedId] = $since }
+                $seenEnd = [long]0
+                if ($fields[2] -ne '0') { $seenEnd = $epochTicks + [long]$fields[2] * 10000 }
+                $currentCreated = Get-CreationTime $recordedId
+                $seen[[int]$recordedId] = $true
+                if ($seenEnd -eq 0 -and $currentCreated -ne '' -and ($recordedCreated -eq '-' -or $currentCreated -eq $recordedCreated)) {
+                    # Running, never seen ended, and the recorded process (or with nothing recorded to tell it apart).
+                    $accepted.Add(@([int]$recordedId, $currentCreated))
+                    $frontier.Add(@([uint32]$recordedId, $forever, [long]$currentCreated))
+                } else {
+                    # Ended, or its id belongs to another process by now.
+                    $limit = $seenEnd
+                    if ($limit -eq 0) {
+                        $limit = $now
+                        if ($recordedCreated -ne '-') { $result.Add("gone $recordedId") }
                     }
+                    if ($currentCreated -ne '' -and [long]$currentCreated -lt $limit) {
+                        # Another process holds the id: what started after that one began is its own.
+                        $limit = [long]$currentCreated
+                    }
+                    $frontier.Add(@([uint32]$recordedId, $limit, $since))
                 }
             }
-            foreach ($recordedId in $alive.Keys) { $result.Add("$recordedId $($alive[$recordedId])") }
+            for ($position = 0; $position -lt $frontier.Count; ++$position) {
+                $parent = $frontier[$position]
+                $limit = [long]$parent[1]
+                $since = [long]$parent[2]
+                $kids = $children[[uint32]$parent[0]]
+                if ($null -eq $kids) { continue }
+                foreach ($kid in $kids) {
+                    if ($seen.ContainsKey([int]$kid)) { continue }
+                    $seen[[int]$kid] = $true
+                    $kidCreated = Get-CreationTime ([int]$kid)
+                    if ($kidCreated -eq '') {
+                        # Already ended. The entry is a child of a process that held the parent's id (as far as the bounds above go),
+                        # so what it started is still looked for, until now: below its own creation time, if that was recorded, else below the parent's.
+                        $kidSince = $since
+                        if ($knownCreated.ContainsKey([int]$kid)) { $kidSince = $knownCreated[[int]$kid] }
+                        $frontier.Add(@([uint32]$kid, $now, $kidSince))
+                        continue
+                    }
+                    if ([long]$kidCreated -lt $since -or [long]$kidCreated -gt $limit) {
+                        # Started before the process that holds the parent's id began, or after it was seen ended: somebody else's.
+                        continue
+                    }
+                    $accepted.Add(@([int]$kid, $kidCreated))
+                    $frontier.Add(@([uint32]$kid, $forever, [long]$kidCreated))
+                }
+            }
+            foreach ($entry in $accepted) { $result.Add("$($entry[0]) $($entry[1])") }
             if ($parts[0] -eq 'k') {
-                foreach ($entry in $result) {
-                    $id = [int]($entry -split ' ')[0]
-                    try { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } catch {}
+                # In the order found: the compiler's own process first, then what it started (a batch
+                # file whose child is killed first runs on to its next line, and writes its output).
+                foreach ($entry in $accepted) {
+                    # Only what is still the very process that was accepted.
+                    if ((Get-CreationTime ([int]$entry[0])) -eq $entry[1]) {
+                        try { Stop-Process -Id ([int]$entry[0]) -Force -ErrorAction SilentlyContinue } catch {}
+                    }
                 }
             }
         }
@@ -208,11 +281,6 @@ export class WindowsProcessTree {
         return WindowsProcessTree.current;
     }
 
-    /** The helper's PowerShell source (tests). */
-    public static get script(): string {
-        return helperScript;
-    }
-
     private child?: ChildProcess;
     /** Resolves once the helper announced that it is ready. */
     private ready?: Promise<void>;
@@ -220,6 +288,8 @@ export class WindowsProcessTree {
     private pending?: PendingRequest;
     /** Settles when the request in flight is over: requests take turns, so that responses are never confused. */
     private idle: Promise<void> = Promise.resolve();
+    /** Before this moment a helper that failed to come up is not started again. */
+    private retryAfter: number = 0;
 
     /** Starts the helper when it is not running (it takes a moment to come up: start it before it is needed). */
     public prepare(): void {
@@ -233,6 +303,11 @@ export class WindowsProcessTree {
     public async whenReady(): Promise<boolean> {
         if (this.ready === undefined) {
             this.prepare();
+            if (this.ready === undefined) {
+                // Not started now (a failed start is not retried for a
+                // while): nothing is known about any process tree.
+                return false;
+            }
         }
         // Not a Promise.race: its promise would be resolved a second time
         // when the losing input settles later.
@@ -252,21 +327,22 @@ export class WindowsProcessTree {
     }
 
     /**
-     * The processes that are running now and were started by the given
-     * root process (directly or through intermediates), together with the
-     * known ones that are still running with their recorded creation time.
-     * Nothing is known when the helper is unavailable.
+     * The processes that are running now and descend from the given root
+     * or from the recorded ones (see the protocol above: what is found below
+     * an ended process is validated by creation times). Nothing is known
+     * when the helper is unavailable.
      */
-    public async liveDescendants(rootPid: number, known: ReadonlyMap<number, string>): Promise<TrackedProcess[]> {
-        return this.parse(await this.request(`q ${requestArguments(rootPid, known)}`));
+    public async liveDescendants(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): Promise<TreeQuery> {
+        return this.parse(await this.request(`q ${requestArguments(root, known)}`));
     }
 
     /**
-     * Terminates the root's running descendants (see liveDescendants) and
-     * returns them. Nothing is known when the helper is unavailable.
+     * Terminates the running descendants of the root and of the recorded
+     * processes (see liveDescendants) and returns them. Nothing is known
+     * when the helper is unavailable.
      */
-    public async terminate(rootPid: number, known: ReadonlyMap<number, string>): Promise<TrackedProcess[]> {
-        return this.parse(await this.request(`k ${requestArguments(rootPid, known)}`));
+    public async terminate(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): Promise<TrackedProcess[]> {
+        return this.parse(await this.request(`k ${requestArguments(root, known)}`)).live;
     }
 
     /** Stops the helper (tests). */
@@ -275,6 +351,7 @@ export class WindowsProcessTree {
             WindowsProcessTree.current = undefined;
         }
         this.ready = undefined;
+        this.retryAfter = 0;
         this.child?.kill();
         this.child = undefined;
         this.rejectPending(new Error("the process tree helper was stopped"));
@@ -283,6 +360,9 @@ export class WindowsProcessTree {
     private ensureStarted(): Promise<void> {
         if (this.ready !== undefined) {
             return this.ready;
+        }
+        if (Date.now() < this.retryAfter) {
+            return Promise.reject(new Error("the process tree helper is not tried again yet"));
         }
         this.ready = new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
             const script: string = Buffer.from(helperScript, "utf16le").toString("base64");
@@ -310,6 +390,7 @@ export class WindowsProcessTree {
                 clearTimeout(startTimer);
                 this.forget(child);
                 child.kill();
+                this.retryAfter = Date.now() + processTreeTimeouts.restartDelayMs;
                 // The start may have been given up on by then; the failure
                 // is reported to whoever awaits it.
                 reject(error);
@@ -333,9 +414,32 @@ export class WindowsProcessTree {
                 }
                 this.pump();
             });
+            // An error on the process is reported on it, but a write that
+            // fails -- the helper closed its input -- is reported on the
+            // stream: both must reach the request in flight (and neither
+            // may go unhandled).
             child.on("error", (error: Error): void => {
                 if (!greeted) {
                     failed(error);
+                } else if (this.child === child) {
+                    this.forget(child);
+                    this.rejectPending(error);
+                }
+            });
+            child.stdin?.on("error", (error: Error): void => {
+                if (!greeted) {
+                    failed(error);
+                } else if (this.child === child) {
+                    this.forget(child);
+                    this.rejectPending(error);
+                }
+            });
+            child.stdout?.on("error", (error: Error): void => {
+                if (!greeted) {
+                    failed(error);
+                } else if (this.child === child) {
+                    this.forget(child);
+                    this.rejectPending(error);
                 }
             });
             child.on("exit", (): void => {
@@ -411,6 +515,8 @@ export class WindowsProcessTree {
                     reject(error);
                 }
             };
+            // A failed write is reported on the stream, whose error handler
+            // rejects the request in flight (see ensureStarted).
             stdin.write(`${line}\n`);
         });
         return lines;
@@ -439,25 +545,30 @@ export class WindowsProcessTree {
         }
     }
 
-    private parse(lines: string[]): TrackedProcess[] {
-        const processes: TrackedProcess[] = [];
+    private parse(lines: string[]): TreeQuery {
+        const query: TreeQuery = { live: [], gone: [] };
         const seen: Set<number> = new Set<number>();
         for (const line of lines) {
-            const match: RegExpMatchArray | null = line.match(/^(\d+) (\d+)$/);
-            if (match !== null && !seen.has(Number(match[1]))) {
-                seen.add(Number(match[1]));
-                processes.push({ pid: Number(match[1]), created: match[2] });
+            const gone: RegExpMatchArray | null = line.match(/^gone (\d+)$/);
+            if (gone !== null) {
+                query.gone.push(Number(gone[1]));
+                continue;
+            }
+            const live: RegExpMatchArray | null = line.match(/^(\d+) (\d+)$/);
+            if (live !== null && !seen.has(Number(live[1]))) {
+                seen.add(Number(live[1]));
+                query.live.push({ pid: Number(live[1]), created: live[2] });
             }
         }
-        return processes;
+        return query;
     }
 }
 
-/** The root and the known processes of a request, in the helper's format. */
-function requestArguments(rootPid: number, known: ReadonlyMap<number, string>): string {
-    const arguments_: string[] = [String(rootPid)];
-    for (const [pid, created] of known) {
-        arguments_.push(`${pid}:${created}`);
+/** The root and the recorded processes of a request, in the helper's format. */
+function requestArguments(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): string {
+    const arguments_: string[] = [`${root.pid}:${root.created || "-"}:${root.deadBy ?? 0}`];
+    for (const [pid, tracked] of known) {
+        arguments_.push(`${pid}:${tracked.created}:${tracked.deadBy ?? 0}`);
     }
     return arguments_.join(" ");
 }

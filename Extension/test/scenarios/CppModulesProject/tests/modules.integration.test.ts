@@ -2086,6 +2086,97 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
     });
 
+    windowsOnlyIt("regenerates a module whose macro-included header changed while the clients were recreated after a regeneration with the language server stopped", async function(): Promise<void> {
+        // After a regeneration with the language server stopped the clients
+        // are recreated: the old client is disposed, and its successor's
+        // startup generation runs -- debounced -- once it started. The old
+        // client's dependency watchers used to go with it, and the successor
+        // installed its own only when that generation ran: a change to a
+        // macro-included header in the meantime was reported by nobody --
+        // the workspace watcher does not cover the header's extension, and
+        // the header is in no fingerprint --, and the module stayed stale,
+        // since the successor took the result of the generation with the
+        // stopped server as its own on the assumption that nothing had
+        // changed since. The watchers are handed over to the successor now:
+        // the change is seen, and the module is rebuilt.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const probeHeader: string = path.join(workspacePath(), "math_generation_probe.inc");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const fixturesDir: string = moduleFilesDir();
+        const counterFile: string = path.join(os.tmpdir(), "cpptools-cppmodules-handover-count.txt");
+        const invocationCount: () => number = (): number => {
+            try {
+                return fs.readFileSync(counterFile, "utf8").split(/\r?\n/).filter((line: string): boolean => line.trim() !== "").length;
+            } catch {
+                return 0;
+            }
+        };
+        const originalSource: string = await util.readFileText(mathSource);
+        const originalScript: string = await util.readFileText(compilerScript);
+        const monitor: ReturnType<typeof startLanguageServerMonitor> = startLanguageServerMonitor();
+        const { serverPids, awaitServerPids } = monitor;
+        try {
+            // The fake compiler, counting its invocations.
+            await util.writeFileText(compilerScript,
+                `@echo off\r\necho invoked>>"${counterFile}"\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\n`);
+            await util.writeFileText(counterFile, "");
+            await awaitServerPids(1, "before the test");
+            // The unit gains a macro-included header, and the open importer
+            // reads the module's interface file again (verified through
+            // IntelliSense): the module's output is in use by the language
+            // server afterwards.
+            const withProbeHeader: string =
+                `module;\n#define MATH_GENERATION_PROBE_HEADER "math_generation_probe.inc"\n#include MATH_GENERATION_PROBE_HEADER\n\n${originalSource}`;
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            const beforeProbeHeader: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, withProbeHeader);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeProbeHeader, "after the unit acquired a macro-included header");
+            const document: vscode.TextDocument | undefined = vscode.workspace.textDocuments.find(
+                (open: vscode.TextDocument): boolean => open.uri.fsPath === path.join(workspacePath(), "main.cpp"));
+            assert.ok(document, "expected main.cpp to be open from the previous tests");
+            await testHelpers.delay(5000);
+            if (moduleFileUnreadableDiagnostics(document).length === 0) {
+                await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
+            }
+
+            // The unit changes: its regeneration stops the language server,
+            // regenerates, and the clients are recreated.
+            const serversBeforeEdit: number = serverPids.size;
+            await util.writeFileText(mathSource, `${withProbeHeader}\n// edited while the module is imported\n`);
+            await awaitServerPids(serversBeforeEdit + 1, "for the regeneration of the imported module");
+            // The recreated language server is up while the recreated
+            // client's startup generation is still pending (it is
+            // debounced): the change to the header lands in the span that
+            // the old client's watchers used to leave unobserved.
+            await assertHoverResolves(document, "return add(1, 2) + square_area(3) - math::k_answer;", "add");
+            const invocationsBeforeHeaderEdit: number = invocationCount();
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm -- edited while the clients were recreated\n");
+            // The header is in no fingerprint: the module is rebuilt because
+            // the change was SEEN -- right away, or, if the new language
+            // server mapped the module's fresh output already, with the
+            // language server stopped once more (after its quiet period).
+            const rebuildDeadline: number = Date.now() + 30000;
+            while (invocationCount() <= invocationsBeforeHeaderEdit && Date.now() < rebuildDeadline) {
+                await testHelpers.delay(250);
+            }
+            assert.ok(invocationCount() > invocationsBeforeHeaderEdit,
+                "the module interface compiler was not invoked after the macro-included header changed while the clients were recreated: the change went unobserved");
+        } finally {
+            // Restore the unit, the compiler and the header: the
+            // regeneration that the restore triggers may stop the language
+            // server once more; let it finish before the next test.
+            monitor.stop();
+            await util.writeFileText(mathSource, originalSource);
+            await util.writeFileText(compilerScript, originalScript);
+            await util.deleteFile(probeHeader);
+            await util.deleteFile(counterFile);
+            await waitForModuleFileRegeneration(mathModuleFile, mtimeOfMathModule());
+            await awaitGenerationIdle("after the sources of the hand-over test were restored");
+        }
+    });
+
 });
 
 /* **************************************************************************** */

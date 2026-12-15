@@ -122,6 +122,10 @@ export class ClientCollection {
         for (const pair of oldLanguageClients) {
             const client: cpptools.Client = pair[1];
 
+            // The client's dependency watchers await its successor, which
+            // takes them over as it is created: no dependency goes
+            // unobserved while the clients are replaced.
+            cpptools.DefaultClient.handOverModuleFileWatchersOf(client);
             const newClient: cpptools.Client = this.createClient(client.RootFolder, true);
             for (const document of client.TrackedDocuments.values()) {
                 this.transferOwnership(document, client);
