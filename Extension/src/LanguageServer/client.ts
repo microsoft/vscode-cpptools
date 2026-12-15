@@ -3967,19 +3967,26 @@ export class DefaultClient implements Client {
      * extensions under the workspace root. The extension is compared with
      * its original case (VS Code's watcher matcher is case-sensitive on
      * case-sensitive filesystems, so a "Config.H" next to a lowercase ".h"
-     * glob is not covered), and the containment check uses the platform's
-     * native path semantics (path.relative compares case-insensitively on
-     * Windows and case-sensitively on Linux, matching the filesystem).
+     * glob is not covered), and both the extension and the containment are
+     * checked on the file's REAL path, with the platform's native path
+     * semantics (path.relative compares case-insensitively on Windows and
+     * case-sensitively on Linux, matching the filesystem).
      */
     private isModuleDependencyCoveredByWorkspaceWatcher(dependencyPath: string, watcherExcluded: boolean): boolean {
         const watchedExtensions: string[] = [...moduleInterfaceExtensions, ...headerFileExtensions];
-        const extension: string = path.extname(dependencyPath);
+        // The file system reports a change under the file's REAL path: an
+        // in-workspace symbolic link "api.h" whose target is "api.inc"
+        // raises its event for "api.inc", which the workspace watcher's
+        // extension glob does not cover. The extension is therefore checked
+        // on the real path, like the containment.
+        const realPath: string = realPathOf(dependencyPath);
+        const extension: string = path.extname(realPath);
         if (!watchedExtensions.some((watchedExtension: string) => watchedExtension === extension)) {
             return false;
         }
         // VS Code excludes "files.watcherExclude" paths from its recursive
         // watchers: such a file raises no event in the workspace watcher.
-        return this.isPathInWorkspace(dependencyPath) && !watcherExcluded;
+        return this.isPathInWorkspace(realPath) && !watcherExcluded;
     }
 
     /**

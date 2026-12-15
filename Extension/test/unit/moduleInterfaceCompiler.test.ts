@@ -1356,6 +1356,45 @@ describe('module file generation configuration invalidation', () => {
         deepStrictEqual(stagingDirectories(dir), []);
     });
 
+    it('finds a module declaration at the beginning of a large chunk of preprocessed output', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "cond.cppm");
+        fs.writeFileSync(source, "#ifdef USE_FIRST\nexport module first;\n#else\nexport module second;\n#endif\n");
+        // The preprocessed output begins with a line of exactly 64 KiB, so
+        // the declaration starts at a chunk boundary whatever the pipe's
+        // buffer size is, and it is followed by a lot more output: it lies
+        // near the beginning of a large chunk. Truncating the chunk before
+        // searching would lose it.
+        const preprocess: string = `//${"x".repeat(65536 - 3)}\nexport module second ;\n${"// filler line\n".repeat(10000)}`;
+        const compiler: string = writeStagedCompiler(dir, { preprocess });
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        deepStrictEqual(result.generated, [source]);
+        // Resolved through the pass and published under that name.
+        strictEqual(fs.existsSync(path.join(dir, "second.eifc")), true);
+        strictEqual(fs.existsSync(path.join(dir, "first.eifc")), false);
+    });
+
+    it('compiles in place when the preprocessed output declares more than one module', async () => {
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "cond.cppm");
+        fs.writeFileSync(source, "#ifdef USE_FIRST\nexport module first;\n#else\nexport module second;\n#endif\n");
+        const argsLog: string = path.join(dir, "compilerArgs.log");
+        // Two declarations, in chunks far apart.
+        const preprocess: string = `export module second ;\n${"// filler line\n".repeat(10000)}export module first ;\n`;
+        const compiler: string = writeStagedCompiler(dir, { preprocess, logArgs: argsLog });
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        deepStrictEqual(result.generated, [source]);
+        // Nothing was extracted from an ambiguous output: the compilation
+        // was in place, where the compiler names its output itself.
+        const invocations: string[][] = fs.readFileSync(argsLog, "utf8").split(/\r?\n/).filter((line: string): boolean => line !== "")
+            .map((line: string): string[] => JSON.parse(line) as string[]);
+        strictEqual(invocations.length, 2);
+        ok(invocations[1].includes("--module_interface"), "expected an in-place compilation");
+        strictEqual(invocations[1].includes("--create_module_interface"), false);
+    });
+
     it('falls back to the output directory when the compiler ignores the staged output request', async () => {
         const dir: string = makeTempDir();
         const first: string = path.join(dir, "first.cppm");
@@ -3173,6 +3212,39 @@ describe('module file generation configuration invalidation', () => {
         fs.writeFileSync(srcVendor, "vendor-local");
         const afterLocalShadow: ModuleFileGenerationResult = await generateModuleFiles(options, [source], targetDir, () => {});
         deepStrictEqual(afterLocalShadow.generated, [source]);
+    });
+
+    it('treats a unit with future-dated inputs as current once its unchanged inputs were compiled successfully', async () => {
+        // A clock-skewed source or dependency must not keep a unit stale
+        // until the clock catches up: the output is known to have been
+        // built from exactly the current inputs.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const header: string = path.join(dir, "api.h");
+        fs.writeFileSync(header, "#define API 1\n");
+        fs.writeFileSync(source, "export module math;\n#include \"api.h\"\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined };
+        deepStrictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated, [source]);
+
+        // The source and its header get a modification time a day ahead.
+        const future: Date = new Date(Date.now() + 24 * 3600 * 1000);
+        fs.utimesSync(source, future, future);
+        fs.utimesSync(header, future, future);
+        // Without the record of the successful compilation only the
+        // timestamps are known: they say stale.
+        strictEqual(await moduleFileNeedsRegeneration(source, dir), true);
+        // The generation knows what its output was built from: the inputs
+        // are unchanged, so the unit is current -- not regenerated on every
+        // run.
+        const current: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(current.generated, []);
+        deepStrictEqual(current.skipped, [source]);
+
+        // A real change to a future-dated dependency is still detected.
+        fs.writeFileSync(header, "#define API 2\n");
+        fs.utimesSync(header, future, future);
+        const rebuilt: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(rebuilt.generated, [source]);
     });
 
     it('excludes own outputs from the watched dependencies when the search path uses a symbolic link spelling', async () => {

@@ -355,7 +355,9 @@ async function writeHeaderRecordingModuleCompiler(headers: string[], logFile: st
             "#!/bin/sh",
             'source=""',
             'for a in "$@"; do source="$a"; done',
-            `module="$(grep -m 1 '^export module' "$source" | awk '{print $3}' | tr -d ';')"`,
+            // The LAST declaration, like the Windows variant below: a
+            // conditionally ambiguous unit resolves to the one at the end.
+            `module="$(grep '^export module' "$source" | tail -n 1 | awk '{print $3}' | tr -d ';')"`,
             `if [ -f "${fixturesDir}/$module.eifc" ]; then cp "${fixturesDir}/$module.eifc" "$PWD/$module.eifc"; else cp "${fixturesDir}/math.eifc" "$PWD/$module.eifc"; fi`,
             `echo "--" >> "${logFile}"`,
             `echo "$source" >> "${logFile}"`,
@@ -429,7 +431,7 @@ async function writeStagedModuleCompiler(counterFile: string): Promise<void> {
             '  shift',
             'done',
             `echo invoked>>"${counterFile}"`,
-            `module="$(grep -m 1 '^export module' "$source" | awk '{print $3}' | tr -d ';')"`,
+            `module="$(grep '^export module' "$source" | tail -n 1 | awk '{print $3}' | tr -d ';')"`,
             '[ -z "$output" ] && output="$PWD/$module.eifc"',
             `if [ -f "${fixturesDir}/$module.eifc" ]; then cp "${fixturesDir}/$module.eifc" "$output"; else cp "${fixturesDir}/math.eifc" "$output"; fi`,
             'touch "$output"',
@@ -898,6 +900,58 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             fs.rmSync(outsideDir, { recursive: true, force: true });
             await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the in-workspace symlink test were restored");
+        }
+    });
+
+    test("a header included through an in-workspace symbolic link to a file of an unwatched extension is watched", async function(): Promise<void> {
+        // VS Code's workspace watcher matches extensions: "linked_api.h" is
+        // covered by its glob, its TARGET "linked_api_target.inc" is not. A
+        // change to the target is reported for the target -- by its real
+        // path -- so the link's name does not help: the dependency needs a
+        // per-file watcher, like a header of an unwatched extension.
+        const target: string = path.join(workspacePath(), "linked_api_target.inc");
+        const link: string = path.join(workspacePath(), "linked_api.h");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const originalSource: string = await util.readFileText(mathSource);
+        let edited: boolean = false;
+        try {
+            fs.writeFileSync(target, "#define LINKED_API 1\n");
+            try {
+                fs.symlinkSync(target, link, "file");
+            } catch (error) {
+                // Creating a file symbolic link needs a privilege Windows
+                // does not grant everywhere.
+                if ((error as NodeJS.ErrnoException).code !== "EPERM") {
+                    throw error;
+                }
+                console.warn("    Dynamically skipping the in-workspace file link test: creating a file symbolic link is not permitted here.");
+                return;
+            }
+            // The unit acquires the dependency through the link; the
+            // regeneration its own change triggers compiles it.
+            const beforeUnitEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#include "linked_api.h"\n\n${originalSource}`);
+            edited = true;
+            await awaitModuleFileRegeneration(mathModuleFile, beforeUnitEdit, "after the unit acquired a header through an in-workspace symbolic link");
+            // Editing the TARGET (of the unwatched extension) triggers a
+            // regeneration.
+            const beforeTargetEdit: number = mtimeOfMathModule();
+            await util.writeFileText(target, "#define LINKED_API 2\n");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeTargetEdit, "after the target of an in-workspace symbolic link changed");
+        } finally {
+            // Restore the unit and remove the link and its target: the
+            // regeneration the restore triggers finishes before the test
+            // returns.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            fs.rmSync(link, { force: true });
+            fs.rmSync(target, { force: true });
+            if (edited) {
+                await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+                await awaitGenerationIdle("after the sources of the in-workspace file link test were restored");
+            }
         }
     });
 

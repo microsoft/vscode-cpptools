@@ -1615,12 +1615,17 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
      */
     previousDependencies?: string[];
     /**
-     * The input fingerprint recorded at the last generation (a content hash
-     * over the source and its resolved inputs). A mismatch means the output
-     * was built from different input contents than the current ones, even
-     * when every modification time claims otherwise (clock skew, copied or
-     * preserved timestamps): the stale output is regenerated instead of
-     * being reused.
+     * The input fingerprint recorded at the last SUCCESSFUL compilation (a
+     * content hash over the source and its resolved inputs). A mismatch
+     * means the output was built from different input contents than the
+     * current ones, even when every modification time claims otherwise
+     * (clock skew, copied or preserved timestamps): the stale output is
+     * regenerated instead of being reused. A MATCH means the output was
+     * built from exactly the current inputs: the unit is current then,
+     * whatever the modification times claim -- a source or dependency with
+     * a future timestamp (clock skew) must not keep the unit stale until the
+     * clock catches up. The timestamps are compared only when no
+     * fingerprint was recorded.
      */
     previousFingerprint?: string;
     /**
@@ -1652,13 +1657,23 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
 
 /**
  * Determine whether the module interface file for the given interface source
- * is missing or older than the source or any of its dependencies and
- * therefore needs to be (re)generated into targetDir. Returns true when the
- * module name cannot be determined from the source, so the compiler gets the
- * final say. The scan options provide the include directories and forced
- * include files (from the module compiler arguments) used to resolve
- * dependencies; an include that cannot be resolved through the source
- * directory or the include directories conservatively triggers regeneration.
+ * needs to be (re)generated into targetDir. Returns true when the module
+ * name cannot be determined from the source, so the compiler gets the final
+ * say. The scan options provide the include directories and forced include
+ * files (from the module compiler arguments) used to resolve dependencies;
+ * an include that cannot be resolved through the source directory or the
+ * include directories conservatively triggers regeneration.
+ *
+ * The inputs' CONTENT decides first: the output is stale when it is not the
+ * one the last generation produced (its recorded identity differs), when the
+ * resolved dependencies or the set of unresolved includes differ from the
+ * ones recorded, or when the input fingerprint differs from the one recorded
+ * at the last successful compilation. Only when no fingerprint was recorded
+ * (nothing is known about the contents the output was built from) do the
+ * modification times decide: the unit is stale when the source or any
+ * dependency is newer than the module interface file. A unit whose recorded
+ * fingerprint matches its current inputs is current even when a timestamp is
+ * in the future: the output was built from exactly these inputs.
  *
  * unresolvedDependenciesAreStale (default true) controls how dependencies
  * whose freshness cannot be established are handled: an include that cannot
@@ -1667,10 +1682,9 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
  * regeneration (once per run). Callers re-checking a unit that was already
  * successfully compiled in the same run pass false: an unresolved dependency
  * cannot become "newer" (there is no file to compare against), so it must
- * not invalidate the unit again; only actual dependency changes (files newer
- * than the module interface file) trigger a rebuild. Without this, a unit
- * with an include inside `#if 0` (which is scanned, not preprocessed) would
- * be recompiled in every pass of every run.
+ * not invalidate the unit again; only actual dependency changes trigger a
+ * rebuild. Without this, a unit with an include inside `#if 0` (which is
+ * scanned, not preprocessed) would be recompiled in every pass of every run.
  */
 export async function moduleFileNeedsRegeneration(interfaceFilePath: string, targetDir: string, options?: ModuleFileStalenessOptions): Promise<boolean> {
     const treatUnresolvedAsStale: boolean = options?.unresolvedDependenciesAreStale ?? true;
@@ -1687,12 +1701,6 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
     const moduleFile: string = path.join(targetDir, `${moduleFileName}.eifc`);
     try {
         const moduleFileStat: fs.Stats = await fs.promises.stat(moduleFile);
-        // The unit is stale when the source or any dependency is newer than
-        // the generated module interface file.
-        const sourceStat: fs.Stats = await fs.promises.stat(interfaceFilePath);
-        if (moduleFileStat.mtimeMs < sourceStat.mtimeMs) {
-            return true;
-        }
         const previousOutputIdentity: OutputIdentity | undefined = options?.previousOutputIdentity;
         if (previousOutputIdentity !== undefined) {
             const outputIdentityMatchesRecord: boolean = await outputIdentityMatches(moduleFile, previousOutputIdentity);
@@ -1756,6 +1764,14 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
             // stale output.
             return true;
         }
+        // With a recorded fingerprint that matches, the output was built
+        // from exactly the current inputs and the unit is current; the
+        // modification times are consulted only when no fingerprint was
+        // recorded.
+        const timestampsDecide: boolean = options?.previousFingerprint === undefined;
+        if (timestampsDecide && moduleFileStat.mtimeMs < (await fs.promises.stat(interfaceFilePath)).mtimeMs) {
+            return true;
+        }
         for (const dependency of scan.dependencies) {
             const dependencyStat: fs.Stats | undefined = await fs.promises.stat(dependency).catch(() => undefined);
             if (dependencyStat === undefined) {
@@ -1771,7 +1787,7 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
                 // not invalidate the unit.
                 continue;
             }
-            if (moduleFileStat.mtimeMs < dependencyStat.mtimeMs) {
+            if (timestampsDecide && moduleFileStat.mtimeMs < dependencyStat.mtimeMs) {
                 return true;
             }
         }
@@ -3824,21 +3840,26 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
  * Run the RESOLVED compiler executable (see invokeCompiler): batch files
  * (".cmd"/".bat") on Windows go through cmd.exe, everything else is spawned
  * directly. With `extract`, the output is not captured as a whole (a
- * preprocess-only pass can emit megabytes): the stream is scanned for the
- * pattern over a rolling window instead, and the first match's first group
- * is reported as `extracted` -- unless the output matches a second time, in
+ * preprocess-only pass can emit megabytes): each incoming chunk is searched
+ * in its entirety for the pattern, and the first match's first group is
+ * reported as `extracted` -- unless the output matches a second time, in
  * which case nothing is.
  */
 function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: string,
     lockLost?: () => Promise<boolean>, extract?: RegExp): Promise<CompilerInvocationResult> {
     return new Promise<CompilerInvocationResult>((resolve) => {
         let output: string = "";
-        // The extraction state: a rolling window over the output, the first
+        // The extraction state: the unmatched tail of the output, the first
         // match, and whether a second one followed (see invokeCompiler).
-        let extractionWindow: string = "";
+        // The tail is the output's last -- possibly partial -- line: a match
+        // begins at a line start, so nothing before it can complete a match.
+        let extractionTail: string = "";
         let extracted: string | undefined;
+        let extractionAmbiguous: boolean = false;
+        const extractor: RegExp | undefined = extract === undefined ? undefined
+            : new RegExp(extract.source, extract.flags.includes("g") ? extract.flags : `${extract.flags}g`);
         const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
-            if (extract === undefined) {
+            if (extractor === undefined) {
                 output += chunk.toString();
                 // Bound the captured output.
                 if (output.length > 16384) {
@@ -3846,21 +3867,31 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                 }
                 return;
             }
-            // The window stays small: a match is a single short line.
-            extractionWindow = (extractionWindow + chunk.toString()).slice(-4096);
+            if (extractionAmbiguous) {
+                return;
+            }
+            // The complete incoming output is searched -- a declaration near
+            // the beginning of a large chunk must not be cut off -- and only
+            // the unmatched tail is retained for the next chunk.
+            const text: string = extractionTail + chunk.toString();
+            let searchFrom: number = 0;
             for (;;) {
-                const match: RegExpMatchArray | null = extractionWindow.match(extract);
+                extractor.lastIndex = searchFrom;
+                const match: RegExpExecArray | null = extractor.exec(text);
                 if (match === null) {
-                    return;
+                    break;
                 }
                 if (extracted !== undefined) {
                     // A second match in the output.
                     extracted = undefined;
+                    extractionAmbiguous = true;
                     return;
                 }
                 extracted = match[1];
-                extractionWindow = extractionWindow.substring((match.index ?? 0) + match[0].length);
+                searchFrom = match.index + match[0].length;
             }
+            const unmatched: string = text.substring(searchFrom);
+            extractionTail = unmatched.substring(unmatched.lastIndexOf("\n") + 1);
         };
 
         let child: ChildProcess;
