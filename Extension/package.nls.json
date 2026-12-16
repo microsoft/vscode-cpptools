@@ -558,6 +558,12 @@
             "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
         ]
     },
+    "c_cpp.configuration.alwaysShowConfigurationInStatusBar.markdownDescription": {
+        "message": "If `true`, the active C/C++ configuration is always shown in the status bar, even when the active editor is not a C/C++ file.",
+        "comment": [
+            "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
+        ]
+    },
     "c_cpp.configuration.workspaceParsingPriority.markdownDescription": {
         "message": "Controls whether parsing of the non-active workspace files uses sleeps to avoid using 100% CPU. The values `highest`/`high`/`medium`/`low` correspond to approximately 100/75/50/25% CPU usage.",
         "comment": [
