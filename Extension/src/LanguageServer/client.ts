@@ -58,7 +58,7 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, symbolicLinksOnPath, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
 import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { Offered, WatcherHandover, WatcherOwner } from './watcherHandover';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
@@ -3818,7 +3818,35 @@ export class DefaultClient implements Client {
             vscode.workspace.getConfiguration('files', this.rootFolder?.uri).get<{ [pattern: string]: boolean }>('watcherExclude'),
             this.rootFolder?.uri.fsPath,
             process.platform !== "linux");
+        // The symbolic links on the paths of the dependencies and of the
+        // units, as entries of their own (see symbolicLinksOnPath): a file
+        // reached through a link is watched at its REAL path below, which
+        // reports the edits of the file it leads to -- not the link's
+        // replacement. Pointed at another file, the link denotes different
+        // contents without any watched file changing, so the link itself is
+        // watched: its replacement, or its deletion, schedules a
+        // regeneration, whose scan sees the new contents. Judged by the
+        // link's OWN path: the workspace watcher reports the replacement of
+        // a link inside the workspace whose name has a watched extension
+        // (the event names the link), not that of a link of another
+        // extension, of a link outside the workspace, nor that of a
+        // DIRECTORY link (no extension) -- although the file it leads to
+        // may be covered by its own name.
+        const linkEntries: Set<string> = new Set<string>();
+        const watchLinksOnPathOf: (filePath: string) => void = (filePath: string): void => {
+            for (const link of symbolicLinksOnPath(filePath)) {
+                const watcherExcluded: boolean = this.isWatcherExcluded(link);
+                if (watcherExcluded) {
+                    polledInputs.add(link);
+                }
+                if (!this.isLinkEntryCoveredByWorkspaceWatcher(link, watcherExcluded)) {
+                    linkEntries.add(link);
+                    wanted.add(link);
+                }
+            }
+        };
         for (const dependency of dependencies) {
+            watchLinksOnPathOf(dependency);
             const watcherExcluded: boolean = this.isWatcherExcluded(dependency);
             if (watcherExcluded) {
                 polledInputs.add(dependency);
@@ -3835,6 +3863,7 @@ export class DefaultClient implements Client {
             }
         }
         for (const interfaceFile of interfaceFiles) {
+            watchLinksOnPathOf(interfaceFile);
             const watcherExcluded: boolean = this.isWatcherExcluded(interfaceFile);
             if (watcherExcluded) {
                 polledInputs.add(interfaceFile);
@@ -3926,11 +3955,14 @@ export class DefaultClient implements Client {
         // directory (a configured include directory that a build creates
         // later), a recursive watcher must replace it, or the files that
         // appear inside are never seen and the generated modules go stale.
+        // A symbolic link is watched as the ENTRY it is even where it leads
+        // to a directory (see linkEntries): a recursive watcher at the
+        // link's spelling would not report the link's replacement.
         const plan: { dispose: string[]; create: Map<string, boolean> } = planDependencyWatchers(
             wanted,
             new Map<string, boolean>(Array.from(this.moduleFileDependencyWatchers,
                 ([watchedPath, watcher]: [string, ModuleDependencyWatcher]): [string, boolean] => [watchedPath, watcher.isDirectory])),
-            (watchedPath: string): boolean => fs.existsSync(watchedPath) && fs.statSync(watchedPath).isDirectory());
+            (watchedPath: string): boolean => !linkEntries.has(watchedPath) && fs.existsSync(watchedPath) && fs.statSync(watchedPath).isDirectory());
         for (const watchedPath of plan.dispose) {
             this.moduleFileDependencyWatchers.get(watchedPath)?.watcher.dispose();
             this.moduleFileDependencyWatchers.delete(watchedPath);
@@ -4087,6 +4119,24 @@ export class DefaultClient implements Client {
         // VS Code excludes "files.watcherExclude" paths from its recursive
         // watchers: such a file raises no event in the workspace watcher.
         return this.isPathInWorkspace(realPath) && !watcherExcluded;
+    }
+
+    /**
+     * Whether the workspace module file watcher reports a change to a
+     * symbolic link ENTRY itself (see updateModuleFileDependencyWatchers) --
+     * unlike isModuleDependencyCoveredByWorkspaceWatcher, this is decided
+     * by the link's own path, since the event of its replacement names the
+     * link, not what it leads to: by the link's extension (a directory link
+     * has none) and by its lexical containment in the workspace (VS Code's
+     * watcher is rooted at the workspace folder, which a link outside it is
+     * not reported from).
+     */
+    private isLinkEntryCoveredByWorkspaceWatcher(link: string, watcherExcluded: boolean): boolean {
+        const watchedExtensions: string[] = [...moduleInterfaceExtensions, ...headerFileExtensions];
+        if (!watchedExtensions.some((watchedExtension: string): boolean => watchedExtension === path.extname(link))) {
+            return false;
+        }
+        return this.isDiscoveredInWorkspace(link) && !watcherExcluded;
     }
 
     /**

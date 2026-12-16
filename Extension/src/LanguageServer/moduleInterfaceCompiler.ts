@@ -771,6 +771,36 @@ export function planDependencyWatchers(wanted: ReadonlySet<string>, existing: Re
 }
 
 /**
+ * The symbolic links a path goes through: the path itself when it is a
+ * link, and each of its ancestors that is one -- nearest first. A
+ * dependency or a unit reached through a link is watched at its REAL path
+ * (see updateModuleFileDependencyWatchers), which reports the edits of the
+ * file it leads to, not the link's replacement: pointed at another file, it
+ * denotes different contents without any file it was watched at changing.
+ * The links are therefore watched as entries of their own. A component that
+ * does not exist (any more) is not a link.
+ */
+export function symbolicLinksOnPath(filePath: string,
+    lstatSync: (resolvedPath: string) => fs.Stats = (resolvedPath: string): fs.Stats => fs.lstatSync(resolvedPath)): string[] {
+    const links: string[] = [];
+    let current: string = path.resolve(filePath);
+    for (;;) {
+        try {
+            if (lstatSync(current).isSymbolicLink()) {
+                links.push(current);
+            }
+        } catch {
+            // Not there (any more), or not accessible: not a link to watch.
+        }
+        const parent: string = path.dirname(current);
+        if (parent === current) {
+            return links;
+        }
+        current = parent;
+    }
+}
+
+/**
  * Whether the given path is one of the generator's own artifacts in the
  * target directory: a file from the given artifact set (a module interface
  * file the generator produces, or a compiler by-product of one of its
@@ -3777,6 +3807,92 @@ function isOwnedByOtherUnit(moduleFile: string, interfaceFilePath: string,
     return false;
 }
 
+/** The state and the process group from a line of /proc/<pid>/stat. */
+export interface ProcStat {
+    /** The process's state letter ("R" running, "S" sleeping, "Z" a zombie, ...). */
+    state: string;
+    processGroup: number;
+}
+
+/**
+ * The state and the process group from a line of /proc/<pid>/stat, whose
+ * shape is "<pid> (<comm>) <state> <ppid> <pgrp> ..."; the command name in
+ * parentheses may hold spaces and parentheses of its own, so the fields are
+ * read after the LAST closing one. Undefined when the line is not one.
+ */
+export function parseProcStat(stat: string): ProcStat | undefined {
+    const end: number = stat.lastIndexOf(")");
+    if (end === -1) {
+        return undefined;
+    }
+    const fields: string[] = stat.substring(end + 2).split(" ");
+    if (fields.length < 3 || !/^\d+$/.test(fields[2]) || fields[0].length === 0) {
+        return undefined;
+    }
+    return { state: fields[0], processGroup: Number(fields[2]) };
+}
+
+/** Whether the states of the system's processes can be read this way (Linux with /proc). */
+const hasProcStat: boolean = process.platform === "linux" && fs.existsSync("/proc/self/stat");
+
+/** The last look at the members of a process group that still existed (see processGroupIsRunning). */
+let lastMemberScan: { at: number; running: boolean } | undefined;
+
+/**
+ * Whether a process that can still RUN is left in the given process group
+ * (the compiler's: it was started as its own group, see
+ * invokeResolvedCompiler). That the group is gone is the cheap answer; on
+ * Linux its members are told apart. A process that ended but that nobody
+ * waited for yet (a zombie) is still a member, although nothing in it can
+ * run -- or write an output -- any more: a normal init waits for the
+ * children it inherits at once, but a container whose first process does
+ * not keeps them, and a compiler wrapper that leaves a finished background
+ * job behind would cost every invocation its timeout there. Elsewhere the
+ * group's existence is all that can be told.
+ */
+async function processGroupIsRunning(pgid: number): Promise<boolean> {
+    try {
+        process.kill(-pgid, 0);
+    } catch {
+        return false;
+    }
+    if (!hasProcStat) {
+        return true;
+    }
+    // The states of all processes are read no more often than this: a
+    // look is a walk of /proc, and the group is polled far more often.
+    const now: number = Date.now();
+    if (lastMemberScan !== undefined && now - lastMemberScan.at < processTreeTimeouts.memberScanIntervalMs) {
+        return lastMemberScan.running;
+    }
+    // While the look is in flight, and when it finds no member although the
+    // group exists (it ended in the meantime, or /proc does not show it),
+    // nothing is known: running.
+    lastMemberScan = { at: now, running: true };
+    let entries: string[];
+    try {
+        entries = await fs.promises.readdir("/proc");
+    } catch {
+        return true;
+    }
+    const stats: string[] = await Promise.all(entries
+        .filter((entry: string): boolean => /^\d+$/.test(entry))
+        .map((pid: string): Promise<string> => fs.promises.readFile(`/proc/${pid}/stat`, "utf8").catch((): string => "")));
+    let sawMember: boolean = false;
+    for (const stat of stats) {
+        const member: ProcStat | undefined = parseProcStat(stat);
+        if (member === undefined || member.processGroup !== pgid) {
+            continue;
+        }
+        sawMember = true;
+        if (member.state !== "Z") {
+            return true;
+        }
+    }
+    lastMemberScan.running = !sawMember;
+    return lastMemberScan.running;
+}
+
 /**
  * Terminate the compiler process itself, and -- on POSIX -- the process
  * group it started (what it started on Windows is terminated afterwards
@@ -4096,12 +4212,12 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     }
                 } else {
                     // The compiler ran in its own process group (see the
-                    // spawn above): it is empty once everything the compiler
-                    // started has ended. (A process that left the group
-                    // cannot be attributed to the compilation.)
-                    try {
-                        process.kill(-child.pid, 0);
-                    } catch {
+                    // spawn above): once it holds nothing that can still
+                    // run, nothing of it can write any more. (A process that
+                    // left the group cannot be attributed to the
+                    // compilation.)
+                    const groupStillRunning: boolean = await processGroupIsRunning(child.pid);
+                    if (!groupStillRunning) {
                         break;
                     }
                 }

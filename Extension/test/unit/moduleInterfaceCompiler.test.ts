@@ -32,9 +32,11 @@ import {
     parseModuleFileCandidates,
     parseModuleFileName,
     parseModuleName,
+    parseProcStat,
     planDependencyWatchers,
     planOutputLockRetry,
     realPathOf,
+    symbolicLinksOnPath,
     waitForFilesReleased
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
 import { ProcessRoot, TrackedProcess, WindowsProcessTree } from '../../src/LanguageServer/processTree';
@@ -3025,6 +3027,55 @@ describe('module file generation configuration invalidation', () => {
         }
     });
 
+    (process.platform === "linux" ? it : it.skip)('does not wait for a process the compiler left behind that already ended and was not waited for (a zombie)', async (): Promise<void> => {
+        // A zombie is still a member of the compiler's process group, but
+        // nothing in it can run -- or write an output -- any more. A normal
+        // init waits for the children it inherits at once; a container whose
+        // first process does not keeps them, and a wrapper that leaves a
+        // finished background job behind would cost every invocation its
+        // timeout there. The invocation must settle as soon as the group
+        // holds nothing but zombies. (Kept alive by a process that LEFT the
+        // group and never waits for it: python3, where available.)
+        const python: child_process.SpawnSyncReturns<Buffer> = child_process.spawnSync("python3", ["-c", "import os"], { stdio: "ignore" });
+        if (python.error !== undefined || python.status !== 0) {
+            // Without python3 the zombie cannot be made: nothing to test here.
+            return;
+        }
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const scriptPath: string = path.join(dir, "zombieLeavingCompiler.sh");
+        fs.writeFileSync(scriptPath, [
+            "#!/bin/sh",
+            "# Keeps a process of this group that already ended, never waited for,",
+            "# while leaving the group itself: the group ends up holding a zombie only.",
+            "python3 -c '",
+            "import os, time",
+            "pid = os.fork()",
+            "if pid == 0:",
+            "    os._exit(0)",
+            "os.setsid()",
+            "time.sleep(10)",
+            "' >/dev/null 2>&1 </dev/null &",
+            "echo fake > math.eifc",
+            "exit 0"
+        ].join("\n"));
+        fs.chmodSync(scriptPath, "755");
+        const originalTimeoutMs: number = compilerInvocationTimeouts.timeoutMs;
+        compilerInvocationTimeouts.timeoutMs = 6000;
+        try {
+            const startedAt: number = Date.now();
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: scriptPath, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            const elapsedMs: number = Date.now() - startedAt;
+            strictEqual(result.failed.length, 0, `the invocation waited for a process that cannot run any more: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            ok(elapsedMs < compilerInvocationTimeouts.timeoutMs, `the invocation took ${elapsedMs} ms`);
+        } finally {
+            compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
+        }
+    });
+
     it('takes over a lock whose holder process is dead and heartbeat is aging', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -3792,5 +3843,49 @@ describe('module file generation configuration invalidation', () => {
         // deleted, once after (its identities changed to the fallback).
         const invocations: number = parseInt(fs.readFileSync(stateFile, "utf8").trim(), 10);
         strictEqual(invocations, 3);
+    });
+});
+
+describe('symbolic links on a path', () => {
+    /** An lstat for a file system in which exactly the given paths are symbolic links, and under "/nowhere" nothing exists. */
+    function lstatWithLinks(links: string[]): (resolvedPath: string) => fs.Stats {
+        const nowhere: string = path.resolve("/nowhere");
+        return (resolvedPath: string): fs.Stats => {
+            if (resolvedPath === nowhere || resolvedPath.startsWith(`${nowhere}${path.sep}`)) {
+                throw new Error("ENOENT");
+            }
+            return { isSymbolicLink: (): boolean => links.includes(resolvedPath) } as unknown as fs.Stats;
+        };
+    }
+
+    it('finds the links a path goes through, nearest first', () => {
+        // A header behind a link to a directory.
+        const linked: string = path.resolve("/ws/linked");
+        deepStrictEqual(symbolicLinksOnPath("/ws/linked/api.h", lstatWithLinks([linked])), [linked]);
+        // A link of the file itself.
+        const fileLink: string = path.resolve("/ws/api.inc");
+        deepStrictEqual(symbolicLinksOnPath("/ws/api.inc", lstatWithLinks([fileLink])), [fileLink]);
+        // Both, and a second link below the first.
+        const nested: string = path.resolve("/ws/linked/nested");
+        deepStrictEqual(symbolicLinksOnPath("/ws/linked/nested/api.h", lstatWithLinks([linked, nested])), [nested, linked]);
+    });
+
+    it('finds nothing where no component is a link, and nothing in a path that does not exist', () => {
+        deepStrictEqual(symbolicLinksOnPath("/ws/api.h", lstatWithLinks([])), []);
+        deepStrictEqual(symbolicLinksOnPath("/nowhere/api.h", lstatWithLinks([path.resolve("/ws/api.h")])), []);
+    });
+});
+
+describe('process states from /proc/<pid>/stat', () => {
+    it('reads the state and the process group whatever the command name holds', () => {
+        deepStrictEqual(parseProcStat("1234 (node) S 1 1234 1234 0 -1 4194560 100 0 0 0"), { state: "S", processGroup: 1234 });
+        deepStrictEqual(parseProcStat("42 (a (weird) name) Z 1 7 7 0 -1 0 0 0 0"), { state: "Z", processGroup: 7 });
+        deepStrictEqual(parseProcStat("5 ((x)) ) R 1 0 5 0 -1 0 0 0 0"), { state: "R", processGroup: 0 });
+    });
+
+    it('takes what is not such a line for no process', () => {
+        strictEqual(parseProcStat(""), undefined);
+        strictEqual(parseProcStat("1234 node S 1 1234 1234"), undefined);
+        strictEqual(parseProcStat("1234 (node) S 1 not-a-number 1234"), undefined);
     });
 });

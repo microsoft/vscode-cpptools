@@ -259,14 +259,12 @@ function lateIncludeDirectory(): string {
     return path.join(os.tmpdir(), "cpptools-cppmodules-late-include");
 }
 
-// Delete the late include directory and its contents. Note that
-// "checkFileExistsSync" is true for files only, and that "deleteDirectory"
-// removes an empty directory only.
+// Delete the late include directory with whatever it holds. Several tests
+// put their own files there (see the during-generation tests), and a run
+// that was interrupted may have left any of them behind: a leftover must
+// not fail the next run's setup -- which would skip the whole suite.
 async function removeLateIncludeDirectory(): Promise<void> {
-    await util.deleteFile(path.join(lateIncludeDirectory(), "late.h"));
-    if (fs.existsSync(lateIncludeDirectory())) {
-        await util.deleteDirectory(lateIncludeDirectory());
-    }
+    fs.rmSync(lateIncludeDirectory(), { recursive: true, force: true });
 }
 
 // Write the fake module interface "compiler": a script that produces the
@@ -955,6 +953,119 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
     });
 
+    /** Removes a link to a directory -- not what it points to. */
+    function removeDirectoryLink(linkedDir: string): void {
+        if (process.platform === "win32") {
+            fs.rmdirSync(linkedDir);
+        } else {
+            fs.unlinkSync(linkedDir);
+        }
+    }
+
+    test("a header reached through an in-workspace directory symlink is noticed when the link is pointed at another directory", async function(): Promise<void> {
+        // The dependency is recorded at the link's spelling
+        // ("retargeted/api.h"), and watched at the REAL path of the file it
+        // led to -- in the first directory. Pointing the link at a second
+        // directory changes the contents the unit includes without any
+        // watched file changing, and the replacement of the link is
+        // reported for the LINK (a directory link: no extension the
+        // workspace watcher's globs cover), not for anything it leads to.
+        // The link is therefore watched as the entry it is.
+        const firstDir: string = path.join(os.tmpdir(), `cpptools-cppmodules-retargeted-header-first-${process.pid}`);
+        const secondDir: string = path.join(os.tmpdir(), `cpptools-cppmodules-retargeted-header-second-${process.pid}`);
+        const linkedDir: string = path.join(workspacePath(), "retargeted");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const originalSource: string = await util.readFileText(mathSource);
+        try {
+            fs.mkdirSync(firstDir, { recursive: true });
+            fs.writeFileSync(path.join(firstDir, "api.h"), "#define LINKED_API 1\n");
+            fs.mkdirSync(secondDir, { recursive: true });
+            fs.writeFileSync(path.join(secondDir, "api.h"), "#define LINKED_API 2\n");
+            fs.symlinkSync(firstDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
+            // The unit acquires the dependency through the link; the
+            // regeneration its own change triggers compiles it.
+            const beforeUnitEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#include "retargeted/api.h"\n\n${originalSource}`);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeUnitEdit, "after the unit acquired a header through an in-workspace directory symlink");
+            // The link is pointed at the second directory: the unit now
+            // includes other contents, which must regenerate it.
+            const beforeRetarget: number = mtimeOfMathModule();
+            removeDirectoryLink(linkedDir);
+            fs.symlinkSync(secondDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeRetarget, "after the directory symlink was pointed at another directory");
+        } finally {
+            // Restore the unit, remove the link and the directories, and
+            // let the regeneration the restore triggers finish.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            if (fs.existsSync(linkedDir)) {
+                removeDirectoryLink(linkedDir);
+            }
+            fs.rmSync(firstDir, { recursive: true, force: true });
+            fs.rmSync(secondDir, { recursive: true, force: true });
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the sources of the retargeted directory link test were restored");
+        }
+    });
+
+    test("a header included through an in-workspace symbolic link of an unwatched extension is noticed when the link is pointed at another file", async function(): Promise<void> {
+        // "linked_api.inc" is a link whose NAME no glob of the workspace
+        // watcher covers, although the files it leads to are covered by
+        // theirs: an edit of the target is reported at its real path, but
+        // the replacement of the link is reported under the link's name
+        // only.
+        const firstTarget: string = path.join(workspacePath(), "linked_api_first.h");
+        const secondTarget: string = path.join(workspacePath(), "linked_api_second.h");
+        const link: string = path.join(workspacePath(), "linked_api.inc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const originalSource: string = await util.readFileText(mathSource);
+        let edited: boolean = false;
+        try {
+            fs.writeFileSync(firstTarget, "#define LINKED_API 1\n");
+            fs.writeFileSync(secondTarget, "#define LINKED_API 2\n");
+            try {
+                fs.symlinkSync(firstTarget, link, "file");
+            } catch (error) {
+                // Creating a file symbolic link needs a privilege Windows
+                // does not grant everywhere.
+                if ((error as NodeJS.ErrnoException).code !== "EPERM") {
+                    throw error;
+                }
+                console.warn("    Dynamically skipping the retargeted file link test: creating a file symbolic link is not permitted here.");
+                return;
+            }
+            // The unit acquires the dependency through the link; the
+            // regeneration its own change triggers compiles it.
+            const beforeUnitEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#include "linked_api.inc"\n\n${originalSource}`);
+            edited = true;
+            await awaitModuleFileRegeneration(mathModuleFile, beforeUnitEdit, "after the unit acquired a header through an in-workspace symbolic link of an unwatched extension");
+            // The link is pointed at the second file: the unit now includes
+            // other contents, which must regenerate it.
+            const beforeRetarget: number = mtimeOfMathModule();
+            fs.rmSync(link, { force: true });
+            fs.symlinkSync(secondTarget, link, "file");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeRetarget, "after the symbolic link was pointed at another file");
+        } finally {
+            // Restore the unit and remove the link and its targets: the
+            // regeneration the restore triggers finishes before the test
+            // returns.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            fs.rmSync(link, { force: true });
+            fs.rmSync(firstTarget, { force: true });
+            fs.rmSync(secondTarget, { force: true });
+            if (edited) {
+                await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+                await awaitGenerationIdle("after the sources of the retargeted file link test were restored");
+            }
+        }
+    });
+
     test("a module interface unit reached through an in-workspace directory symlink is watched", async function(): Promise<void> {
         // VS Code's file search follows directory symlinks: a unit behind
         // "linked" (a link to a directory outside the workspace) is
@@ -1555,9 +1666,7 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             if (fs.existsSync(excludedDirectory)) {
                 await util.deleteDirectory(excludedDirectory);
             }
-            if (fs.existsSync(lateIncludeDirectory())) {
-                await util.deleteDirectory(lateIncludeDirectory());
-            }
+            await removeLateIncludeDirectory();
             await util.deleteFile(logFile);
             await util.deleteFile(markerStartedFile);
             await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);

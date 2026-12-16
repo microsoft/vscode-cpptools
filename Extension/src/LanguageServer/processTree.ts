@@ -49,7 +49,7 @@ interface PendingRequest {
 }
 
 /** Timeouts of the process tree helper (overridable in tests). */
-export const processTreeTimeouts: { startMs: number; requestMs: number; firstStartWaitMs: number; observationIntervalMs: number; drainIntervalMs: number; restartDelayMs: number } = {
+export const processTreeTimeouts: { startMs: number; requestMs: number; firstStartWaitMs: number; observationIntervalMs: number; drainIntervalMs: number; memberScanIntervalMs: number; restartDelayMs: number } = {
     /** How long the helper may take to come up. */
     startMs: 15000,
     /** How long a single query may take. */
@@ -71,6 +71,13 @@ export const processTreeTimeouts: { startMs: number; requestMs: number; firstSta
     observationIntervalMs: 50,
     /** How often the processes a compiler left behind are checked once it exited itself. */
     drainIntervalMs: 50,
+    /**
+     * How often, at most, the members of a process group that still exists
+     * are told apart on Linux (see processGroupIsRunning in
+     * moduleInterfaceCompiler): a look is a walk of /proc, and the group is
+     * polled far more often.
+     */
+    memberScanIntervalMs: 200,
     /**
      * How long a helper that failed to come up is not tried again: a
      * missing or broken PowerShell must not be started over and over by
