@@ -4,9 +4,12 @@
  * ------------------------------------------------------------------------------------------ */
 
 import { ChildProcess, spawn } from 'child_process';
-import { ok, strictEqual } from 'node:assert';
+import { EventEmitter } from 'events';
+import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert';
 import { afterEach, describe, it } from 'mocha';
-import { ProcessRoot, processTreeTimeouts, TrackedProcess, WindowsProcessTree } from '../../src/LanguageServer/processTree';
+import { PassThrough } from 'stream';
+import proxyquire = require('proxyquire');
+import { ProcessRoot, processTreeTimeouts, TrackedProcess, TreeQuery, WindowsProcessTree } from '../../src/LanguageServer/processTree';
 
 // The helper is Windows-only.
 const describeOnWindows: (title: string, callback: () => void) => void = process.platform === 'win32' ? describe : describe.skip;
@@ -15,6 +18,89 @@ function delay(ms: number): Promise<void> {
     return new Promise<void>((resolve: () => void): void => {
         setTimeout(resolve, ms);
     });
+}
+
+/** Waits (bounded) until the condition holds. */
+async function waitUntil(condition: () => boolean, message: string): Promise<void> {
+    const deadline: number = Date.now() + 5000;
+    while (!condition() && Date.now() < deadline) {
+        await delay(5);
+    }
+    ok(condition(), message);
+}
+
+/**
+ * A scripted stand-in for the helper process: the test feeds the helper's
+ * output in chunks of its choosing, and ends it when it wants to. The
+ * process tree module is loaded with it in place of the spawn of the real
+ * helper (see loadWithFakeHelpers), so these tests need no PowerShell.
+ */
+class FakeHelper extends EventEmitter {
+    public readonly stdout: PassThrough = new PassThrough();
+    public readonly stdin: PassThrough = new PassThrough();
+    /** The request lines written to the helper. */
+    public readonly requests: string[] = [];
+    private pendingInput: string = "";
+    private dead: boolean = false;
+
+    constructor() {
+        super();
+        this.stdin.on("data", (chunk: Buffer | string): void => {
+            this.pendingInput += chunk.toString();
+            let end: number = this.pendingInput.indexOf("\n");
+            while (end >= 0) {
+                const line: string = this.pendingInput.substring(0, end);
+                this.pendingInput = this.pendingInput.substring(end + 1);
+                if (line !== "") {
+                    this.requests.push(line);
+                }
+                end = this.pendingInput.indexOf("\n");
+            }
+        });
+    }
+
+    /** The helper prints a chunk of its output. */
+    public say(chunk: string): void {
+        this.stdout.write(chunk);
+    }
+
+    /** The helper ends (as killing it makes it): once, like a process does. */
+    public die(): void {
+        if (!this.dead) {
+            this.dead = true;
+            this.emit("exit", 1, null);
+        }
+    }
+
+    public unref(): void {
+        // Nothing to take out of this process's liveness accounting.
+    }
+
+    public kill(): boolean {
+        setImmediate((): void => this.die());
+        return true;
+    }
+}
+
+/** The process tree module with every helper replaced by a FakeHelper, and the helpers started so far. */
+interface FakedProcessTree {
+    module: { WindowsProcessTree: typeof WindowsProcessTree; processTreeTimeouts: typeof processTreeTimeouts };
+    spawned: FakeHelper[];
+}
+
+function loadWithFakeHelpers(): FakedProcessTree {
+    const spawned: FakeHelper[] = [];
+    const module: FakedProcessTree['module'] = proxyquire.noCallThru()(
+        '../../src/LanguageServer/processTree', {
+            child_process: {
+                spawn: (): ChildProcess => {
+                    const helper: FakeHelper = new FakeHelper();
+                    spawned.push(helper);
+                    return helper as unknown as ChildProcess;
+                }
+            }
+        });
+    return { module, spawned };
 }
 
 /** Whether a process with the given id is running. */
@@ -202,6 +288,86 @@ describeOnWindows("the Windows process tree helper", () => {
         const retryAfter: number = (helper as unknown as { retryAfter: number }).retryAfter;
         ok(retryAfter > Date.now(), "a failed start should not be retried immediately");
         await strictRejects(helper.liveDescendants({ pid: process.pid, created: "" }, new Map<number, TrackedProcess>()), /not tried again yet/);
+    });
+});
+
+describe("the process tree helper's output stream", () => {
+    /** Waits until the helper received its count-th request line, and returns it. */
+    async function awaitRequest(helper: FakeHelper, count: number): Promise<string> {
+        await waitUntil((): boolean => helper.requests.length >= count, `request ${count} did not reach the helper`);
+        return helper.requests[count - 1];
+    }
+
+    it("recognizes the greeting although its line end is split between two chunks", async () => {
+        // The helper's output is read in chunks of arbitrary size: the
+        // "\r\n" that ends a line can arrive as "\r" and "\n".
+        const { module, spawned } = loadWithFakeHelpers();
+        const ready: Promise<boolean> = module.WindowsProcessTree.shared.whenReady();
+        await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+        spawned[0].say("ready\r");
+        await delay(20);
+        spawned[0].say("\n");
+        strictEqual(await ready, true, "the helper was not recognized as ready");
+    });
+
+    it("recognizes a response although its line ends are split between chunks", async () => {
+        const { module, spawned } = loadWithFakeHelpers();
+        const originalRequestMs: number = module.processTreeTimeouts.requestMs;
+        module.processTreeTimeouts.requestMs = 2000;
+        try {
+            const helper: WindowsProcessTree = module.WindowsProcessTree.shared;
+            const ready: Promise<boolean> = helper.whenReady();
+            await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+            spawned[0].say("ready\r\n");
+            strictEqual(await ready, true, "the helper was not recognized as ready");
+            const query: Promise<TreeQuery> = helper.liveDescendants({ pid: 1, created: "" }, new Map<number, TrackedProcess>());
+            await awaitRequest(spawned[0], 1);
+            // Every line end of the response split after its "\r".
+            spawned[0].say("123 456\r");
+            spawned[0].say("\n7");
+            spawned[0].say("89 999\r\nend\r");
+            await delay(20);
+            spawned[0].say("\n");
+            deepStrictEqual((await query).live, [{ pid: 123, created: "456" }, { pid: 789, created: "999" }]);
+        } finally {
+            module.processTreeTimeouts.requestMs = originalRequestMs;
+        }
+    });
+
+    it("does not prefix the partial response of a helper that was given up on to its replacement's greeting", async () => {
+        // A helper that dies (or stops answering) half-way through a
+        // response is replaced by the next request. What it left in the
+        // buffer must go with it, or the replacement's greeting is never
+        // recognized -- and no helper ever is again.
+        const { module, spawned } = loadWithFakeHelpers();
+        const originalStartMs: number = module.processTreeTimeouts.startMs;
+        module.processTreeTimeouts.startMs = 1000;
+        try {
+            const helper: WindowsProcessTree = module.WindowsProcessTree.shared;
+            const ready: Promise<boolean> = helper.whenReady();
+            await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+            spawned[0].say("ready\r\n");
+            strictEqual(await ready, true, "the helper was not recognized as ready");
+            // A request whose answer never completes: the helper ends with
+            // the terminator half written (a line without its end stays in
+            // the buffer).
+            const interrupted: Promise<TreeQuery> = helper.liveDescendants({ pid: 1, created: "" }, new Map<number, TrackedProcess>());
+            await awaitRequest(spawned[0], 1);
+            spawned[0].say("123 456\r\nend");
+            spawned[0].die();
+            await rejects(interrupted, /exited/);
+            // The next request starts a replacement, whose greeting must
+            // be recognized on its own.
+            const next: Promise<TreeQuery> = helper.liveDescendants({ pid: 1, created: "" }, new Map<number, TrackedProcess>());
+            await waitUntil((): boolean => spawned.length === 2, "the replacement helper was not started");
+            await delay(20);
+            spawned[1].say("ready\r\n");
+            await awaitRequest(spawned[1], 1);
+            spawned[1].say("789 999\r\nend\r\n");
+            deepStrictEqual((await next).live, [{ pid: 789, created: "999" }]);
+        } finally {
+            module.processTreeTimeouts.startMs = originalStartMs;
+        }
     });
 });
 

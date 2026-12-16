@@ -1258,6 +1258,54 @@ describe('module file generation configuration invalidation', () => {
         }
     });
 
+    it('continues the PATH search past a non-executable file of the command\'s name on Linux and macOS', async () => {
+        // A regular file is not necessarily executable on Linux and macOS.
+        // When an earlier directory on PATH holds a non-executable "eccp"
+        // and a later one the real compiler, the command resolves to the
+        // latter: the search goes on past the former, as it does when the
+        // command is spawned. It used to stop at the former, and the
+        // invocation failed with EACCES.
+        if (process.platform === "win32") {
+            return;
+        }
+        const earlyDir: string = makeTempDir();
+        const laterDir: string = makeTempDir();
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(path.join(earlyDir, "eccp"), "#!/bin/sh\necho wrong > \"$PWD/math.eifc\"\nexit 0\n");
+        fs.chmodSync(path.join(earlyDir, "eccp"), 0o644);
+        fs.writeFileSync(path.join(laterDir, "eccp"), "#!/bin/sh\necho fake > \"$PWD/math.eifc\"\nexit 0\n");
+        fs.chmodSync(path.join(laterDir, "eccp"), 0o755);
+        const originalPath: string | undefined = process.env.PATH;
+        const options: ModuleCompilerOptions = { compilerPath: "eccp", extraArgs: [], cppStandard: undefined };
+        try {
+            process.env.PATH = `${earlyDir}${path.delimiter}${laterDir}${path.delimiter}${originalPath ?? ""}`;
+            const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+            strictEqual(result.failed.length, 0, `the compiler failed to launch: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            strictEqual(fs.readFileSync(path.join(dir, "math.eifc"), "utf8").trim(), "fake", "expected the output of the executable compiler further down PATH");
+
+            // Without an executable of that name anywhere on PATH, the
+            // non-executable file is not taken for the compiler either: the
+            // command is launched as configured, and fails as that does.
+            const otherDir: string = makeTempDir();
+            const otherSource: string = path.join(otherDir, "math.cppm");
+            fs.writeFileSync(otherSource, "export module math;\n");
+            process.env.PATH = `${earlyDir}${path.delimiter}${originalPath ?? ""}`;
+            const failed: ModuleFileGenerationResult = await generateModuleFiles(options, [otherSource], otherDir, () => {});
+            strictEqual(failed.failed.length, 1, "expected the launch of a command that is not executable anywhere to fail");
+            ok(/EACCES|ENOENT/.test(failed.failed[0].error), `expected the launch to fail with EACCES or ENOENT, got: ${JSON.stringify(failed.failed[0].error)}`);
+            strictEqual(fs.existsSync(path.join(otherDir, "math.eifc")), false);
+        } finally {
+            if (originalPath === undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = originalPath;
+            }
+        }
+    });
+
     it('publishes a staged module interface file atomically, with the output directory as the working directory', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");

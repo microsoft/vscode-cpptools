@@ -2169,7 +2169,10 @@ export async function getGenerationMetadataHash(targetDir: string): Promise<stri
  * ("./eccp", "tools/eccp") resolve against targetDir, not against the
  * extension host's working directory; bare command names are located on
  * PATH (honoring PATHEXT on Windows) -- except on Windows, where both
- * cmd.exe and CreateProcess search the working directory before PATH.
+ * cmd.exe and CreateProcess search the working directory before PATH. A
+ * candidate must be executable -- on Linux and macOS a regular file this
+ * user may execute --, so the search goes on past a file of that name that
+ * is not, as it does when the command is spawned.
  */
 async function resolveCompilerExecutablePath(compilerPath: string, targetDir: string): Promise<string | undefined> {
     if (path.isAbsolute(compilerPath)) {
@@ -2181,10 +2184,24 @@ async function resolveCompilerExecutablePath(compilerPath: string, targetDir: st
     const extensions: string[] = process.platform === "win32" && path.extname(compilerPath) === ""
         ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => ext.length > 0)
         : [""];
-    const isFileAt: (candidate: string) => Promise<boolean> = async (candidate): Promise<boolean> => {
+    // A candidate on PATH must be what the platform can execute: a regular
+    // file everywhere, and on Linux and macOS -- where a regular file is
+    // not necessarily executable -- one this user may execute. Otherwise a
+    // non-executable file of that name in an earlier directory would be
+    // taken for the compiler, and the invocation would fail with EACCES
+    // instead of the search going on, as it does when the command is
+    // spawned. (A path-qualified command is not searched for by the
+    // platform either: it is taken as it is, see above.)
+    const isExecutableFileAt: (candidate: string) => Promise<boolean> = async (candidate): Promise<boolean> => {
         try {
             const stat: fs.Stats = await fs.promises.stat(candidate);
-            return stat.isFile();
+            if (!stat.isFile()) {
+                return false;
+            }
+            if (process.platform !== "win32") {
+                await fs.promises.access(candidate, fs.constants.X_OK);
+            }
+            return true;
         } catch {
             return false;
         }
@@ -2192,7 +2209,7 @@ async function resolveCompilerExecutablePath(compilerPath: string, targetDir: st
     if (process.platform === "win32") {
         for (const ext of extensions) {
             const candidate: string = path.join(targetDir, `${compilerPath}${ext}`);
-            if (await isFileAt(candidate)) {
+            if (await isExecutableFileAt(candidate)) {
                 return candidate;
             }
         }
@@ -2202,7 +2219,7 @@ async function resolveCompilerExecutablePath(compilerPath: string, targetDir: st
     for (const dir of dirs) {
         for (const ext of extensions) {
             const candidate: string = path.join(dir, `${compilerPath}${ext}`);
-            if (await isFileAt(candidate)) {
+            if (await isExecutableFileAt(candidate)) {
                 return candidate;
             }
         }

@@ -365,6 +365,9 @@ export class WindowsProcessTree {
             return Promise.reject(new Error("the process tree helper is not tried again yet"));
         }
         this.ready = new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+            // Whatever a helper that was given up on left in the buffer
+            // (half a response) must not be prefixed to this one's greeting.
+            this.buffered = "";
             const script: string = Buffer.from(helperScript, "utf16le").toString("base64");
             let child: ChildProcess;
             try {
@@ -386,7 +389,14 @@ export class WindowsProcessTree {
                     failed(new Error("the process tree helper did not come up"));
                 }
             }, processTreeTimeouts.startMs);
+            let failedOnce: boolean = false;
             const failed = (error: Error): void => {
+                // Once: the start timer, an error and the exit can all
+                // report the same failure.
+                if (failedOnce) {
+                    return;
+                }
+                failedOnce = true;
                 clearTimeout(startTimer);
                 this.forget(child);
                 child.kill();
@@ -401,7 +411,11 @@ export class WindowsProcessTree {
                     // A superseded helper's output.
                     return;
                 }
-                this.buffered += chunk.replace(/\r\n/g, "\n");
+                // Line ends are normalized over the WHOLE buffer: a chunk
+                // can end between the "\r" and the "\n" of one, and a
+                // greeting or terminator left as "ready\r\n" or "end\r\n"
+                // would never be recognized.
+                this.buffered = `${this.buffered}${chunk}`.replace(/\r\n/g, "\n");
                 if (!greeted) {
                     const greeting: string = "ready\n";
                     if (!this.buffered.startsWith(greeting)) {
