@@ -559,7 +559,7 @@
         ]
     },
     "c_cpp.configuration.alwaysShowConfigurationInStatusBar.markdownDescription": {
-        "message": "If `true`, the active C/C++ configuration is always shown in the status bar, even when the active editor is not a C/C++ file.",
+        "message": "If `true`, the active C/C++ configuration is always shown in the status bar, even when the active editor is not a C/C++ file. This takes effect once the extension has been activated (for example, by opening a C/C++ file or a workspace containing `.vscode/c_cpp_properties.json`).",
         "comment": [
             "Markdown text between `` should not be translated or localized (they represent literal text) and the capitalization, spacing, and punctuation (including the ``) should not be altered."
         ]
