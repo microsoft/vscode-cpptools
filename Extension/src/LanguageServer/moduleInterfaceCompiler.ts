@@ -4152,6 +4152,10 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         };
 
         let child: ChildProcess;
+        // Taken before the process is started: it was created no earlier --
+        // the lower bound for its children while its own creation time is
+        // unknown (see ProcessRoot.started).
+        const startedAt: number = Date.now();
         // compilerPath is the RESOLVED executable (see invokeCompiler).
         const isCmdScript: boolean = process.platform === "win32" && /\.(cmd|bat)$/i.test(compilerPath);
         if (isCmdScript) {
@@ -4201,7 +4205,7 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         // when that was first seen (its "exit" event, or when it was
         // killed): from then on only what was created before that moment
         // counts as its own.
-        const root: ProcessRoot = { pid: child.pid ?? -1, created: "" };
+        const root: ProcessRoot = { pid: child.pid ?? -1, created: "", started: startedAt };
         const terminateTree: () => void = (): void => {
             if (termination === undefined) {
                 root.deadBy ??= Date.now();

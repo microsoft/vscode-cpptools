@@ -31,6 +31,16 @@ export interface ProcessRoot {
     pid: number;
     /** Its start time (UTC ticks), once the helper reported the process running; "" before. */
     created: string;
+    /**
+     * When the invocation requested the process's start (milliseconds since
+     * the epoch): it was created no earlier. The lower bound for what may be
+     * its children while its creation time is unknown (a wrapper that exited
+     * before it was ever observed) -- without it, nothing below its id could
+     * be told from what an earlier holder of the id left behind. Undefined
+     * (or 0) when it is not known: then nothing below the id is followed
+     * once the process ended.
+     */
+    started?: number;
     deadBy?: number;
 }
 
@@ -97,22 +107,29 @@ export const processTreeTimeouts: { startMs: number; requestMs: number; firstSta
  * Protocol: a request per line, a response of lines terminated by "end".
  *  - "q <entry>...": which running processes descend from the entries.
  *  - "k <entry>...": the same, and each of them is terminated.
- * An entry is "<pid>:<created>:<seenEnd>": the creation time the caller
- * recorded ("-" if none) and when the caller first saw the process ended, in
- * milliseconds (0 if never). A process id is only trusted while it is
- * certain: the entry's process is running under its id if it was never seen
- * ended -- the caller's handle on the process keeps its id from being given
- * away until the caller sees its exit -- and its creation time, if recorded,
- * is the one running now. Such a process, and everything below it, counts.
- * A process that was seen ended, or whose id another process holds by now,
- * is only the parent of the processes created no later than when it was
- * seen ended -- and before the process that holds its id now began, since
+ * An entry is "<pid>:<created>:<seenEnd>[:<notBefore>]": the creation time
+ * the caller recorded ("-" if none), when the caller first saw the process
+ * ended, in milliseconds (0 if never), and -- for a process whose creation
+ * time was not recorded -- when the caller started it, in milliseconds (0 if
+ * not known): it was created no earlier. A process id is only trusted while
+ * it is certain: the entry's process is running under its id if it was never
+ * seen ended -- the caller's handle on the process keeps its id from being
+ * given away until the caller sees its exit -- and its creation time, if
+ * recorded, is the one running now. Such a process, and everything below it,
+ * counts. A process that was seen ended, or whose id another process holds
+ * by now, is only the parent of the processes created no later than when it
+ * was seen ended -- and before the process that holds its id now began, since
  * those below that one are its own. And nothing created before the process
  * that holds an id began is that process's child: it was left behind by an
- * earlier holder of the id. A process that already ended is still followed
- * (until now, below its creation time if that was recorded): it may have
- * left processes behind that outlive it. A recorded process seen ended for
- * the first time is reported as "gone <pid>"; the running ones as
+ * earlier holder of the id. That needs a LOWER bound for the process: its
+ * recorded creation time, or else the moment its start was requested. A
+ * process that ended with neither -- never seen running, and not known when
+ * it began -- is not followed at all: what is below its id may as well be an
+ * earlier holder's, and an unknown creation time must not authorize
+ * termination by process id alone. A process that already ended is still
+ * followed when its creation time is known (until now): it may have left
+ * processes behind that outlive it. A recorded process seen ended for the
+ * first time is reported as "gone <pid>"; the running ones as
  * "<pid> <created>" (the compiler's own process included).
  * The helper exits when its input ends, so it never outlives this process.
  */
@@ -192,11 +209,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             $accepted = New-Object 'System.Collections.Generic.List[object]'
             for ($index = 1; $index -lt $parts.Length; ++$index) {
                 $fields = $parts[$index] -split ':'
-                if ($fields.Length -ne 3 -or $fields[0] -eq '') { continue }
+                if ($fields.Length -lt 3 -or $fields[0] -eq '') { continue }
                 $recordedId = [int]$fields[0]
                 $recordedCreated = $fields[1]
                 $since = [long]0
                 if ($recordedCreated -ne '-') { $since = [long]$recordedCreated; $knownCreated[$recordedId] = $since }
+                # When the caller started a process of an unknown creation time: it was created no earlier.
+                $notBefore = [long]0
+                if ($fields.Length -ge 4 -and $fields[3] -ne '0') { $notBefore = $epochTicks + [long]$fields[3] * 10000 }
                 $seenEnd = [long]0
                 if ($fields[2] -ne '0') { $seenEnd = $epochTicks + [long]$fields[2] * 10000 }
                 $currentCreated = Get-CreationTime $recordedId
@@ -205,6 +225,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     # Running, never seen ended, and the recorded process (or with nothing recorded to tell it apart).
                     $accepted.Add(@([int]$recordedId, $currentCreated))
                     $frontier.Add(@([uint32]$recordedId, $forever, [long]$currentCreated))
+                } elseif ($recordedCreated -eq '-' -and $notBefore -eq 0) {
+                    # Ended with nothing that tells when it began: what is below its id may be an earlier holder's. Not followed.
+                    continue
                 } else {
                     # Ended, or its id belongs to another process by now.
                     $limit = $seenEnd
@@ -216,6 +239,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                         # Another process holds the id: what started after that one began is its own.
                         $limit = [long]$currentCreated
                     }
+                    if ($recordedCreated -eq '-') { $since = $notBefore }
                     $frontier.Add(@([uint32]$recordedId, $limit, $since))
                 }
             }
@@ -230,11 +254,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     $seen[[int]$kid] = $true
                     $kidCreated = Get-CreationTime ([int]$kid)
                     if ($kidCreated -eq '') {
-                        # Already ended. The entry is a child of a process that held the parent's id (as far as the bounds above go),
-                        # so what it started is still looked for, until now: below its own creation time, if that was recorded, else below the parent's.
-                        $kidSince = $since
-                        if ($knownCreated.ContainsKey([int]$kid)) { $kidSince = $knownCreated[[int]$kid] }
-                        $frontier.Add(@([uint32]$kid, $now, $kidSince))
+                        # Already ended. Followed only when its creation time was recorded (it was seen running): what is below an id
+                        # whose holder's beginning is unknown may be an earlier holder's. Then what it started is still looked for, until now.
+                        if (-not $knownCreated.ContainsKey([int]$kid)) { continue }
+                        $frontier.Add(@([uint32]$kid, $now, $knownCreated[[int]$kid]))
                         continue
                     }
                     if ([long]$kidCreated -lt $since -or [long]$kidCreated -gt $limit) {
@@ -587,7 +610,7 @@ export class WindowsProcessTree {
 
 /** The root and the recorded processes of a request, in the helper's format. */
 function requestArguments(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): string {
-    const arguments_: string[] = [`${root.pid}:${root.created || "-"}:${root.deadBy ?? 0}`];
+    const arguments_: string[] = [`${root.pid}:${root.created || "-"}:${root.deadBy ?? 0}:${root.started ?? 0}`];
     for (const [pid, tracked] of known) {
         arguments_.push(`${pid}:${tracked.created}:${tracked.deadBy ?? 0}`);
     }

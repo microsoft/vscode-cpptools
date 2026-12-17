@@ -3,7 +3,7 @@
  * See 'LICENSE' in the project root for license information.
  * ------------------------------------------------------------------------------------------ */
 
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execSync, spawn } from 'child_process';
 import { EventEmitter } from 'events';
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert';
 import { afterEach, describe, it } from 'mocha';
@@ -113,6 +113,15 @@ function isRunning(pid: number): boolean {
     }
 }
 
+/** The processes whose parent is the given one, as the system reports them -- independently of the helper. */
+function childrenOf(pid: number): number[] {
+    const output: string = execSync(
+        `powershell.exe -NoProfile -NonInteractive -Command "@(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { $_.ProcessId }) -join ','"`,
+        { encoding: "utf8" });
+    const trimmed: string = output.trim();
+    return trimmed === "" ? [] : trimmed.split(",").map((pidText: string): number => Number(pidText));
+}
+
 /**
  * A process that lives for a few seconds with a child of its own (cmd.exe
  * running ping), so that a tree of two is on the system. The direct child
@@ -194,6 +203,49 @@ describeOnWindows("the Windows process tree helper", () => {
         ownRecord.set(unrelated.pid, { pid: unrelated.pid, created: liveQuery.live[0].created });
         const found = await helper.liveDescendants({ pid: 1, created: "" }, ownRecord);
         deepStrictEqualPids(found, [unrelated.pid, liveQuery.live[1].pid], `the recorded process and its child should be found by its own creation time: ${JSON.stringify(found)}`);
+    });
+
+    it("does not follow what is below the id of an ended process whose creation time is unknown", async () => {
+        // A wrapper that exits before it was ever observed leaves nothing
+        // that tells when its process began. Its id may have belonged to an
+        // earlier process whose children survive -- their parent id is the
+        // dead one --, and without a lower bound those could not be told
+        // from the wrapper's own: nothing below such an id is reported or
+        // terminated. The moment the process was started is such a bound:
+        // only what was created after it counts.
+        // A process that exits at once and leaves a child behind: the
+        // child's parent id is its (dead) parent's.
+        const leaver: ChildProcess = spawn("cmd.exe", ["/d", "/s", "/c", '"start "" /b ping -n 12 127.0.0.1 >nul"'], { stdio: "ignore", windowsVerbatimArguments: true });
+        const leaverPid: number | undefined = leaver.pid;
+        await new Promise<void>((resolve: () => void): void => {
+            leaver.on("exit", (): void => resolve());
+        });
+        ok(leaverPid !== undefined, "the process was not started");
+        const survivors: number[] = childrenOf(leaverPid);
+        strictEqual(survivors.length, 1, `expected the child the ended process left behind, got ${JSON.stringify(survivors)}`);
+        try {
+            const helper: WindowsProcessTree = WindowsProcessTree.shared;
+            strictEqual(await helper.whenReady(), true, "the helper did not come up");
+            // No lower bound: the id alone authorizes nothing.
+            const unknown: ProcessRoot = { pid: leaverPid, created: "", deadBy: Date.now() };
+            deepStrictEqual((await helper.terminate(unknown, new Map<number, TrackedProcess>())).length, 0,
+                "the children an earlier holder of the id left behind were taken for the ended process's");
+            deepStrictEqual(childrenOf(leaverPid), survivors, "the children an earlier holder of the id left behind were terminated");
+            // The moment the process was started as the lower bound -- here
+            // after the child began: nothing below it either.
+            const bounded: ProcessRoot = { pid: leaverPid, created: "", started: Date.now(), deadBy: Date.now() };
+            deepStrictEqual((await helper.terminate(bounded, new Map<number, TrackedProcess>())).length, 0,
+                "a child created before the process was started was taken for the ended process's");
+            deepStrictEqual(childrenOf(leaverPid), survivors, "a child created before the process was started was terminated");
+        } finally {
+            for (const survivor of survivors) {
+                try {
+                    process.kill(survivor);
+                } catch {
+                    /* already gone */
+                }
+            }
+        }
     });
 
     it("reports a recorded process as gone once it ended", async () => {
