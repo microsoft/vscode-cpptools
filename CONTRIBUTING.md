@@ -17,7 +17,7 @@
 * [**LanguageServer/client.ts**](Extension/src/LanguageServer/client.ts) handles various language server functionality.
 * [**LanguageServer/configurations.ts**](Extension/src/LanguageServer/configurations.ts) handles functionality related to **c_cpp_properties.json**.
 * [**telemetry.ts**](Extension/src/telemetry.ts): Telemetry data gets sent to either `logLanguageServerEvent` or `logDebuggerEvent`.
-* The Tag Parser (symbol database) doesn't automatically expand macros, so the [**cpp.hint**](Extension/cpp.hint) file contains definitions of macros that should be expanded in order for symbols to be parsed correctly.
+* The Tag Parser (symbol database) doesn't automatically expand macros, so the [**cpp.hint**](Extension/bin/cpp.hint) file contains definitions of macros that should be expanded in order for symbols to be parsed correctly.
 
 ## String Localization
 
