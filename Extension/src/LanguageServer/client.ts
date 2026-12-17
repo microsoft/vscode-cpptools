@@ -3267,8 +3267,24 @@ export class DefaultClient implements Client {
             // IntelliSense refresh afterwards depends on the language server,
             // which may be restarting, so it stays OUTSIDE the chain: it does
             // not block the next queued generation.
+            const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
             this.generateModuleInterfaceFilesOnChain()
                 .then(async (generationResult: ModuleFileGenerationResult) => {
+                    if (this.moduleFileGeneration !== generationSettings) {
+                        // This client was disposed while its run was queued
+                        // or running (the clients were recreated after a
+                        // generation with the language server stopped, or
+                        // after a crash): nothing of the run's is applied
+                        // here. The recreated client examines the outputs
+                        // itself, and what is remembered about them -- the
+                        // external locks and the restart backoff -- is its
+                        // to build on: a disposed client's run reporting
+                        // "nothing in use" (it examined nothing) used to
+                        // clear that, and the recreated client then stopped
+                        // the language server again for a file another
+                        // process holds.
+                        return;
+                    }
                     if (generationResult.lockContended === true) {
                         // Another extension host process owned the target
                         // directory (the lock wait timed out or the lock was
@@ -3350,7 +3366,12 @@ export class DefaultClient implements Client {
     private async generateModuleInterfaceFiles(languageServerStopped: boolean = false): Promise<ModuleFileGenerationResult> {
         const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
         if (!generationSettings) {
-            return { generated: [], skipped: [], failed: [], removed: [], outputsInUse: [] };
+            // Not a client that generates -- disposed (its successor took
+            // over: the clients were recreated), or one that cannot: a run
+            // of it examined NOTHING, the outputs included (no
+            // outputsInUse: an empty list would be taken for "none is in
+            // use" and clear what is remembered about the outputs).
+            return { generated: [], skipped: [], failed: [], removed: [] };
         }
         if (!this.rootRealPath) {
             // No workspace folder is open (e.g. a single file window): there
@@ -3500,7 +3521,15 @@ export class DefaultClient implements Client {
         DefaultClient.moduleFileQueuedOutputEvents = [];
         for (const key of queued) {
             if (!touched.has(key)) {
-                this.scheduleModuleFileRegeneration();
+                if (this.moduleFileGeneration !== undefined) {
+                    this.scheduleModuleFileRegeneration();
+                } else {
+                    // The client was disposed while the run was in flight:
+                    // its successor requests the regeneration (see
+                    // moduleFileRegenerationPending), as a handed-over
+                    // watcher does for an owner that does not generate yet.
+                    DefaultClient.moduleFileRegenerationPending = true;
+                }
             }
         }
         if (touched.size === 0) {

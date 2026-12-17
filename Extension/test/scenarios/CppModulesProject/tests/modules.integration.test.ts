@@ -71,6 +71,16 @@ function toPosixPath(path: string): string {
     return path.replace(/\\/g, '/');
 }
 
+/** Whether a process with the given id is running. */
+function isProcessRunning(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 // The (empty) fake compiler binaries are checked in with the scenario assets,
 // following the SimpleCppProject pattern, so that the language server does not
 // probe a real compiler and the tests stay deterministic across machines.
@@ -2175,6 +2185,113 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await util.deleteFile(probeHeader);
             await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the external-lock test with unknowable dependencies were restored");
+        }
+    });
+
+    windowsOnlyIt("does not stop the language server again for a file another process keeps open because a regeneration the replaced client had queued found nothing in use", async function(): Promise<void> {
+        // The regeneration with the language server stopped recreates the
+        // clients. A regeneration the replaced client had queued on the
+        // shared generation chain by then runs after that, and examines
+        // nothing. It must not report "nothing in use": that cleared what
+        // the stopped-server regeneration had remembered about the file
+        // another process keeps open -- its lock and the retry --, and the
+        // recreated client then stopped the language server again for that
+        // file.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const fixturesDir: string = moduleFilesDir();
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const originalSource: string = await util.readFileText(mathSource);
+        const originalScript: string = await util.readFileText(compilerScript);
+        const editedSource: string = `${originalSource}\n// edited while another process keeps the module interface file open\n`;
+        const monitor: ReturnType<typeof startLanguageServerMonitor> = startLanguageServerMonitor();
+        const { serverPids, awaitServerPids } = monitor;
+        // The other process: it holds the file until the release file exists.
+        const releaseFile: string = path.join(workspacePath(), "build", "release-output-holder");
+        let holderExited: Promise<void> = Promise.resolve();
+        try {
+            await awaitServerPids(1, "before the test");
+            // A compiler that takes its time (about five seconds per unit):
+            // the regeneration with the stopped language server then stays
+            // on the generation chain long enough for a regeneration to be
+            // queued behind it.
+            await util.writeFileText(compilerScript,
+                `@echo off\r\ncopy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul\r\nfor %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul\r\nping -n 6 127.0.0.1 >nul\r\n`);
+
+            // The other process takes the module interface file.
+            const holding: child_process.ChildProcess = child_process.spawn("powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-Command",
+                    `$f = [System.IO.File]::Open('${mathModuleFile}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+                    `while (-not (Test-Path -LiteralPath '${releaseFile}')) { Start-Sleep -Milliseconds 100 }; $f.Close()`],
+                { stdio: ["ignore", "pipe", "ignore"] });
+            holderExited = new Promise<void>((resolve: () => void) => holding.on("exit", () => resolve()));
+            await new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+                holding.stdout?.setEncoding("utf8");
+                holding.stdout?.on("data", (data: string) => {
+                    if (data.includes("held")) {
+                        resolve();
+                    }
+                });
+                holding.on("error", reject);
+                holding.on("exit", (code: number | null) => reject(new Error(`the other process exited before it held the file (${code})`)));
+            });
+
+            // The module changes: its regeneration finds the file in use,
+            // and the language server is stopped for it after the quiet
+            // period. The server that is running now is the one to go.
+            const serversBeforeEdit: number = serverPids.size;
+            const serverBeforeTheStop: number | undefined = Array.from(serverPids).map(Number).find(isProcessRunning);
+            assert.ok(serverBeforeTheStop !== undefined, "expected a running language server");
+            const beforeEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, editedSource);
+
+            // The moment the language server is gone (the stop for the
+            // regeneration), the module changes once more: the client that
+            // is being replaced requests a regeneration, which the chain
+            // runs after the regeneration with the stopped language server
+            // -- the one that recreates the clients.
+            const stopDeadline: number = Date.now() + testHelpers.defaultTimeout;
+            while (isProcessRunning(serverBeforeTheStop) && Date.now() < stopDeadline) {
+                await testHelpers.delay(50);
+            }
+            assert.strictEqual(isProcessRunning(serverBeforeTheStop), false, "the language server was not stopped for the regeneration");
+            await util.writeFileText(mathSource, `${editedSource}// edited while the language server is stopped for the regeneration\n`);
+
+            // The stop attempt: the language server is restarted once; the
+            // file is still in use even with the language server stopped.
+            await awaitServerPids(serversBeforeEdit + 1, "after the stop attempt");
+            await testHelpers.delay(2000);
+            const serversAfterStopAttempt: number = serverPids.size;
+            assert.strictEqual(mtimeOfMathModule(), beforeEdit, "the module interface file is still held by the other process");
+
+            // No further stop while the other process keeps the file: the
+            // queued regeneration of the replaced client examined nothing,
+            // and must not have cleared the lock. (The window is longer than
+            // the restart cycle, which would stop the server about 13 s
+            // after the stop attempt.)
+            await testHelpers.delay(25000);
+            assert.strictEqual(serverPids.size, serversAfterStopAttempt,
+                "the language server was stopped again for a file another process keeps open");
+            assert.strictEqual(mtimeOfMathModule(), beforeEdit, "the module interface file is still held by the other process");
+
+            // The other process releases the file: the module is regenerated.
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await awaitModuleFileRegeneration(mathModuleFile, beforeEdit, "after the other process released the module interface file");
+        } finally {
+            // Release the other process, restore the compiler and the
+            // source, and let the regeneration the restore triggers finish
+            // before the next test.
+            monitor.stop();
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await util.deleteFile(releaseFile);
+            await util.writeFileText(compilerScript, originalScript);
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the sources of the queued-regeneration test were restored");
         }
     });
 
