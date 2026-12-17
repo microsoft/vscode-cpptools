@@ -993,6 +993,27 @@
                         "minimum": 500,
                         "maximum": 3000
                     },
+                    "C_Cpp.intelliSenseModuleSearchPath": {
+                        "type": "string",
+                        "description": "%c_cpp.configuration.intelliSenseModuleSearchPath.description%",
+                        "scope": "machine-overridable",
+                        "markdownDescription": "%c_cpp.configuration.intelliSenseModuleSearchPath.markdownDescription%"
+                    },
+                    "C_Cpp.intelliSenseModuleCompilerPath": {
+                        "type": "string",
+                        "description": "%c_cpp.configuration.intelliSenseModuleCompilerPath.description%",
+                        "scope": "machine-overridable",
+                        "markdownDescription": "%c_cpp.configuration.intelliSenseModuleCompilerPath.markdownDescription%"
+                    },
+                    "C_Cpp.intelliSenseModuleCompilerArgs": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "%c_cpp.configuration.intelliSenseModuleCompilerArgs.description%",
+                        "scope": "machine-overridable",
+                        "markdownDescription": "%c_cpp.configuration.intelliSenseModuleCompilerArgs.markdownDescription%"
+                    },
                     "C_Cpp.codeFolding": {
                         "type": "string",
                         "enum": [
