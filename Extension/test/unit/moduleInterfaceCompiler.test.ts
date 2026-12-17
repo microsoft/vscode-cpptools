@@ -3027,23 +3027,18 @@ describe('module file generation configuration invalidation', () => {
         }
     });
 
-    (process.platform === "linux" ? it : it.skip)('does not wait for a process the compiler left behind that already ended and was not waited for (a zombie)', async (): Promise<void> => {
-        // A zombie is still a member of the compiler's process group, but
-        // nothing in it can run -- or write an output -- any more. A normal
-        // init waits for the children it inherits at once; a container whose
-        // first process does not keeps them, and a wrapper that leaves a
-        // finished background job behind would cost every invocation its
-        // timeout there. The invocation must settle as soon as the group
-        // holds nothing but zombies. (Kept alive by a process that LEFT the
-        // group and never waits for it: python3, where available.)
+    /** Whether python3 can run here: the zombie of the tests below is kept by a python3 process. */
+    function python3Available(): boolean {
         const python: child_process.SpawnSyncReturns<Buffer> = child_process.spawnSync("python3", ["-c", "import os"], { stdio: "ignore" });
-        if (python.error !== undefined || python.status !== 0) {
-            // Without python3 the zombie cannot be made: nothing to test here.
-            return;
-        }
-        const dir: string = makeTempDir();
-        const source: string = path.join(dir, "math.cppm");
-        fs.writeFileSync(source, "export module math;\n");
+        return python.error === undefined && python.status === 0;
+    }
+
+    /**
+     * A wrapper (Linux) that leaves the compiler's process group holding a
+     * ZOMBIE only: a process of the group that already ended, which a
+     * process that left the group never waits for.
+     */
+    function writeZombieLeavingCompiler(dir: string): string {
         const scriptPath: string = path.join(dir, "zombieLeavingCompiler.sh");
         fs.writeFileSync(scriptPath, [
             "#!/bin/sh",
@@ -3061,6 +3056,26 @@ describe('module file generation configuration invalidation', () => {
             "exit 0"
         ].join("\n"));
         fs.chmodSync(scriptPath, "755");
+        return scriptPath;
+    }
+
+    (process.platform === "linux" ? it : it.skip)('does not wait for a process the compiler left behind that already ended and was not waited for (a zombie)', async (): Promise<void> => {
+        // A zombie is still a member of the compiler's process group, but
+        // nothing in it can run -- or write an output -- any more. A normal
+        // init waits for the children it inherits at once; a container whose
+        // first process does not keeps them, and a wrapper that leaves a
+        // finished background job behind would cost every invocation its
+        // timeout there. The invocation must settle as soon as the group
+        // holds nothing but zombies. (Kept alive by a process that LEFT the
+        // group and never waits for it: python3, where available.)
+        if (!python3Available()) {
+            // Without python3 the zombie cannot be made: nothing to test here.
+            return;
+        }
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const scriptPath: string = writeZombieLeavingCompiler(dir);
         const originalTimeoutMs: number = compilerInvocationTimeouts.timeoutMs;
         compilerInvocationTimeouts.timeoutMs = 6000;
         try {
@@ -3074,6 +3089,41 @@ describe('module file generation configuration invalidation', () => {
         } finally {
             compilerInvocationTimeouts.timeoutMs = originalTimeoutMs;
         }
+    });
+
+    (process.platform === "linux" ? it : it.skip)('still waits for a running process of the next invocation, right after one whose group held a zombie only', async (): Promise<void> => {
+        // The look at a group's members is remembered briefly -- for the
+        // group it was taken for ONLY. The zombie-only group of the first
+        // invocation must not make the next invocation's group look
+        // finished: its background writer is still running, and the
+        // invocation (and with it the generation lock) must not settle
+        // before it has written the output.
+        if (!python3Available()) {
+            return;
+        }
+        const dir: string = makeTempDir();
+        const zombieSource: string = path.join(dir, "math.cppm");
+        const writerSource: string = path.join(dir, "other.cppm");
+        fs.writeFileSync(zombieSource, "export module math;\n");
+        fs.writeFileSync(writerSource, "export module other;\n");
+        const zombieCompiler: string = writeZombieLeavingCompiler(dir);
+        // A wrapper that returns at once and leaves a background job that
+        // writes the output a second later.
+        const writerCompiler: string = path.join(dir, "lateWriter.sh");
+        fs.writeFileSync(writerCompiler, `#!/bin/sh\n(sleep 1; echo fake > "$PWD/other.eifc") >/dev/null 2>&1 &\nexit 0\n`);
+        fs.chmodSync(writerCompiler, "755");
+        const options: ModuleCompilerOptions = { compilerPath: zombieCompiler, extraArgs: [], cppStandard: undefined };
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [zombieSource], dir, () => {});
+        strictEqual(first.failed.length, 0, `the first invocation failed: ${first.failed.map(failure => failure.error).join("; ")}`);
+        // At once: an invocation whose group holds a process still running.
+        const startedAt: number = Date.now();
+        const second: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...options, compilerPath: writerCompiler }, [writerSource], dir, () => {});
+        const elapsedMs: number = Date.now() - startedAt;
+        strictEqual(second.failed.length, 0, `the running process was not waited for: ${second.failed.map(failure => failure.error).join("; ")}`);
+        deepStrictEqual(second.generated, [writerSource]);
+        ok(fs.existsSync(path.join(dir, "other.eifc")), "expected the output the running process writes");
+        ok(elapsedMs >= 900, `the invocation settled after ${elapsedMs} ms, before its process had written the output`);
     });
 
     it('takes over a lock whose holder process is dead and heartbeat is aging', async () => {

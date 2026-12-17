@@ -3835,8 +3835,22 @@ export function parseProcStat(stat: string): ProcStat | undefined {
 /** Whether the states of the system's processes can be read this way (Linux with /proc). */
 const hasProcStat: boolean = process.platform === "linux" && fs.existsSync("/proc/self/stat");
 
-/** The last look at the members of a process group that still existed (see processGroupIsRunning). */
-let lastMemberScan: { at: number; running: boolean } | undefined;
+/** A look at the members of one process group (see processGroupIsRunning). */
+interface MemberScan {
+    /** The group that was looked at. */
+    pgid: number;
+    at: number;
+    running: boolean;
+}
+
+/**
+ * The last look at the members of a process group that still existed (see
+ * processGroupIsRunning), kept for the group it was taken for ONLY: the
+ * answer for one invocation's group must not be taken for the next
+ * invocation's -- the next compiler gets a group of its own, and it may
+ * still hold a running process where the previous one held a zombie only.
+ */
+let lastMemberScan: MemberScan | undefined;
 
 /**
  * Whether a process that can still RUN is left in the given process group
@@ -3862,13 +3876,16 @@ async function processGroupIsRunning(pgid: number): Promise<boolean> {
     // The states of all processes are read no more often than this: a
     // look is a walk of /proc, and the group is polled far more often.
     const now: number = Date.now();
-    if (lastMemberScan !== undefined && now - lastMemberScan.at < processTreeTimeouts.memberScanIntervalMs) {
+    if (lastMemberScan !== undefined && lastMemberScan.pgid === pgid && now - lastMemberScan.at < processTreeTimeouts.memberScanIntervalMs) {
         return lastMemberScan.running;
     }
     // While the look is in flight, and when it finds no member although the
     // group exists (it ended in the meantime, or /proc does not show it),
-    // nothing is known: running.
-    lastMemberScan = { at: now, running: true };
+    // nothing is known: running. Only this look's own record is written
+    // below, after its awaits: another group's look may have replaced the
+    // remembered one meanwhile.
+    const scan: MemberScan = { pgid, at: now, running: true };
+    lastMemberScan = scan;
     let entries: string[];
     try {
         entries = await fs.promises.readdir("/proc");
@@ -3889,8 +3906,8 @@ async function processGroupIsRunning(pgid: number): Promise<boolean> {
             return true;
         }
     }
-    lastMemberScan.running = !sawMember;
-    return lastMemberScan.running;
+    scan.running = !sawMember;
+    return scan.running;
 }
 
 /**
