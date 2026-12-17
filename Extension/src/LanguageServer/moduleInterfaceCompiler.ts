@@ -2864,6 +2864,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // into the output directory instead: the remaining units are compiled in
     // place then, where that compiler's behavior is known.
     let compilerIgnoresOutputRequest: boolean = false;
+    // Whether a compilation of this run wrote the staged file it was asked
+    // for: the compiler is known to honor the request from then on, and the
+    // existing outputs need no longer be moved aside for protection before
+    // a staged compilation (see moveCandidateOutputsAside) -- the output is
+    // not touched before it is replaced by a single rename. Unknown
+    // (undefined) until a compilation answered it.
+    let compilerHonorsOutputRequest: boolean | undefined;
+    // Whether the preprocess-only pass (see the ambiguous declarations) was
+    // answered as such by this run's compiler: until it was, the probe may
+    // compile instead, and the existing outputs are protected like before
+    // an in-place compilation.
+    let preprocessPassHonored: boolean = false;
 
     // On Windows the processes a compiler leaves behind are tracked through
     // a helper of this process (see processTree.ts). It takes a moment to
@@ -3062,6 +3074,86 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                 }
             };
+            // On POSIX, an IN-PLACE write opens its output in binary write
+            // mode ("wb"), truncating an existing file: any process that
+            // still has the old file mapped (an exiting IntelliSense worker,
+            // or another window's language server sharing targetDir) would
+            // hit partial reads or SIGBUS. Moving pre-existing candidate
+            // outputs aside BEFORE anything is invoked keeps their old
+            // inodes intact while a fresh one is created; a candidate the
+            // invocation did not write gets its old file back afterwards
+            // (see settleMovedAsideOutputs). Windows needs none of this: a
+            // mapped file cannot be written there at all (the sharing
+            // violation reports it as in use). A candidate the unit imports
+            // itself stays where it is: the compiler reads it as an input.
+            const moveCandidateOutputsAside = async (outputsBefore: ReadonlyMap<string, OutputIdentity | undefined>,
+                importedCandidates: ReadonlySet<string>): Promise<Map<string, string>> => {
+                const movedAside: Map<string, string> = new Map<string, string>();
+                if (process.platform === "win32") {
+                    return movedAside;
+                }
+                let backupIndex: number = 0;
+                for (const [candidateFile, identityBefore] of outputsBefore) {
+                    if (identityBefore === undefined || importedCandidates.has(path.resolve(candidateFile))) {
+                        continue;
+                    }
+                    const backupFile: string = path.join(targetDir, `${moduleBackupPrefix}${process.pid}.${Date.now()}.${++backupIndex}.${path.basename(candidateFile)}`);
+                    try {
+                        await fs.promises.rename(candidateFile, backupFile);
+                        movedAside.set(candidateFile, backupFile);
+                    } catch {
+                        // If moving aside failed (e.g. file vanished), proceed directly.
+                    }
+                }
+                return movedAside;
+            };
+            // After an invocation: a candidate it wrote keeps its new file
+            // (the backup goes), one it did not write gets its old file
+            // back. Returns the candidates that were written.
+            const settleMovedAsideOutputs = async (movedAside: Map<string, string>, changed: string[], touched: string[]): Promise<string[]> => {
+                const written: string[] = [];
+                for (const [candidateFile, backupFile] of movedAside) {
+                    movedAside.delete(candidateFile);
+                    if (fs.existsSync(candidateFile)) {
+                        written.push(candidateFile);
+                        if (!changed.includes(candidateFile)) {
+                            changed.push(candidateFile);
+                        }
+                        if (!touched.includes(candidateFile)) {
+                            touched.push(candidateFile);
+                        }
+                        await fs.promises.unlink(backupFile).catch(() => undefined);
+                    } else {
+                        await fs.promises.rename(backupFile, candidateFile).catch(() => undefined);
+                    }
+                }
+                return written;
+            };
+            // The identities (size, mtime, AND content digest) of ALL the
+            // unit's candidate output files BEFORE anything is invoked --
+            // the preprocess probe below included: comparing them with the
+            // identities afterwards shows which files an invocation wrote.
+            // The digest matters because a timestamp-preserving wrapper can
+            // replace a file with different, same-sized content without
+            // changing either stat field -- which would make success
+            // verification reject a valid rebuild, and the failure cleanup
+            // leave a partial output behind. (A pre-existing file with a
+            // future mtime -- e.g. from a clock-skewed filesystem -- must
+            // never be mistaken for an output of this compilation, not even
+            // when spawning the compiler fails.)
+            const candidateOutputsBefore: Map<string, OutputIdentity | undefined> = new Map<string, OutputIdentity | undefined>();
+            for (const candidate of candidates) {
+                const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
+                candidateOutputsBefore.set(candidateFile, await statOutputIdentity(candidateFile));
+            }
+            // The compiler by-products (see getCompilerByProductFiles)
+            // BEFORE anything is invoked: the ones an invocation writes are
+            // removed afterwards. Only the stat fields are recorded -- a
+            // by-product is not an input, so there is no need to hash it.
+            const byProductsBefore: Map<string, fs.Stats | undefined> = new Map<string, fs.Stats | undefined>();
+            for (const byProduct of getCompilerByProductFiles(interfaceFilePath, targetDir)) {
+                byProductsBefore.set(byProduct, await fs.promises.stat(byProduct).catch(() => undefined));
+            }
             // The module whose interface the compiler builds decides where a
             // STAGED output is published, so it must be known beforehand.
             // For an unambiguous declaration it is the predicted name. For a
@@ -3077,11 +3169,30 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             let publishAs: string | undefined = predictedModuleFileName;
             if (ambiguousModuleUnits.has(interfaceFilePath)) {
                 publishAs = undefined;
-                const preprocessed: CompilerInvocationResult = await invokeCompiler(
-                    options.compilerPath, [...getEdgStandardArgs(options.cppStandard), "--modules", "--preprocess", ...options.extraArgs, interfaceFilePath],
-                    targetDir,
-                    (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned),
-                    new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "m"));
+                // Like an in-place compilation, the probe gets the existing
+                // candidate inodes protected (POSIX): a compiler that does
+                // not know the preprocess-only pass compiles the unit
+                // instead -- in place, truncating whatever has the
+                // candidates' names. Once the compiler answered the pass,
+                // nothing is moved.
+                const probeBackups: Map<string, string> = preprocessPassHonored ? new Map<string, string>()
+                    : await moveCandidateOutputsAside(candidateOutputsBefore, new Set<string>());
+                let preprocessed: CompilerInvocationResult;
+                try {
+                    preprocessed = await invokeCompiler(
+                        options.compilerPath, [...getEdgStandardArgs(options.cppStandard), "--modules", "--preprocess", ...options.extraArgs, interfaceFilePath],
+                        targetDir,
+                        (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned),
+                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "m"));
+                } finally {
+                    // A candidate the probe wrote keeps its new file -- the
+                    // compilation below replaces it --; the others get their
+                    // old files back. The identities of the written ones are
+                    // taken anew: the compilation compares against them.
+                    for (const candidateFile of await settleMovedAsideOutputs(probeBackups, [], [])) {
+                        candidateOutputsBefore.set(candidateFile, await statOutputIdentity(candidateFile));
+                    }
+                }
                 if (!await writeGenerationLockHeartbeat(lock)) {
                     return abortOnLostLock();
                 }
@@ -3089,15 +3200,16 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     const preprocessedName: string = moduleFileSpelling(normalizeModuleName(preprocessed.extracted));
                     if (candidates.includes(preprocessedName)) {
                         publishAs = preprocessedName;
+                        preprocessPassHonored = true;
                     }
                 }
             }
             if (publishAs !== undefined && publishAs !== predictedModuleFileName) {
                 await adoptModuleFileName(publishAs);
             }
-            // Snapshot the input revisions before the invocation: a save
-            // made while the compiler runs produces an output that does
-            // not reflect the current source, and the output's fresh
+            // Snapshot the input revisions before the compilation: a save
+            // made while the compiler runs produces an output that does not
+            // reflect the current source, and the output's fresh
             // timestamp would otherwise mask the change (the staleness
             // check compares mtimes). The unit is retried in that case.
             const inputSnapshot: InputSnapshot = await snapshotInputRevisions(
@@ -3105,31 +3217,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
             inputsChanged.delete(interfaceFilePath);
             outputOverwritten.delete(interfaceFilePath);
-            // The identities (size, mtime, AND content digest) of ALL the
-            // unit's candidate output files BEFORE the invocation:
-            // comparing them with the identities afterwards shows which
-            // files THIS invocation wrote. The digest matters because a
-            // timestamp-preserving wrapper can replace a file with
-            // different, same-sized content without changing either stat
-            // field -- which would make success verification reject a valid
-            // rebuild, and the failure cleanup leave a partial output
-            // behind. (A pre-existing file with a future mtime -- e.g. from
-            // a clock-skewed filesystem -- must never be mistaken for an
-            // output of this compilation, not even when spawning the
-            // compiler fails.)
-            const candidateOutputsBefore: Map<string, OutputIdentity | undefined> = new Map<string, OutputIdentity | undefined>();
-            for (const candidate of candidates) {
-                const candidateFile: string = path.join(targetDir, `${candidate}.eifc`);
-                candidateOutputsBefore.set(candidateFile, await statOutputIdentity(candidateFile));
-            }
-            // The compiler by-products (see getCompilerByProductFiles) BEFORE
-            // the invocation: the ones the invocation writes are removed
-            // afterwards. Only the stat fields are recorded -- a by-product
-            // is not an input, so there is no need to hash it.
-            const byProductsBefore: Map<string, fs.Stats | undefined> = new Map<string, fs.Stats | undefined>();
-            for (const byProduct of getCompilerByProductFiles(interfaceFilePath, targetDir)) {
-                byProductsBefore.set(byProduct, await fs.promises.stat(byProduct).catch(() => undefined));
-            }
+            // The candidate outputs the unit imports itself: inputs of its
+            // compilation, which stay where they are.
+            const importedCandidates: Set<string> = new Set<string>(inputSnapshot.dependencies.map((dependency: string): string => path.resolve(dependency)));
             const moduleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const expectedOutput: string = moduleFileName ? path.join(targetDir, `${moduleFileName}.eifc`) : "";
             // How this compilation's output reaches the output directory.
@@ -3151,14 +3241,20 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             const useStagedOutput: boolean = publishAs !== undefined && expectedOutput !== "" && !compilerIgnoresOutputRequest;
             const stagedOutput: string | undefined = useStagedOutput
                 ? path.join(await getStagingDirectory(targetDir, staging), path.basename(expectedOutput)) : undefined;
-            // On POSIX, an IN-PLACE compilation opens its output in binary
-            // write mode ("wb"), truncating an existing file: any process
-            // that still has the old file mapped (an exiting IntelliSense
-            // worker, or another window's language server sharing targetDir)
-            // would hit partial reads or SIGBUS. Moving pre-existing
-            // non-imported candidate outputs aside keeps their old inodes
-            // intact while the compiler creates a fresh inode; if the
-            // compiler does not write a candidate, its backup is moved back.
+            // Either way, the existing candidate outputs may be moved aside
+            // on POSIX before the compiler runs (see
+            // moveCandidateOutputsAside): a compiler that ignores the output
+            // request writes in place like an in-place compilation does, and
+            // would otherwise truncate a file another process may still
+            // have mapped -- another window's language server sharing the
+            // directory, even while this window's is stopped for the
+            // regeneration. For a staged compilation this lasts until the
+            // compiler proved that it honors the request (the first one of
+            // the run): a proven one does not touch the output before it is
+            // replaced by a single rename. (While an output is moved aside
+            // it is missing from the directory: a file not found is
+            // recovered from, a truncated mapping is not.) A candidate the
+            // compilation does not write gets its old file back.
             const movedAsideBackups: Map<string, string> = new Map<string, string>();
             let spawned: CompilerInvocationResult;
             const changedCandidateFiles: string[] = [];
@@ -3173,6 +3269,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned);
             try {
                 if (stagedOutput !== undefined) {
+                    if (compilerHonorsOutputRequest !== true) {
+                        for (const [candidateFile, backupFile] of await moveCandidateOutputsAside(candidateOutputsBefore, importedCandidates)) {
+                            movedAsideBackups.set(candidateFile, backupFile);
+                        }
+                    }
                     spawned = await invokeCompiler(
                         options.compilerPath, [...configuredArgs, "--create_module_interface", stagedOutput, interfaceFilePath], targetDir, lockLostDuringInvocation);
                     // Verify the lock ownership BEFORE processing the
@@ -3182,7 +3283,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         await fs.promises.unlink(stagedOutput).catch(() => undefined);
                         return abortOnLostLock();
                     }
-                    if (spawned.error === undefined && fs.existsSync(stagedOutput)) {
+                    const stagedFileWritten: boolean = spawned.error === undefined && fs.existsSync(stagedOutput);
+                    if (stagedFileWritten) {
+                        compilerHonorsOutputRequest = true;
+                    }
+                    if (stagedFileWritten) {
                         // The compilation succeeded and wrote the staged
                         // file: publish the completed file. A rename within
                         // the output directory's file system is atomic; on
@@ -3211,31 +3316,24 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         // compilation.
                         await fs.promises.unlink(stagedOutput).catch(() => undefined);
                         for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
+                            // A moved-aside candidate counts as written
+                            // when the compiler created it anew (below).
+                            if (movedAsideBackups.has(candidateFile)) {
+                                continue;
+                            }
                             if (await outputFileChanged(candidateFile, identityBefore)) {
                                 changedCandidateFiles.push(candidateFile);
                                 touchedOutputs.push(candidateFile);
                             }
                         }
-                        if (spawned.error === undefined && changedCandidateFiles.length > 0) {
-                            compilerIgnoresOutputRequest = true;
-                        }
+                    }
+                    await settleMovedAsideOutputs(movedAsideBackups, changedCandidateFiles, touchedOutputs);
+                    if (!stagedFileWritten && spawned.error === undefined && changedCandidateFiles.length > 0) {
+                        compilerIgnoresOutputRequest = true;
                     }
                 } else {
-                    if (process.platform !== "win32") {
-                        const dependencySet: Set<string> = new Set<string>(inputSnapshot.dependencies.map(dep => path.resolve(dep)));
-                        let backupIndex: number = 0;
-                        for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
-                            if (identityBefore === undefined || dependencySet.has(path.resolve(candidateFile))) {
-                                continue;
-                            }
-                            const backupFile: string = path.join(targetDir, `${moduleBackupPrefix}${process.pid}.${Date.now()}.${++backupIndex}.${path.basename(candidateFile)}`);
-                            try {
-                                await fs.promises.rename(candidateFile, backupFile);
-                                movedAsideBackups.set(candidateFile, backupFile);
-                            } catch {
-                                // If moving aside failed (e.g. file vanished), proceed directly.
-                            }
-                        }
+                    for (const [candidateFile, backupFile] of await moveCandidateOutputsAside(candidateOutputsBefore, importedCandidates)) {
+                        movedAsideBackups.set(candidateFile, backupFile);
                     }
                     spawned = await invokeCompiler(
                         options.compilerPath, [...frontEndArgs, "--module_interface", ...options.extraArgs, interfaceFilePath], targetDir, lockLostDuringInvocation);
@@ -3256,22 +3354,18 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                     // The candidate files this invocation CREATED or CHANGED
                     // (size, mtime, or content digest) -- see outputFileChanged.
+                    // A moved-aside candidate counts as changed when the
+                    // compiler created it anew: settleMovedAsideOutputs.
                     for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
-                        const backupFile: string | undefined = movedAsideBackups.get(candidateFile);
-                        if (backupFile !== undefined) {
-                            movedAsideBackups.delete(candidateFile);
-                            if (fs.existsSync(candidateFile)) {
-                                changedCandidateFiles.push(candidateFile);
-                                touchedOutputs.push(candidateFile);
-                                await fs.promises.unlink(backupFile).catch(() => undefined);
-                            } else {
-                                await fs.promises.rename(backupFile, candidateFile).catch(() => undefined);
-                            }
-                        } else if (await outputFileChanged(candidateFile, identityBefore)) {
+                        if (movedAsideBackups.has(candidateFile)) {
+                            continue;
+                        }
+                        if (await outputFileChanged(candidateFile, identityBefore)) {
                             changedCandidateFiles.push(candidateFile);
                             touchedOutputs.push(candidateFile);
                         }
                     }
+                    await settleMovedAsideOutputs(movedAsideBackups, changedCandidateFiles, touchedOutputs);
                 }
             } finally {
                 for (const [candidateFile, backupFile] of movedAsideBackups) {

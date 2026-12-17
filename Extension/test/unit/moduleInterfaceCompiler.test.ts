@@ -2164,8 +2164,12 @@ describe('module file generation configuration invalidation', () => {
 
     /**
      * A compiler that rewrites the output with DIFFERENT, same-sized content
-     * (toggling every byte) and then restores the pre-invocation mtime: only
-     * the content digest can tell that the invocation wrote the file.
+     * (toggling every byte of what it wrote the time before, which it
+     * records itself: on Linux and macOS the previous output may be moved
+     * aside for protection while a compilation runs, see
+     * moveCandidateOutputsAside) and restores the mtime of that previous
+     * output: only the content digest can tell that the invocation wrote the
+     * file.
      */
     function writeTimestampPreservingCompiler(dir: string, moduleName: string, exitCode: number): string {
         const scriptPath: string = path.join(dir, "preservingCompiler.js");
@@ -2173,16 +2177,18 @@ describe('module file generation configuration invalidation', () => {
             "const fs = require('fs');",
             "const p = require('path');",
             `const out = p.join(process.cwd(), ${JSON.stringify(moduleName + ".eifc")});`,
-            "if (fs.existsSync(out)) {",
-            "    const st = fs.statSync(out);",
-            "    const buf = fs.readFileSync(out);",
-            "    const changed = Buffer.from(buf.map(b => b ^ 0x01));",
+            "const state = p.join(process.cwd(), '.preserving-compiler-state');",
+            "const previous = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, 'utf8')) : undefined;",
+            "if (previous !== undefined) {",
+            "    const changed = Buffer.from(Buffer.from(previous.content, 'hex').map(b => b ^ 0x01));",
             "    fs.writeFileSync(out, changed);",
-            "    const t = new Date(st.mtimeMs);",
+            "    const t = new Date(previous.mtimeMs);",
             "    fs.utimesSync(out, t, t);",
             "} else {",
             "    fs.writeFileSync(out, 'fake');",
             "}",
+            "const st = fs.statSync(out);",
+            "fs.writeFileSync(state, JSON.stringify({ content: fs.readFileSync(out).toString('hex'), mtimeMs: st.mtimeMs }));",
             `process.exit(${exitCode});`
         ].join("\n"));
         const wrapperPath: string = path.join(dir, process.platform === "win32" ? "preservingCompiler.cmd" : "preservingCompiler.sh");
@@ -2224,14 +2230,18 @@ describe('module file generation configuration invalidation', () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
         fs.writeFileSync(source, "export module math;\n");
-        // A pre-existing output, and a FAILING compiler that rewrites it
-        // with same-sized content at the preserved mtime: the digest
-        // comparison must recognize the invocation's write and remove the
-        // partial output.
-        fs.writeFileSync(path.join(dir, "math.eifc"), "fake");
-        const compiler: string = writeTimestampPreservingCompiler(dir, "math", 1);
+        // An output of an earlier compilation of this compiler, and then a
+        // FAILING invocation that rewrites it with same-sized content at
+        // the preserved mtime: the digest comparison must recognize the
+        // invocation's write and remove the partial output.
+        const first: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: writeTimestampPreservingCompiler(dir, "math", 0), extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        strictEqual(first.failed.length, 0);
+        // The compiler fails from now on; the configuration changes, which
+        // forces the rebuild.
         const result: ModuleFileGenerationResult = await generateModuleFiles(
-            { compilerPath: compiler, extraArgs: [], cppStandard: undefined },
+            { compilerPath: writeTimestampPreservingCompiler(dir, "math", 1), extraArgs: ["--define_macro", "REBUILD"], cppStandard: undefined },
             [source], dir, () => {});
         strictEqual(result.failed.length, 1);
         strictEqual(fs.existsSync(path.join(dir, "math.eifc")), false);
@@ -3124,6 +3134,66 @@ describe('module file generation configuration invalidation', () => {
         deepStrictEqual(second.generated, [writerSource]);
         ok(fs.existsSync(path.join(dir, "other.eifc")), "expected the output the running process writes");
         ok(elapsedMs >= 900, `the invocation settled after ${elapsedMs} ms, before its process had written the output`);
+    });
+
+    /** The module interface backups (".cpptools-module-backup.*") left in the given directory. */
+    function moduleBackups(dir: string): string[] {
+        return fs.readdirSync(dir).filter((name: string): boolean => name.startsWith(".cpptools-module-backup."));
+    }
+
+    (process.platform === "win32" ? it.skip : it)('keeps the old inode of an existing module interface file intact when the compiler ignores the output request and writes in place', async (): Promise<void> => {
+        // On Linux and macOS a write in place truncates the existing file: a
+        // process that still has the old file mapped (another window's
+        // language server sharing the output directory) would read partial
+        // content or hit SIGBUS. The compiler is asked to write elsewhere
+        // (the staging), but a wrapper that does not know that request
+        // writes in place all the same: the existing output is moved aside
+        // before the compiler runs, so the writer creates a fresh inode and
+        // the old one stays intact.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(moduleFile, "the old interface");
+        // A reader that keeps the old file open, as a mapping would.
+        const reader: number = fs.openSync(moduleFile, "r");
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: writeStagedCompiler(dir, { inPlace: true }), extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            strictEqual(result.failed.length, 0, `the compilation failed: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            strictEqual(fs.readFileSync(reader, "utf8"), "the old interface", "the compiler truncated the existing module interface file under the reader");
+            ok(fs.readFileSync(moduleFile, "utf8").startsWith("math built in"), "expected the compiler's new output in place of the old file");
+            deepStrictEqual(moduleBackups(dir), []);
+        } finally {
+            fs.closeSync(reader);
+        }
+    });
+
+    (process.platform === "win32" ? it.skip : it)('keeps the old inode of an existing module interface file intact when the preprocess probe compiles instead', async (): Promise<void> => {
+        // A conditionally ambiguous declaration needs the preprocess-only
+        // pass to name the module the compiler builds. A compiler that does
+        // not know that pass compiles the unit instead -- in place. Like an
+        // in-place compilation, the probe must not truncate a file another
+        // process may still have mapped.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "amb.cppm");
+        const realFile: string = path.join(dir, "real.eifc");
+        fs.writeFileSync(source, "#ifdef USE_ALT\nexport module alt;\n#else\nexport module real;\n#endif\n");
+        fs.writeFileSync(realFile, "the old interface");
+        const reader: number = fs.openSync(realFile, "r");
+        try {
+            // The front end does not answer the preprocess pass: it compiles.
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: writeStagedCompiler(dir), extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            strictEqual(result.failed.length, 0, `the compilation failed: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            strictEqual(fs.readFileSync(reader, "utf8"), "the old interface", "the preprocess probe truncated the existing module interface file under the reader");
+            ok(fs.readFileSync(realFile, "utf8").startsWith("real built in"), "expected the compiler's new output in place of the old file");
+            deepStrictEqual(moduleBackups(dir), []);
+        } finally {
+            fs.closeSync(reader);
+        }
     });
 
     it('takes over a lock whose holder process is dead and heartbeat is aging', async () => {
