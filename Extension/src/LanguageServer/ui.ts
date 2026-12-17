@@ -486,8 +486,9 @@ export class LanguageStatusUI {
 
     public didChangeActiveEditor(): void {
         const activeEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor;
+        const alwaysShowConfiguration: boolean = new CppSettings().alwaysShowConfigurationInStatusBar;
         if (!activeEditor) {
-            this.ShowConfiguration = false;
+            this.ShowConfiguration = alwaysShowConfiguration;
             if (this.showConfigureIntelliSenseButton) {
                 this.configureIntelliSenseStatusBarItem.hide();
             }
@@ -499,8 +500,7 @@ export class LanguageStatusUI {
             const isCppOrRelated: boolean = isCppPropertiesJson || util.isCppOrRelated(activeEditor.document);
 
             // It's sometimes desirable to see the config and icons when making changes to files with C/C++-related content.
-            // TODO: Check some "AlwaysShow" setting here.
-            this.ShowConfiguration = isCppOrRelated || (util.getWorkspaceIsCpp() &&
+            this.ShowConfiguration = alwaysShowConfiguration || isCppOrRelated || (util.getWorkspaceIsCpp() &&
                 (activeEditor.document.fileName.endsWith("tasks.json") ||
                     activeEditor.document.fileName.endsWith("launch.json")));
 
