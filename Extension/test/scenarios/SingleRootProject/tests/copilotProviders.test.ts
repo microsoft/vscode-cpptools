@@ -5,7 +5,7 @@
 
 import { ContextProviderApiV1 } from '@github/copilot-language-server';
 import { ok } from 'assert';
-import { afterEach, beforeEach, describe, it } from 'mocha';
+import { afterEach, before, beforeEach, describe, it } from 'mocha';
 import * as proxyquire from 'proxyquire';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
@@ -17,6 +17,7 @@ import * as extension from '../../../../src/LanguageServer/extension';
 import * as lmTool from '../../../../src/LanguageServer/lmTool';
 import { ProjectContext } from '../../../../src/LanguageServer/lmTool';
 import * as telemetry from '../../../../src/telemetry';
+import * as testHelpers from '../../../common/testHelpers';
 
 describe('copilotProviders Tests', () => {
     let moduleUnderTest: any;
@@ -35,15 +36,15 @@ describe('copilotProviders Tests', () => {
     const expectedInclude: string = process.platform === 'win32' ? 'file:///c%3A/src/my_project/foo.h' : 'file:///home/src/my_project/foo.h';
     const sourceFileUri: vscode.Uri = vscode.Uri.file(process.platform === 'win32' ? 'file:///c%3A/src/my_project/foo.cpp' : 'file:///home/src/my_project/foo.cpp');
 
+    before(async () => {
+        await testHelpers.activateCppExtension();
+    });
+
     beforeEach(() => {
-        proxyquire.noPreserveCache(); // Tells proxyquire to not fetch the module from cache
-        // Ensures that each test has a freshly loaded instance of moduleUnderTest
         moduleUnderTest = proxyquire(
             '../../../../src/LanguageServer/copilotProviders',
-            {} // Stub if you need to, or keep the object empty
+            { '../common': { extensionContext: { extension: { id: 'test-extension-id' } } } }
         );
-
-        sinon.stub(util, 'extensionContext').value({ extension: { id: 'test-extension-id' } });
 
         class MockCopilotApi implements CopilotApi {
             public registerRelatedFilesProvider(
@@ -85,6 +86,11 @@ describe('copilotProviders Tests', () => {
 
     afterEach(() => {
         sinon.restore();
+    });
+
+    it('keeps the live extension context available to server notifications', () => {
+        ok(util.extensionContext?.globalState);
+        ok(typeof util.getProgress() === 'number');
     });
 
     const arrange = ({ vscodeExtension, getIncludeFiles, projectContext, rootUri, flags }:

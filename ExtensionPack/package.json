@@ -42,6 +42,11 @@
         "ms-vscode.cmake-tools"
     ],
     "devDependencies": {
-        "@vscode/vsce": "4.0.0"
+        "@vscode/vsce": "4.1.1"
+    },
+    "overrides": {
+        "@vscode/vsce": {
+            "minimatch": "11.0.10"
+        }
     }
 }

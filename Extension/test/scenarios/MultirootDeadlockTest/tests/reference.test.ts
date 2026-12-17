@@ -10,7 +10,7 @@ import * as apit from 'vscode-cpptools/out/testApi';
 import { timeout } from '../../../../src/Utility/Async/timeout';
 import * as testHelpers from '../../../common/testHelpers';
 
-suite(`[Reference test]`, function(): void {
+suite(`[Reference test]`, function (): void {
     let cpptools: apit.CppToolsTestApi;
     const disposables: vscode.Disposable[] = [];
     const wf = vscode.workspace.workspaceFolders?.[1] ?? assert.fail("Could not get workspace folder");
@@ -19,7 +19,7 @@ suite(`[Reference test]`, function(): void {
     let testHook: apit.CppToolsTestHook;
     let document: vscode.TextDocument;
 
-    suiteSetup(async function(): Promise<void> {
+    suiteSetup(async function (): Promise<void> {
         await testHelpers.activateCppExtension();
 
         cpptools = await apit.getCppToolsTestApi(api.Version.latest) ?? assert.fail('Could not get CppToolsTestApi');
@@ -48,19 +48,26 @@ suite(`[Reference test]`, function(): void {
         await timeout(20000, getIntelliSenseStatus);
     });
 
+    suiteTeardown(function (): void {
+        disposables.forEach(d => d.dispose());
+    });
+
     test("[Find confirmed references of a symbol]", async () => {
         // Get reference of function declaration "int func1()"
         const declarationResult: vscode.Location[] = <vscode.Location[]>(await vscode.commands.executeCommand("vscode.executeReferenceProvider", fileUri, new vscode.Position(17, 7)));
         const functionCallResult: vscode.Location[] = <vscode.Location[]>(await vscode.commands.executeCommand("vscode.executeReferenceProvider", fileUri, new vscode.Position(24, 21)));
 
         const expectedText: string = "func1";
+        assert.ok(declarationResult.length > 0, "Expected confirmed references to func1.");
+        assert.ok(declarationResult.some(location => location.uri.toString() === fileUri.toString()
+            && location.range.contains(new vscode.Position(24, 21))), "Expected the func1 call site among the references.");
         assertTextInLocation(document, expectedText, declarationResult);
         assertTextInLocation(document, expectedText, functionCallResult);
         assert.deepEqual(declarationResult, functionCallResult);
     });
 
-    test("[Find references of local param]", async () => {
-        // Get reference of local param: var1 in "int func1(float var1)"
+    test("[Find references of local variable]", async () => {
+        // Get references to the inner-scope double var1.
         const result: vscode.Location[] = <vscode.Location[]>(await vscode.commands.executeCommand("vscode.executeReferenceProvider", fileUri, new vscode.Position(21, 18)));
 
         const expectedText: string = "var1";

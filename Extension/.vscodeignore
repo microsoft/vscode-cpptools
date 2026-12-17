@@ -18,8 +18,9 @@ out/tools/**
 # don't include the local code and tests compiled files
 dist/test/**
 
-# no project scripts
+# no project scripts or temporary declarations
 .scripts/**
+.vscode-dts-*/**
 
 # ignore ts files in ui
 ui/*.ts
@@ -32,6 +33,7 @@ cgmanifest.json
 eslint.config.js
 .gitattributes
 .gitignore
+.yarn-bootstrap/**
 gulpfile.js
 localized_string_ids.h
 readme.developer.md

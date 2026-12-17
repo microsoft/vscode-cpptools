@@ -4,7 +4,7 @@
  * ------------------------------------------------------------------------------------------ */
 
 import { ok } from 'assert';
-import { afterEach, beforeEach, describe, it } from 'mocha';
+import { afterEach, before, beforeEach, describe, it } from 'mocha';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import * as util from '../../../../src/common';
@@ -13,6 +13,7 @@ import { ClientCollection } from '../../../../src/LanguageServer/clientCollectio
 import * as extension from '../../../../src/LanguageServer/extension';
 import { CppConfigurationLanguageModelTool, getProjectContext } from '../../../../src/LanguageServer/lmTool';
 import * as telemetry from '../../../../src/telemetry';
+import * as testHelpers from '../../../common/testHelpers';
 
 describe('CppConfigurationLanguageModelTool Tests', () => {
     let mockLanguageModelToolInvocationOptions: sinon.SinonStubbedInstance<vscode.LanguageModelToolInvocationOptions<void>>;
@@ -112,9 +113,11 @@ describe('CppConfigurationLanguageModelTool Tests', () => {
             throw new Error('Method not implemented.');
         }
     }
-    beforeEach(() => {
-        sinon.stub(util, 'extensionContext').value({ extension: { id: 'test-extension-id' } });
+    before(async () => {
+        await testHelpers.activateCppExtension();
+    });
 
+    beforeEach(() => {
         mockTextDocumentStub = sinon.createStubInstance(MockTextDocument);
         mockTextEditorStub = new MockTextEditor(new vscode.Selection(0, 0, 0, 0), [], [], { tabSize: 4 }, mockTextDocumentStub);
         mockLanguageModelToolInvocationOptions = new MockLanguageModelToolInvocationOptions();
@@ -129,6 +132,11 @@ describe('CppConfigurationLanguageModelTool Tests', () => {
 
     afterEach(() => {
         sinon.restore();
+    });
+
+    it('keeps the live extension context available to server notifications', () => {
+        ok(util.extensionContext?.globalState);
+        ok(typeof util.getProgress() === 'number');
     });
 
     const arrangeChatContextFromCppTools = ({ chatContextFromCppTools, isCpp, isHeaderFile }:
