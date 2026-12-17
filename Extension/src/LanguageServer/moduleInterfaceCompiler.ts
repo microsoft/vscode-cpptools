@@ -1848,6 +1848,17 @@ export interface ModuleCompilerOptions {
      */
     assumeUnknownDependenciesUnchanged?: boolean;
     /**
+     * The units whose inputs must NOT be taken as unchanged under
+     * assumeUnknownDependenciesUnchanged: those that the stopped-server
+     * generation left deferred (their outputs were in use even then, see
+     * ModuleFileGenerationResult.deferredUnits), whose regeneration is
+     * still pending. They are examined like on any other run, so that they
+     * are deferred once more -- with the retry that regenerates them once
+     * the other process lets go. Not part of a unit's recorded
+     * configuration.
+     */
+    deferredUnits?: readonly string[];
+    /**
      * Whether replacing an existing module interface file must be deferred
      * (reported through ModuleFileGenerationResult.outputsInUse) instead of
      * overwriting it in place. On Linux and macOS the IntelliSense engine
@@ -1899,6 +1910,15 @@ export interface ModuleFileGenerationResult {
      * right away instead of after the retry period.
      */
     outputsInUse?: string[];
+    /**
+     * The units whose regeneration this run deferred (see outputsInUse): the
+     * ones whose output is in use. undefined when the run did not examine
+     * the outputs, like outputsInUse. A client recreated after a generation
+     * with the language server stopped must not take these units' inputs as
+     * unchanged since that generation (see
+     * ModuleCompilerOptions.deferredUnits): it did not regenerate them.
+     */
+    deferredUnits?: string[];
     /**
      * The module interface files in the output directory this run created,
      * rewrote, or removed -- its published outputs, in-place writes, partial
@@ -2202,7 +2222,8 @@ export async function getGenerationMetadataHash(targetDir: string): Promise<stri
  * cmd.exe and CreateProcess search the working directory before PATH. A
  * candidate must be executable -- on Linux and macOS a regular file this
  * user may execute --, so the search goes on past a file of that name that
- * is not, as it does when the command is spawned.
+ * is not, as it does when the command is spawned. A relative entry of PATH
+ * is resolved against targetDir, like a relative command.
  */
 async function resolveCompilerExecutablePath(compilerPath: string, targetDir: string): Promise<string | undefined> {
     if (path.isAbsolute(compilerPath)) {
@@ -2245,7 +2266,12 @@ async function resolveCompilerExecutablePath(compilerPath: string, targetDir: st
         }
     }
     const envPath: string = process.env.PATH ?? "";
-    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0);
+    // A RELATIVE entry of PATH ("./bin") is resolved against targetDir like
+    // a relative command is: the compiler's working directory is what it
+    // means to the build the command comes from. (Checking it against the
+    // extension host's working directory instead could pass over the
+    // intended compiler for one further down PATH.)
+    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0).map(dir => path.resolve(targetDir, dir));
     for (const dir of dirs) {
         for (const ext of extensions) {
             const candidate: string = path.join(dir, `${compilerPath}${ext}`);
@@ -2755,6 +2781,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // run with assumeUnknownDependenciesUnchanged: skipped without deferring
     // (avoiding a restart loop) while preserving their failedSources entry.
     const unchangedFailedUnits: Set<string> = new Set<string>();
+    // Whether this run may take a unit's inputs as unchanged since the
+    // stopped-server generation (assumeUnknownDependenciesUnchanged): not
+    // for a unit that generation left deferred (deferredUnits) -- its
+    // regeneration is still pending, and skipping it here as unchanged
+    // would neither defer it again nor keep its retry.
+    const inputsAssumedUnchanged: (interfaceFilePath: string) => boolean = (interfaceFilePath: string): boolean =>
+        options.assumeUnknownDependenciesUnchanged === true
+        && (options.deferredUnits === undefined || !options.deferredUnits.includes(interfaceFilePath));
     // The resolved dependency identities used by each successful
     // compilation in this run: subsequent re-checks and the metadata
     // compare against them, so a resolution change after a unit's
@@ -2927,7 +2961,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // into an endless language-server restart loop.
             if (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun && !lastError.has(interfaceFilePath)
                 && !inputsChanged.has(interfaceFilePath) && !outputOverwritten.has(interfaceFilePath)
-                && options.assumeUnknownDependenciesUnchanged === true) {
+                && inputsAssumedUnchanged(interfaceFilePath)) {
                 const failedRecord: FailedUnitRecord | undefined = metadata?.failedUnitRecords?.[interfaceFilePath];
                 if (failedRecord !== undefined && unitConfigMatches(failedRecord, options, compilerRevision)) {
                     const currentScan: LocalDependencyScan = await collectLocalDependencies(
@@ -2967,8 +3001,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // A run that may take the inputs of the units with
                     // unknowable dependencies as unchanged (see
                     // ModuleCompilerOptions.assumeUnknownDependenciesUnchanged)
-                    // does not apply the conservative staleness either.
-                    unresolvedDependenciesAreStale: !everCompiledThisRun && options.assumeUnknownDependenciesUnchanged !== true,
+                    // does not apply the conservative staleness either --
+                    // except to a unit the stopped-server generation left
+                    // deferred.
+                    unresolvedDependenciesAreStale: !everCompiledThisRun && !inputsAssumedUnchanged(interfaceFilePath),
                     // The resolved-identity, content, unresolved-set, and
                     // output-identity checks compare against the state of
                     // the last SUCCESSFUL compilation: the ones this run's
@@ -3821,7 +3857,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     await writeGenerationMetadata(targetDir, metadataToWrite);
     // The run examined every output it needed to: its list of the outputs
     // in use is complete.
-    return { ...result, outputsInUse, touchedOutputs: [...touchedOutputs] };
+    return { ...result, outputsInUse, deferredUnits: [...deferredUnits], touchedOutputs: [...touchedOutputs] };
 }
 
 interface CompilerInvocationResult {

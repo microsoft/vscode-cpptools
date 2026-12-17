@@ -793,6 +793,18 @@ describe('module file generation configuration invalidation', () => {
         return scriptPath;
     }
 
+    /** Create a fake compiler that produces <unit name>.eifc for every ".cppm" source it is given, and exits 0. */
+    function writePerSourceFakeCompiler(dir: string): string {
+        const scriptPath: string = path.join(dir, process.platform === "win32" ? "perSourceCompiler.cmd" : "perSourceCompiler.sh");
+        if (process.platform === "win32") {
+            fs.writeFileSync(scriptPath, `@echo off\r\nfor %%a in (%*) do (\r\n    if "%%~xa" == ".cppm" echo fake > "%%~na.eifc"\r\n)\r\nexit /b 0\r\n`);
+        } else {
+            fs.writeFileSync(scriptPath, `#!/bin/sh\nfor arg in "$@"; do\n    case "$arg" in\n        *.cppm) name=$(basename "$arg" .cppm); echo fake > "$name.eifc" ;;\n    esac\ndone\nexit 0\n`);
+            fs.chmodSync(scriptPath, "755");
+        }
+        return scriptPath;
+    }
+
     /**
      * A fake compiler that writes <module name>.eifc for the LAST module
      * declaration of the source (the active `#else` branch of a conditional
@@ -2070,6 +2082,77 @@ describe('module file generation configuration invalidation', () => {
         await new Promise(r => setTimeout(r, 10));
         fs.writeFileSync(source, sourceText("export int add(int a, int b);\n"));
         strictEqual((await generateModuleFiles(assumeUnchanged, [source], dir, () => {})).generated.length, 1, "rebuilt after its source changed");
+    });
+
+    it('examines the units a stopped-server generation left deferred although the inputs of units with unknowable dependencies may be assumed unchanged', async () => {
+        // The startup generation of a client recreated after a generation
+        // with the language server stopped may take such inputs as unchanged
+        // -- except for the units that generation left DEFERRED (their
+        // output was in use even then): it did not regenerate them, and
+        // skipping them as unchanged would neither defer them again nor
+        // keep the retry that regenerates them once the other process lets
+        // go.
+        const dir: string = makeTempDir();
+        const deferredSource: string = path.join(dir, "deferred.cppm");
+        const currentSource: string = path.join(dir, "current.cppm");
+        const sourceText: (module: string) => string = (module: string): string =>
+            `module;\n#define PROBE_HEADER "probe.h"\n#include PROBE_HEADER\n\nexport module ${module};\n`;
+        fs.writeFileSync(path.join(dir, "probe.h"), "// macro-included\n");
+        fs.writeFileSync(deferredSource, sourceText("deferred"));
+        fs.writeFileSync(currentSource, sourceText("current"));
+        const options: ModuleCompilerOptions = { compilerPath: writePerSourceFakeCompiler(dir), extraArgs: [], cppStandard: undefined };
+        // One unit has its output already; the other one has none.
+        strictEqual((await generateModuleFiles(options, [currentSource], dir, () => {})).generated.length, 1);
+        // A run that must defer existing outputs (the language server is
+        // running): the unit whose output exists is deferred and reported,
+        // the other one is compiled.
+        const deferred: ModuleFileGenerationResult = await generateModuleFiles({ ...options, deferExistingOutputs: true }, [deferredSource, currentSource], dir, () => {});
+        deepStrictEqual(deferred.failed, []);
+        deepStrictEqual(deferred.generated, [deferredSource]);
+        deepStrictEqual(deferred.deferredUnits, [currentSource]);
+        // The startup generation of the recreated client: the unit left
+        // deferred is examined (it is stale on the first check, as on any
+        // other run), the other one is found up to date.
+        const startup: ModuleFileGenerationResult = await generateModuleFiles(
+            { ...options, assumeUnknownDependenciesUnchanged: true, deferredUnits: deferred.deferredUnits }, [deferredSource, currentSource], dir, () => {});
+        deepStrictEqual(startup.failed, []);
+        deepStrictEqual(startup.generated, [currentSource]);
+        deepStrictEqual(startup.skipped, [deferredSource]);
+    });
+
+    it('resolves a relative entry of PATH against the working directory the compiler is invoked with', async () => {
+        // PATH may hold relative entries ("./bin"): like a relative command,
+        // they mean the compiler's working directory (the output directory),
+        // not the extension host's -- resolved otherwise, the intended
+        // compiler would be passed over for one further down PATH.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const binDir: string = path.join(dir, "bin");
+        fs.mkdirSync(binDir);
+        const compilerName: string = process.platform === "win32" ? "eccp.cmd" : "eccp";
+        const compilerScript: string = path.join(binDir, compilerName);
+        if (process.platform === "win32") {
+            fs.writeFileSync(compilerScript, "@echo off\r\necho fake > math.eifc\r\nexit /b 0\r\n");
+        } else {
+            fs.writeFileSync(compilerScript, "#!/bin/sh\necho fake > math.eifc\nexit 0\n");
+            fs.chmodSync(compilerScript, "755");
+        }
+        const originalPath: string | undefined = process.env.PATH;
+        process.env.PATH = [`.${path.sep}bin`, originalPath ?? ""].join(path.delimiter);
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: "eccp", extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            strictEqual(result.failed.length, 0, `the compiler was not found through the relative entry of PATH: ${result.failed.map(failure => failure.error).join("; ")}`);
+            deepStrictEqual(result.generated, [source]);
+            strictEqual(fs.existsSync(path.join(dir, "math.eifc")), true);
+        } finally {
+            if (originalPath === undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = originalPath;
+            }
+        }
     });
 
     it('defers replacing existing outputs when deferExistingOutputs is set and rebuilds once cleared', async () => {

@@ -1167,6 +1167,15 @@ export class DefaultClient implements Client {
      */
     private static moduleFileStoppedGenerationPolledStamps: ReadonlyMap<string, FileStamp | undefined> | undefined = undefined;
     /**
+     * The units the last stopped-server generation left deferred -- their
+     * outputs were in use even then (held by another process), so it did not
+     * regenerate them (see moduleFileGeneratedWithStoppedServer): the
+     * recreated client's startup generation must not take their inputs as
+     * unchanged, or they would be skipped, nothing would be found in use,
+     * and their retry would go -- the modules would stay stale.
+     */
+    private static moduleFileStoppedGenerationDeferredUnits: readonly string[] | undefined = undefined;
+    /**
      * Whether this client's next generation may take the inputs as unchanged
      * since the generation with the language server stopped that precedes it
      * (see moduleFileGeneratedWithStoppedServer): set when the client is
@@ -3422,6 +3431,12 @@ export class DefaultClient implements Client {
                     ...generationSettings,
                     cppStandard: effectiveStandard,
                     assumeUnknownDependenciesUnchanged: assumeUnchangedSinceStoppedGeneration,
+                    // ...but not for the units that generation left deferred:
+                    // their regeneration is still pending, and the startup
+                    // generation must examine them so that they are deferred
+                    // again, with the retry that regenerates them once the
+                    // other process lets go.
+                    deferredUnits: assumeUnchangedSinceStoppedGeneration ? DefaultClient.moduleFileStoppedGenerationDeferredUnits : undefined,
                     // On Linux and macOS, POSIX permits overwriting a mapped
                     // .eifc in place, which truncates the file under the
                     // running language server's live mapping (partial reads
@@ -3695,11 +3710,16 @@ export class DefaultClient implements Client {
                 // since it began -- then everything is up to date, and the
                 // startup generation must not rebuild the units that are
                 // stale on the first check of every run, for the new
-                // language server to find their outputs in use.
+                // language server to find their outputs in use. NOT taken
+                // as unchanged: the units this generation left deferred, if
+                // any -- their output was in use even now (another process
+                // holds it), so they were not regenerated and still wait for
+                // it (see moduleFileStoppedGenerationDeferredUnits).
                 const stoppedGenerationSucceeded: boolean = result.lockContended !== true && result.outputsInUse !== undefined;
                 DefaultClient.moduleFileGeneratedWithStoppedServer = stoppedGenerationSucceeded;
                 DefaultClient.moduleFileStoppedGenerationStandard = stoppedGenerationSucceeded ? this.moduleFileGenerationStandard : undefined;
                 DefaultClient.moduleFileStoppedGenerationPolledStamps = stoppedGenerationSucceeded ? polledStampsBeforeStoppedGeneration : undefined;
+                DefaultClient.moduleFileStoppedGenerationDeferredUnits = stoppedGenerationSucceeded ? result.deferredUnits : undefined;
                 if (result.lockContended === true) {
                     // Another extension host process owned the target
                     // directory: nothing was regenerated. The recreated
@@ -3726,6 +3746,7 @@ export class DefaultClient implements Client {
                     DefaultClient.moduleFileGeneratedWithStoppedServer = false;
                     DefaultClient.moduleFileStoppedGenerationStandard = undefined;
                     DefaultClient.moduleFileStoppedGenerationPolledStamps = undefined;
+                    DefaultClient.moduleFileStoppedGenerationDeferredUnits = undefined;
                     logAndReturn.undefined(error);
                 });
             }

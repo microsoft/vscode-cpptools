@@ -2083,6 +2083,101 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
         }
     });
 
+    windowsOnlyIt("regenerates a module with unknowable dependencies once the other process releases its file, although the regeneration with the language server stopped left it deferred", async function(): Promise<void> {
+        // The unit has UNKNOWABLE dependencies (a macro include), and
+        // another process keeps its module interface file open while the
+        // macro-included header changes. The stop attempt cannot regenerate
+        // the module -- the file is in use even with the language server
+        // stopped --, and the recreated client's startup generation may
+        // take the inputs of such units as unchanged since the
+        // stopped-server generation. Not so for the unit that generation
+        // left DEFERRED: its regeneration is still pending. Skipped as
+        // unchanged, nothing would be found in use, the other process's
+        // lock and its retry would be forgotten, and the module would stay
+        // stale once the file is released.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const probeHeader: string = path.join(workspacePath(), "math_generation_probe.inc");
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        const originalSource: string = await util.readFileText(mathSource);
+        const monitor: ReturnType<typeof startLanguageServerMonitor> = startLanguageServerMonitor();
+        const { serverPids, awaitServerPids } = monitor;
+        // The other process: it holds the file until the release file exists.
+        // Started once the unit has its header (below): the file must be
+        // replaceable until then.
+        const releaseFile: string = path.join(workspacePath(), "build", "release-output-holder");
+        let holderExited: Promise<void> = Promise.resolve();
+        try {
+            await awaitServerPids(1, "before the test");
+            // The unit gains the macro-included header. The regeneration its
+            // change triggers needs the language server stopped (the open
+            // importer maps the module's interface file); let it finish --
+            // the stop waits for its quiet period -- before anything else
+            // changes: until no further language server comes up within
+            // that period and the generation is idle.
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test\n");
+            const beforeUnitEdit: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#define MATH_GENERATION_PROBE_HEADER "math_generation_probe.inc"\n#include MATH_GENERATION_PROBE_HEADER\n\n${originalSource}`);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeUnitEdit, "after the unit acquired a macro-included header");
+            for (;;) {
+                const serversBeforeWaiting: number = serverPids.size;
+                await testHelpers.delay(12000);
+                await awaitGenerationIdle("after the unit acquired a macro-included header");
+                if (serverPids.size === serversBeforeWaiting) {
+                    break;
+                }
+            }
+
+            // The other process takes the module interface file.
+            const holding: child_process.ChildProcess = child_process.spawn("powershell.exe",
+                ["-NoProfile", "-NonInteractive", "-Command",
+                    `$f = [System.IO.File]::Open('${mathModuleFile}', 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); ` +
+                    `while (-not (Test-Path -LiteralPath '${releaseFile}')) { Start-Sleep -Milliseconds 100 }; $f.Close()`],
+                { stdio: ["ignore", "pipe", "ignore"] });
+            holderExited = new Promise<void>((resolve: () => void) => holding.on("exit", () => resolve()));
+            await new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+                holding.stdout?.setEncoding("utf8");
+                holding.stdout?.on("data", (data: string) => {
+                    if (data.includes("held")) {
+                        resolve();
+                    }
+                });
+                holding.on("error", reject);
+                holding.on("exit", (code: number | null) => reject(new Error(`the other process exited before it held the file (${code})`)));
+            });
+
+            // The macro-included header changes: the regeneration stops the
+            // language server once, but the file is in use even then.
+            const serversBeforeHeaderEdit: number = serverPids.size;
+            const beforeHeaderEdit: number = mtimeOfMathModule();
+            await util.writeFileText(probeHeader, "// macro-included by math.cppm for the duration of the test (edited)\n");
+            await awaitServerPids(serversBeforeHeaderEdit + 1, "after the stop attempt");
+            await testHelpers.delay(2000);
+            const serversAfterStopAttempt: number = serverPids.size;
+            assert.strictEqual(mtimeOfMathModule(), beforeHeaderEdit, "the module interface file is still held by the other process");
+
+            // The other process releases the file: the pending regeneration
+            // of the module now takes place (with the language server
+            // stopped once more, the new one having mapped the stale file).
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await awaitModuleFileRegeneration(mathModuleFile, beforeHeaderEdit, "after the other process released the module interface file");
+            await awaitServerPids(serversAfterStopAttempt + 1, "for the regeneration");
+        } finally {
+            // Release the other process, and let the regeneration that the
+            // restore triggers finish before the next test.
+            monitor.stop();
+            await util.writeFileText(releaseFile, "");
+            await holderExited;
+            await util.deleteFile(releaseFile);
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, originalSource);
+            await util.deleteFile(probeHeader);
+            await waitForModuleFileRegeneration(mathModuleFile, beforeRestore);
+            await awaitGenerationIdle("after the sources of the external-lock test with unknowable dependencies were restored");
+        }
+    });
+
     windowsOnlyIt("does not rebuild a module with unknowable dependencies again after the regeneration with the language server stopped", async function(): Promise<void> {
         // A unit with UNKNOWABLE dependencies (a macro include) is stale on
         // the first check of every generation: whatever triggers a
