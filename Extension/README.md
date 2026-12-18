@@ -67,7 +67,7 @@ Let us know what you think of the extension by taking the quick survey.
 
 ## Contribution
 
-Contributions are always welcome. Please see our [contributing guide](CONTRIBUTING.md) for more details.
+Contributions are always welcome. Please see our [contributing guide](https://github.com/microsoft/vscode-cpptools/blob/main/CONTRIBUTING.md) for more details.
 
 ## Microsoft Open Source Code of Conduct
 
