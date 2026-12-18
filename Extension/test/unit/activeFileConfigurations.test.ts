@@ -1,0 +1,62 @@
+/* --------------------------------------------------------------------------------------------
+ * Copyright (c) Microsoft Corporation. All Rights Reserved.
+ * See 'LICENSE' in the project root for license information.
+ * ------------------------------------------------------------------------------------------ */
+
+import { it } from 'mocha';
+import { deepStrictEqual } from 'node:assert';
+import type { TextEditor } from 'vscode';
+import type { ConfigMenu } from '../../src/Debugger/configurations';
+import proxyquire = require('proxyquire');
+
+it('offers only matching launches in the active file pickers with both Windows debuggers', async () => {
+    const load = proxyquire.noCallThru();
+    const configurations: typeof import('../../src/Debugger/configurations') = load('../../src/Debugger/configurations', {
+        vscode: {}, '../LanguageServer/extension': {}
+    });
+    const { ConfigSource, DebuggerType } = configurations;
+    const attach = { name: 'Attach', type: 'cppdbg', request: 'attach' };
+    const launch = { name: 'Build', type: 'cppdbg', request: 'launch' };
+    const inspect = () => ({
+        workspaceFolderValue: [{ ...attach }, { ...launch }, { ...launch, type: 'cppvsdbg' }],
+        workspaceValue: [{ ...attach }, { ...launch, name: 'Workspace' }],
+        globalValue: [{ ...launch, name: 'User' }]
+    });
+    const menus: string[][] = [];
+    const { DebugConfigurationProvider }: typeof import('../../src/Debugger/configurationProvider') = load('../../src/Debugger/configurationProvider', {
+        os: { platform: () => 'win32' },
+        vscode: {
+            workspace: { getWorkspaceFolder: () => ({}), getConfiguration: () => ({ inspect }) },
+            window: {
+                showQuickPick: (items: ConfigMenu[]) => {
+                    menus.push(items.map(item => `${item.configuration.type}:${item.label}`));
+                }
+            }
+        },
+        './configurations': configurations,
+        '../common': { isCppOrCFile: () => true },
+        '../platform': { PlatformInformation: { GetPlatformInformation: async () => ({}) } },
+        '../LanguageServer/cppBuildTaskProvider': { cppBuildTaskProvider: { getJsonTasks: async () => [] } },
+        '../telemetry': { logDebuggerEvent: () => undefined },
+        '../constants': {}, '../expand': {}, '../LanguageServer/devcmd': {}, '../LanguageServer/extension': {},
+        '../LanguageServer/settings': {}, '../logger': {}, '../SSH/commands': {}, './attachQuickPick': {},
+        './attachToProcess': {}, './nativeAttach': {}, './ParsedEnvironmentFile': {}, './utils': {}
+    });
+    const provider = new DebugConfigurationProvider({
+        getInitialConfigurations: type => [{ type, request: 'launch', name: '(gdb) Launch' }],
+        getConfigurationSnippets: () => []
+    }, DebuggerType.cppdbg);
+
+    // The debug panel still needs to resolve saved attach configurations.
+    const saved = provider.getLaunchConfigs(undefined, DebuggerType.cppdbg);
+    const attachments = saved?.filter(config => config.request === 'attach');
+    deepStrictEqual(attachments?.map(config => config.configSource), [ConfigSource.workspaceFolder, ConfigSource.workspace]);
+
+    const editor = { document: {} } as TextEditor;
+    await provider.addDebugConfiguration(editor);
+    await provider.buildAndDebug(editor);
+    deepStrictEqual(menus, [
+        ['cppdbg:Build', 'cppvsdbg:Build'],
+        ['cppdbg:Build', 'cppdbg:Workspace', 'cppdbg:User', 'cppvsdbg:Build']
+    ]);
+});

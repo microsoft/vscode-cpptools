@@ -516,7 +516,9 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
             }))).filter((item): item is CppDebugConfiguration => !!item);
         }
         configs.push(defaultTemplateConfig);
-        const existingConfigs: CppDebugConfiguration[] | undefined = this.getLaunchConfigs(folder, type)?.map(config => {
+        // Only offer launches here. The debug panel also needs to look up existing attach configurations.
+        const launches = this.getLaunchConfigs(folder, type)?.filter(config => config.request === "launch");
+        const existingConfigs = launches?.map(config => {
             if (!config.detail && config.preLaunchTask) {
                 config.detail = localize("pre.Launch.Task", "preLaunchTask: {0}", config.preLaunchTask);
             }
@@ -864,8 +866,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
                 return item;
             }));
         }
-        detailedConfigs = detailedConfigs.filter((config: any) => config.name && config.request === "launch" && type ? (config.type === type) : true);
-        return detailedConfigs;
+        return detailedConfigs.filter(config => config.name && (!type || config.type === type));
     }
 
     private getLaunchJsonPath(): string | undefined {
