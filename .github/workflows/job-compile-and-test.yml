@@ -42,6 +42,10 @@ jobs:
         run: yarn test-lldb-mi-component-manifest && yarn verify-lldb-mi-component-manifest
         working-directory: Extension
 
+      - name: Test VS Code API declaration acquisition
+        run: yarn test-vscode-dts-acquisition
+        working-directory: Extension
+
       - name: Install Dependencies
         shell: bash
         env:
@@ -61,6 +65,10 @@ jobs:
           done
         working-directory: Extension
 
+      - name: Test VS Code API declaration staging exclusions
+        run: node --test .scripts/acquireDts.package.test.mjs
+        working-directory: Extension
+
       - name: Install gdb (linux)
         if: ${{ inputs.platform == 'linux' }}
         timeout-minutes: 10
@@ -77,8 +85,29 @@ jobs:
             install -y gdb
 
       - name: Compile Sources
+        id: compile_sources
         run: yarn run compile
         working-directory: Extension
+
+      - name: Diagnose VS Code declaration endpoint
+        if: ${{ failure() && inputs.platform == 'mac' && steps.compile_sources.outcome == 'failure' }}
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          echo 'Post-failure probe; this is a separate request from the downloader.'
+          curl --version | sed -n '1p'
+          for declaration in vscode.d.ts vscode.proposed.terminalDataWriteEvent.d.ts; do
+            result=0
+            response=$(curl -q --silent --connect-timeout 10 --max-time 15 --proto '=https' \
+              --output /dev/null --write-out '%{http_code}|%header{retry-after}|%header{x-github-request-id}' \
+              "https://raw.githubusercontent.com/microsoft/vscode/main/src/vscode-dts/$declaration" 2>/dev/null) || result=$?
+            IFS='|' read -r http_status retry_after request_id <<< "$response"
+            [[ "$http_status" =~ ^[1-5][0-9]{2}$ ]] || http_status=no-response
+            [[ "$retry_after" =~ ^[0-9]{1,10}$ ]] || retry_after=absent-or-nonnumeric
+            [[ "$request_id" =~ ^[[:xdigit:]:-]+$ && ${#request_id} -le 64 ]] || request_id=unavailable
+            printf '%s: curl exit %s; HTTP %s; Retry-After (seconds) %s; request ID %s\n' \
+              "$declaration" "$result" "$http_status" "$retry_after" "$request_id"
+          done
 
       - name: Run Linter
         run: yarn run lint
