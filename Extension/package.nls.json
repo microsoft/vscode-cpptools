@@ -1008,7 +1008,7 @@
     },
     "c_cpp.debuggers.symbolSearchPath.description": "Semicolon separated list of directories to use to search for symbol (that is, pdb or .so) files. Example: \"c:\\dir1;c:\\dir2\".",
     "c_cpp.debuggers.dumpPath.description": {
-        "message": "Full path to the Windows dump file to open instead of launching an executable. For example: \"c:\\temp\\app.dmp\". The launch configuration still requires 'program'; set it to the path of the executable that produced the dump.",
+        "message": "Full path to the Windows dump file to open instead of launching an executable. For example: \"c:\\temp\\app.dmp\". The launch configuration requires 'program'. Use the matching executable if available; otherwise, a placeholder string satisfies the configuration requirement.",
         "comment": [
             "{Locked=\"'program'\"}"
         ]
