@@ -7316,7 +7316,7 @@
         "node-stream-zip": "^1.15.0",
         "node-vcvarsall": "^1.2.0",
         "node-vswhere": "^1.0.2",
-        "plist": "^3.1.0",
+        "plist": "^5.0.1",
         "posix-getopt": "^1.2.1",
         "ssh-config": "^4.4.4",
         "tmp": "^0.2.7",
