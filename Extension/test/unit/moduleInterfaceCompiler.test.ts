@@ -190,6 +190,25 @@ describe('module name parsing', () => {
         strictEqual(parseModuleName("export module math;\n"), "math");
     });
 
+    it('accepts module names outside ASCII, and their universal-character-name spellings', () => {
+        // A module identifier may hold any character the Unicode standard
+        // classifies as an identifier's ("export module géométrie;"), and a
+        // character may be spelled as a universal-character-name: both
+        // spellings denote the same identifier, so the same module name --
+        // and the same module interface file. A name the pattern does not
+        // accept has no predicted output name: its unit could not be
+        // staged, recorded, or resolved for an importer.
+        strictEqual(parseModuleName("export module g\u00e9om\u00e9trie;\n"), "g\u00e9om\u00e9trie");
+        strictEqual(parseModuleFileName("export module g\u00e9om\u00e9trie;\n"), "g\u00e9om\u00e9trie");
+        strictEqual(parseModuleName("export module g\\u00e9om\\u00e9trie;\n"), "g\u00e9om\u00e9trie");
+        strictEqual(parseModuleFileName("export module g\\u00e9om\\u00e9trie;\n"), "g\u00e9om\u00e9trie");
+        strictEqual(parseModuleName("export module g\\U000000e9om\\u00e9trie;\n"), "g\u00e9om\u00e9trie");
+        strictEqual(parseModuleFileName("export module g\u00e9om\u00e9trie : p\\u00e0rt;\n"), "g\u00e9om\u00e9trie-p\u00e0rt");
+        // A backslash that begins no universal-character-name is no
+        // identifier either.
+        strictEqual(parseModuleName("export module g\\x00e9om\u00e9trie;\n"), undefined);
+    });
+
     it('collects all candidates of a conditionally ambiguous module declaration', () => {
         // The scanner cannot know which branch the compiler's preprocessing
         // configuration selects, so both candidates are reported (the
@@ -835,7 +854,7 @@ describe('module file generation configuration invalidation', () => {
             "const fs = require('fs');",
             "const p = require('path');",
             "const source = process.argv[process.argv.length - 1];",
-            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([\\w:]+)\\s*;/g), m => m[1].replace(':', '-'));",
+            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([^\\s;]+)\\s*;/g), m => m[1].replace(/\\u([0-9a-fA-F]{4})/g, (h, x) => String.fromCharCode(parseInt(x, 16))).replace(':', '-'));",
             "fs.writeFileSync(p.join(process.cwd(), names[names.length - 1] + '.eifc'), p.basename(source));",
             `process.exit(${JSON.stringify(failFor)}.includes(p.basename(source)) ? 1 : 0);`
         ].join("\n"));
@@ -908,7 +927,7 @@ describe('module file generation configuration invalidation', () => {
             "  return;",
             "}",
             "const source = args[args.length - 1];",
-            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([\\w:]+)\\s*;/g), m => m[1].replace(':', '-'));",
+            "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([^\\s;]+)\\s*;/g), m => m[1].replace(/\\u([0-9a-fA-F]{4})/g, (h, x) => String.fromCharCode(parseInt(x, 16))).replace(':', '-'));",
             "const outputIndex = behavior.inPlace ? -1 : args.indexOf('--create_module_interface');",
             "const output = outputIndex === -1 ? p.join(process.cwd(), names[names.length - 1] + '.eifc') : args[outputIndex + 1];",
             "const complete = names[names.length - 1] + ' built in ' + process.cwd() + ' relative:' + fs.existsSync('relative_probe.inc');",
@@ -1560,8 +1579,8 @@ describe('module file generation configuration invalidation', () => {
     });
 
     /** What the metadata records for a unit: its implicit headers and the rest of its record. */
-    function recordedUnit(dir: string, source: string): { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string } {
-        const metadata: { units: Record<string, { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string }> } =
+    function recordedUnit(dir: string, source: string): { file?: string; implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string } {
+        const metadata: { units: Record<string, { file?: string; implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string }> } =
             JSON.parse(fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8"));
         return metadata.units[source];
     }
@@ -1838,6 +1857,102 @@ describe('module file generation configuration invalidation', () => {
         deepStrictEqual(result.generated, [source]);
         deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
         ok((await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies.includes(sdkHeader));
+    });
+
+    it('asks about the headers the compiler reads for dependencies the scan cannot establish', async () => {
+        // A macro include ("#include API_HEADER"), an #include_next: the
+        // scan cannot see what the compiler reads. The preprocessed unit
+        // names the files all the same, so those the compiler reads through
+        // paths of its own are fingerprinted and watched like the ones a
+        // resolved include leads to -- a unit with ONLY such includes used
+        // to have none of that: its headers were invisible.
+        for (const sourceText of [
+            'module;\n#define SDK_HEADER "sdk.h"\n#include SDK_HEADER\nexport module math;\n',
+            'export module math;\n#include_next <sdk.h>\n'
+        ]) {
+            const context: string = JSON.stringify(sourceText);
+            const dir: string = makeTempDir();
+            const sdkDir: string = makeTempDir();
+            const source: string = path.join(dir, "math.cppm");
+            const sdkHeader: string = path.join(sdkDir, "sdk.h");
+            fs.writeFileSync(source, sourceText);
+            fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+            const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source] }), extraArgs: [], cppStandard: undefined };
+            const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+            deepStrictEqual(result.failed, [], context);
+            deepStrictEqual(result.generated, [source], context);
+            deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader], context);
+            ok((await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies.includes(sdkHeader),
+                `the header the compiler found should be tracked: ${context}`);
+        }
+    });
+
+    it('asks about the headers the compiler finds for an unresolved forced include', async () => {
+        // A forced include that resolves through no configured path: the
+        // compiler may still find it through a path of its own (a built-in
+        // include directory, an SDK's). The preprocessed unit is asked
+        // about it, and the file it reads is fingerprinted and watched.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source] }),
+            extraArgs: ["--preinclude", "sdk.h"],
+            cppStandard: undefined
+        };
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(first.failed, []);
+        deepStrictEqual(first.generated, [source]);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+        ok((await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: ["sdk.h"], moduleDirs: [] })).dependencies.includes(sdkHeader),
+            "the header the compiler found for the forced include should be tracked");
+        // Its content is an input like any other: an edit regenerates the unit.
+        await new Promise(r => setTimeout(r, 15));
+        fs.writeFileSync(sdkHeader, "#define SDK 2\n");
+        const second: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(second.failed, []);
+        deepStrictEqual(second.generated, [source], "the unit should be regenerated after the header its forced include found changed");
+    });
+
+    it('generates the module interface file of a unit whose module name is outside ASCII', async () => {
+        // The predicted output name decides where the unit is staged, what
+        // the record names, and where an importer looks the module up. A
+        // name the scanner rejects would leave the unit without any of
+        // that.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "g\u00e9om\u00e9trie.cppm");
+        fs.writeFileSync(source, "export module g\u00e9om\u00e9trie;\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, {}), extraArgs: [], cppStandard: undefined };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(result.generated, [source]);
+        strictEqual(recordedUnit(dir, source).file, "g\u00e9om\u00e9trie.eifc");
+        ok(fs.existsSync(path.join(dir, "g\u00e9om\u00e9trie.eifc")), "the module interface file should be named after the module");
+        // The universal-character-name spelling of the same name denotes
+        // the same module, and the same output file.
+        const spelled: string = path.join(dir, "geom.cppm");
+        fs.writeFileSync(spelled, "export module g\\u00e9om\\u00e9trie;\n");
+        const spelledResult: ModuleFileGenerationResult = await generateModuleFiles(options, [spelled], dir, () => {});
+        deepStrictEqual(spelledResult.failed, []);
+        deepStrictEqual(spelledResult.generated, [spelled]);
+        strictEqual(recordedUnit(dir, spelled).file, "g\u00e9om\u00e9trie.eifc");
+    });
+
+    it('resolves an import of a module whose name is outside ASCII or spelled with universal-character-names', async () => {
+        // Both spellings of one identifier are one module name: the
+        // importer's dependency is the exporter's module interface file.
+        const dir: string = makeTempDir();
+        const moduleFile: string = path.join(dir, "g\u00e9om\u00e9trie.eifc");
+        fs.writeFileSync(moduleFile, "");
+        for (const importText of ['import g\u00e9om\u00e9trie;\n', 'import g\\u00e9om\\u00e9trie;\n']) {
+            const importer: string = path.join(dir, `importer-${importText.includes("\\") ? "ucn" : "literal"}.cppm`);
+            fs.writeFileSync(importer, `${importText}export module importer;\n`);
+            const tracked: TrackedDependencies = await collectTrackedDependencies([importer], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] });
+            ok(tracked.dependencies.includes(moduleFile), `the import should resolve to the module interface file: ${JSON.stringify(tracked.dependencies)}`);
+        }
     });
 
     it('recompiles a unit with a macro include on every run', async () => {

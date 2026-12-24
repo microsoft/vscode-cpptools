@@ -314,20 +314,50 @@ function stripInactivePreprocessorRegions(source: string): string {
 }
 
 /**
+ * The pattern of a universal-character-name: "\u00e9" or "\U0001F600",
+ * the spelling a source may use for a character it cannot or does not want
+ * to spell literally. In an identifier it denotes the character itself, so
+ * "geom\u00e9trie" names the module "géométrie".
+ */
+const universalCharacterNamePattern: string = "\\\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})";
+
+/**
+ * The pattern of a C++ identifier: a starting character -- a letter, "_",
+ * also one outside ASCII ("g\u00e9om\u00e9trie" is a module name) --, then
+ * continuing ones (letters, digits, "_"). Any of them may be spelled as a
+ * universal-character-name instead. ID_Start and ID_Continue approximate
+ * the standard's XID properties; they differ in a handful of characters no
+ * module is named with, and the compiler has the final say about a name
+ * (a misprediction fails the output verification, it is not silently
+ * accepted).
+ */
+const cppIdentifierPattern: string = `(?:[_\\p{ID_Start}]|${universalCharacterNamePattern})(?:[_\\p{ID_Continue}]|${universalCharacterNamePattern})*`;
+
+/**
  * The pattern of a module name: an identifier, optionally followed by more
  * identifiers separated by "." or ":" (module partitions). Whitespace
  * around the separators is allowed ("export module math : parts;" and
  * "import std . io;" are valid) and is removed when the name is
  * normalized.
  */
-const moduleNamePattern: string = "[A-Za-z0-9_][A-Za-z0-9_]*(?:\\s*[.:]\\s*[A-Za-z0-9_][A-Za-z0-9_]*)*";
+const moduleNamePattern: string = `${cppIdentifierPattern}(?:\\s*[.:]\\s*${cppIdentifierPattern})*`;
 
 /**
  * Normalize a module name: whitespace between the name's tokens (around
- * the "." and ":" separators) is removed.
+ * the "." and ":" separators) is removed, and the universal-character-name
+ * spellings are decoded into the characters they denote -- both spellings
+ * of one identifier are one module name, for its declaration, for its
+ * imports, and for the module interface file it is looked up under.
  */
 function normalizeModuleName(name: string): string {
-    return name.replace(/\s*([.:])\s*/g, "$1");
+    return decodeUniversalCharacterNames(name.replace(/\s*([.:])\s*/g, "$1"));
+}
+
+/** Decode the universal-character-name spellings in the given text: each denotes the character itself. */
+function decodeUniversalCharacterNames(text: string): string {
+    return text.replace(/\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
+        (matched: string, hexadecimal4: string, hexadecimal8: string): string =>
+            String.fromCodePoint(parseInt(hexadecimal8 !== undefined ? hexadecimal8 : hexadecimal4, 16)));
 }
 
 /**
@@ -364,7 +394,7 @@ function stripPreprocessorLogicalLines(source: string): string {
 export function parseModuleName(source: string): string | undefined {
     const code: string = stripPreprocessorLogicalLines(
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
-    const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`));
+    const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "u"));
     return match ? normalizeModuleName(match[1]) : undefined;
 }
 
@@ -384,7 +414,7 @@ export function parseModuleFileCandidates(source: string): string[] {
     const code: string = stripPreprocessorLogicalLines(
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
     const candidates: string[] = [];
-    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "g"))) {
+    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "gu"))) {
         const fileName: string = moduleFileSpelling(normalizeModuleName(match[1]));
         if (!candidates.includes(fileName)) {
             candidates.push(fileName);
@@ -1509,8 +1539,9 @@ interface LocalDependencyScan {
     unresolvedIncludes: string[];
     /**
      * The include names of the form "<name>" or '"name"' that resolved to
-     * no file (distinct from the other unresolved includes): the compiler may
-     * still find them through paths of its own (see implicitHeadersOf).
+     * no file -- and the names of unresolved forced includes --, distinct
+     * from the other unresolved includes: the compiler may still find them
+     * through paths of its own (see implicitHeadersOf).
      */
     unresolvedNamedIncludes: string[];
     /**
@@ -1732,7 +1763,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // the same line. Whitespace between the name's tokens (around "."
         // and ":") is allowed and normalized.
         const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
-        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gm"))) {
+        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gmu"))) {
             const rawName: string = normalizeModuleName(match[1]);
             const resolvedModuleNames: string[] = [];
             if (rawName.startsWith(':')) {
@@ -1807,6 +1838,15 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             watchedCandidates.push(...candidates.slice(0, resolvedIndex));
             await scanFile(candidates[resolvedIndex], 0);
         } else {
+            // The forced include could not be resolved: like an unresolved
+            // ordinary include, its name is recorded -- the staleness check
+            // can conservatively handle it -- and marked as one the
+            // compiler may still find through a path of its own (a built-in
+            // include directory, an SDK's: see implicitHeadersOf), so the
+            // preprocessed unit is asked about it and the file it reads is
+            // fingerprinted and watched.
+            unresolvedIncludes.push(preincludeFile);
+            unresolvedNamedIncludes.push(preincludeFile);
             watchedCandidates.push(...candidates);
         }
     }
@@ -3527,8 +3567,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // The files the compiler read that the scan did not resolve to
             // (see ModuleUnitGenerationRecord.implicitHeaders): null when the
             // compiler gave no answer. Asked for when the scan left include
-            // names unresolved; else there are none.
-            let unitImplicitHeaders: string[] | null = unitScan.unresolvedNamedIncludes.length === 0 ? [] : null;
+            // names unresolved OR could not establish the dependencies at
+            // all (a macro include, an #include_next, a depth-limited scan:
+            // the compiler reads SOMETHING then, whatever the scan failed to
+            // see, and its answer is the only way to learn it); else there
+            // are none.
+            let unitImplicitHeaders: string[] | null = unitScan.unresolvedNamedIncludes.length === 0 && !unitScan.hasUnknownDependencies ? [] : null;
             let publishAs: string | undefined = predictedModuleFileName;
             const needsPreprocessPass: boolean = unitImplicitHeaders === null || ambiguousModuleUnits.has(interfaceFilePath);
             if (ambiguousModuleUnits.has(interfaceFilePath)) {
@@ -3542,7 +3586,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         options.compilerPath, [...getEdgStandardArgs(options.cppStandard), "--modules", "--preprocess", ...options.extraArgs, interfaceFilePath],
                         targetDir,
                         (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned),
-                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "m"),
+                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "mu"),
                         preprocessedLineMarkerPattern);
                 } finally {
                     // A candidate the probe wrote keeps its new file -- the
@@ -3948,10 +3992,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     // The implicit headers the record names (see
                     // recordedImplicitHeaders): what the pass reported, and
                     // the earlier recorded ones that are missing now. When
-                    // the scan resolves every include name, the compiler
-                    // reads none through a path of its own, and nothing
-                    // recorded before carries over.
-                    const asksForImplicitHeaders: boolean = unitScan.unresolvedNamedIncludes.length > 0;
+                    // the scan resolved every include name AND established
+                    // the dependencies, the compiler reads none through a
+                    // path of its own, and nothing recorded before carries
+                    // over.
+                    const asksForImplicitHeaders: boolean = unitScan.unresolvedNamedIncludes.length > 0 || unitScan.hasUnknownDependencies;
                     const recordedHeaders: { implicitHeaders: string[] | null; missingImplicitHeaders: string[] } = recordedImplicitHeaders(
                         unitImplicitHeaders,
                         asksForImplicitHeaders
