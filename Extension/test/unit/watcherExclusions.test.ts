@@ -7,7 +7,7 @@ import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, it } from 'mocha';
+import { afterEach, describe, it } from 'mocha';
 import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from '../../src/LanguageServer/watcherExclusions';
 
 describe('WatcherExclusions', () => {
@@ -260,5 +260,72 @@ describe('the watch pattern of a single file', () => {
         strictEqual(fileWatchPattern("\tvalues.h\n"), "[\t]values.h[\n]");
         // A space inside a name is kept as it is.
         strictEqual(fileWatchPattern("my header.h"), "my header.h");
+    });
+});
+
+describe('the stamp of a polled file', () => {
+    const dirs: string[] = [];
+
+    function makeTempDir(): string {
+        const dir: string = fs.mkdtempSync(path.join(os.tmpdir(), "cpptools-stamps-"));
+        dirs.push(dir);
+        return dir;
+    }
+
+    afterEach(() => {
+        while (dirs.length > 0) {
+            const dir: string | undefined = dirs.pop();
+            if (dir) {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('tells a retargeted symbolic link apart although the new target shares the size and the modification time', (): void => {
+        // The stamp follows a symbolic link: the target's size and
+        // modification time. A link pointed at another file of the same size
+        // and time denotes other contents all the same, and the poll must
+        // notice -- where no watcher reports the link, the stamp is all there
+        // is.
+        const dir: string = makeTempDir();
+        const first: string = path.join(dir, "v1.h");
+        const second: string = path.join(dir, "v2.h");
+        fs.writeFileSync(first, "#define A 1\n");
+        fs.writeFileSync(second, "#define B 2\n");
+        const time: Date = new Date(Math.floor(Date.now() / 1000) * 1000 - 3600000);
+        fs.utimesSync(first, time, time);
+        fs.utimesSync(second, time, time);
+        const link: string = path.join(dir, "api.h");
+        try {
+            fs.symlinkSync(first, link, "file");
+        } catch (error) {
+            // Creating a file symbolic link needs a privilege Windows does
+            // not grant everywhere: nothing to test here then.
+            if ((error as NodeJS.ErrnoException).code !== "EPERM") {
+                throw error;
+            }
+            return;
+        }
+        const before: FileStamp | undefined = statFileStamp(link);
+        ok(before !== undefined);
+        // Followed, the stamps of the two targets are the same.
+        deepStrictEqual(statFileStamp(first), statFileStamp(second));
+        // Pointed at the other file: a different stamp.
+        fs.rmSync(link);
+        fs.symlinkSync(second, link, "file");
+        const after: FileStamp | undefined = statFileStamp(link);
+        ok(after !== undefined);
+        ok(before.linkTarget !== after.linkTarget, "the stamp should name the link's target");
+        deepStrictEqual(changedFileStamps(new Map([[link, before]]), new Map([[link, after]])), [link]);
+    });
+
+    it('keeps the stamp of a plain file to its size and modification time', () => {
+        const dir: string = makeTempDir();
+        const file: string = path.join(dir, "plain.h");
+        fs.writeFileSync(file, "#define A 1\n");
+        const stamp: FileStamp | undefined = statFileStamp(file);
+        ok(stamp !== undefined);
+        strictEqual(stamp.linkTarget, undefined);
+        deepStrictEqual(changedFileStamps(new Map([[file, stamp]]), new Map([[file, statFileStamp(file)]])), []);
     });
 });

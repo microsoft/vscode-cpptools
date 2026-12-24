@@ -213,6 +213,22 @@ function spliceLines(source: string): string {
 }
 
 /**
+ * Preprocessing directives at the start of a line. A directive begins with
+ * "#" or with its digraph spelling "%:" (they are the same token to the
+ * preprocessor: "%:include <vector>" is an include), with the whitespace
+ * allowed before it and between it and the directive's name. A scanned
+ * directive that is not recognized as one would be neither tracked nor
+ * marked unknown: its header could change without the module being
+ * regenerated, and an include inside an inactive "%:if 0" region would be
+ * taken for an input.
+ */
+const directiveLinePattern: RegExp = /^\s*(?:#|%:)\s*(\w+)(.*)$/;
+const preprocessorLineStartPattern: RegExp = /^\s*(?:#|%:)/;
+const includePattern: RegExp = /^\s*(?:#|%:)\s*include\s*([<"])([^">]+)[">]/gm;
+const includeNextPattern: RegExp = /^\s*(?:#|%:)\s*include_next\b[ \t]*(.*)$/gm;
+const nonliteralIncludePattern: RegExp = /^\s*(?:#|%:)\s*include\s+([^\s<"]\S*)/gm;
+
+/**
  * Strip string and character literals from the given source text so that
  * lexical scanning does not match inside them (e.g. an "export module
  * decoy;" example inside a documentation string).
@@ -248,7 +264,7 @@ function stripInactivePreprocessorRegions(source: string): string {
         return a === -1 && b === -1 ? -1 : 0;
     };
     return lines.map((line: string) => {
-        const directiveMatch: RegExpMatchArray | null = line.match(/^\s*#\s*(\w+)(.*)$/);
+        const directiveMatch: RegExpMatchArray | null = line.match(directiveLinePattern);
         if (directiveMatch) {
             const directive: string = directiveMatch[1];
             const condition: string = (directiveMatch[2] || "").trim();
@@ -323,7 +339,7 @@ function stripPreprocessorLogicalLines(source: string): string {
     const lines: string[] = source.split("\n");
     let inDirective: boolean = false;
     return lines.map((line: string): string => {
-        const isDirective: boolean = inDirective || /^\s*#/.test(line);
+        const isDirective: boolean = inDirective || preprocessorLineStartPattern.test(line);
         // A directive continues onto the next line when it ends with a
         // backslash.
         inDirective = isDirective && /\\\s*$/.test(line);
@@ -486,6 +502,12 @@ export interface ModuleDependencyScanOptions {
     preincludeFiles?: string[];
     /** Module search directories, from "--modules_directory" compiler arguments. */
     moduleDirs?: string[];
+    /**
+     * The content hashes of files by size and modification time, shared by
+     * the units of a run (see implicitHeadersFingerprint): a system header
+     * is an input of many of them.
+     */
+    hashCache?: Map<string, string>;
 }
 
 /** The result of collecting the tracked dependencies of a set of units. */
@@ -565,6 +587,18 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
                 continue;
             }
             dependencies.add(candidate);
+        }
+    }
+    // The headers the compiler found through paths of its own (recorded at
+    // the units' last successful generations, see
+    // ModuleUnitGenerationRecord.implicitHeaders) are inputs like the
+    // resolved ones, and are watched like them. Only those that exist: a
+    // missing one makes its unit stale, which the next generation notices.
+    for (const interfaceFilePath of interfaceFilePaths) {
+        for (const implicitHeader of metadata?.units?.[interfaceFilePath]?.implicitHeaders ?? []) {
+            if (fs.existsSync(implicitHeader)) {
+                dependencies.add(implicitHeader);
+            }
         }
     }
     return { dependencies: Array.from(dependencies), hasUnknownDependencies };
@@ -992,6 +1026,91 @@ function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string
 }
 
 /**
+ * The line markers of a preprocessed unit ("#line 12 "/sdk/inc/api.h"" or
+ * "# 12 "/sdk/inc/api.h" 1 3"): the first group is the file the compiler
+ * reads there. A preprocess-only pass names every file it reads this way,
+ * headers it found through paths of its own included.
+ */
+const preprocessedLineMarkerPattern: RegExp = /^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+[ \t]+"([^"\r\n]+)"/gm;
+
+/**
+ * The files among the line markers of a unit's preprocessed output that
+ * its scan did not resolve to, and that exist: the headers the compiler
+ * found through paths of its own -- its built-in include directories, an
+ * SDK's --, which the include names the scan could not resolve lead to.
+ * They are inputs of the unit like its resolved dependencies, and are
+ * fingerprinted and watched like them (see
+ * ModuleUnitGenerationRecord.implicitHeaders): a compiler resolves them,
+ * the scan cannot, and without them an edit to such a header left the
+ * output stale on every later generation. A marker path relative to the
+ * compiler's working directory is resolved against targetDir.
+ */
+function implicitHeadersOf(collected: readonly string[], interfaceFilePath: string, targetDir: string, scan: LocalDependencyScan): string[] {
+    const resolved: Set<string> = new Set<string>(scan.dependencies.map((dependency: string): string => path.resolve(dependency)));
+    const unit: string = path.resolve(interfaceFilePath);
+    const headers: string[] = [];
+    for (const marker of collected) {
+        const file: string = path.resolve(targetDir, marker);
+        if (file === unit || resolved.has(file) || headers.includes(file)) {
+            continue;
+        }
+        try {
+            if (!fs.statSync(file).isFile()) {
+                continue;
+            }
+        } catch {
+            continue;
+        }
+        headers.push(file);
+    }
+    return headers;
+}
+
+/**
+ * The fingerprint of a unit's implicit headers: a SHA-1 over the sorted
+ * (path, content hash) pairs. undefined when one of them does not exist (any
+ * more): the output was built from a file that is gone. The cache keeps a
+ * file's hash by its size and modification time for the duration of a run
+ * (path -> "size:mtimeMs:hash"): the same system header is an input of many
+ * units.
+ */
+async function implicitHeadersFingerprint(implicitHeaders: readonly string[], hashCache: Map<string, string>): Promise<string | undefined> {
+    const entries: string[] = [];
+    for (const header of implicitHeaders) {
+        let stat: fs.Stats;
+        try {
+            stat = await fs.promises.stat(header);
+        } catch {
+            return undefined;
+        }
+        const stamp: string = `${stat.size}:${stat.mtimeMs}:`;
+        const cached: string | undefined = hashCache.get(header);
+        let hash: string;
+        if (cached !== undefined && cached.startsWith(stamp)) {
+            hash = cached.substring(stamp.length);
+        } else {
+            const content: Buffer | undefined = await fs.promises.readFile(header).catch(() => undefined);
+            if (content === undefined) {
+                return undefined;
+            }
+            hash = createHash("sha1").update(content).digest("hex");
+            if (hashCache.size > 5000) {
+                hashCache.clear();
+            }
+            hashCache.set(header, `${stamp}${hash}`);
+        }
+        entries.push(`${header}:${hash}`);
+    }
+    entries.sort();
+    return entries.length === 0 ? "" : createHash("sha1").update(entries.join("\n")).digest("hex");
+}
+
+/** A unit's input fingerprint, extended by the fingerprint of its implicit headers (see implicitHeadersFingerprint). */
+function fingerprintWithImplicitHeaders(fingerprint: string, implicitHeadersFingerprint: string): string {
+    return implicitHeadersFingerprint === "" ? fingerprint : createHash("sha1").update(fingerprint).update("\0").update(implicitHeadersFingerprint).digest("hex");
+}
+
+/**
  * Snapshot the revisions of a unit's inputs (its source, its resolved
  * dependencies, and the watched candidates) before a compiler invocation,
  * so that a change made while the compiler runs can be detected: the
@@ -1000,13 +1119,15 @@ function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string
  * change.
  */
 async function snapshotInputRevisions(interfaceFilePath: string, targetDir: string, scanOptions: ModuleDependencyScanOptions,
-    owningModuleFileName?: string): Promise<InputSnapshot> {
+    owningModuleFileName?: string, unitScan?: LocalDependencyScan): Promise<InputSnapshot> {
     const mtimeOf: (filePath: string) => Promise<number> = async (filePath): Promise<number> => {
         const stat: fs.Stats | undefined = await fs.promises.stat(filePath).catch(() => undefined);
         return stat === undefined ? -1 : stat.mtimeMs;
     };
     const revisions: InputRevision[] = [{ path: interfaceFilePath, mtimeMs: await mtimeOf(interfaceFilePath) }];
-    const scan: LocalDependencyScan = await collectLocalDependencies(
+    // The caller's scan of the unit, when it already made one for the same
+    // module name (the generation does, before deciding on the compilation).
+    const scan: LocalDependencyScan = unitScan ?? await collectLocalDependencies(
         interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? [],
         scanOptions.moduleDirs ?? [], owningModuleFileName);
     for (const dependency of scan.dependencies) {
@@ -1325,6 +1446,12 @@ interface LocalDependencyScan {
      */
     unresolvedIncludes: string[];
     /**
+     * The include names of the form "<name>" or '"name"' that resolved to
+     * no file (distinct from the other unresolved includes): the compiler may
+     * still find them through paths of its own (see implicitHeadersOf).
+     */
+    unresolvedNamedIncludes: string[];
+    /**
      * The candidate paths to watch for includes: the unresolved includes'
      * candidates (where they would resolve if they existed), plus the
      * higher-priority candidates of resolved includes (a file appearing
@@ -1372,6 +1499,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
     moduleDirs: string[] = [], owningModuleFileName?: string): Promise<LocalDependencyScan> {
     const dependencies: string[] = [];
     const unresolvedIncludes: string[] = [];
+    const unresolvedNamedIncludes: string[] = [];
     const watchedCandidates: string[] = [];
     const contentHashes: Map<string, string> = new Map<string, string>();
     let hasUnknownDependencies: boolean = false;
@@ -1481,7 +1609,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         const commentFree: string = stripInactivePreprocessorRegions(stripComments(spliceLines(source)));
         // Both include forms are resolved like the compiler resolves them
         // (see includeCandidates).
-        for (const match of commentFree.matchAll(/^\s*#\s*include\s*([<"])([^">]+)[">]/gm)) {
+        for (const match of commentFree.matchAll(includePattern)) {
             const quoted: boolean = match[1] === '"';
             const includeName: string = match[2];
             const candidates: string[] = includeCandidates(includeName, quoted, path.dirname(filePath));
@@ -1500,6 +1628,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
                 // the candidate paths so a header appearing there triggers
                 // a regeneration.
                 unresolvedIncludes.push(includeName);
+                unresolvedNamedIncludes.push(includeName);
                 watchedCandidates.push(...candidates);
             }
         }
@@ -1513,7 +1642,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // its operand ("#include_next<api.h>" is valid), and a macro operand
         // ("#include_next API_HEADER") like the angle and quoted forms --
         // none of them is matched by the include regexes above or below.
-        for (const match of commentFree.matchAll(/^\s*#\s*include_next\b[ \t]*(.*)$/gm)) {
+        for (const match of commentFree.matchAll(includeNextPattern)) {
             const operand: string = match[1].trim();
             const namedInclude: RegExpMatchArray | null = operand.match(/^[<"]([^">]+)[">]$/);
             unresolvedIncludes.push(namedInclude !== null ? namedInclude[1] : operand);
@@ -1526,7 +1655,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // macro's header must actually recompile, which a stable recorded
         // set would hide); there are no meaningful candidate paths to
         // watch.
-        for (const match of commentFree.matchAll(/^\s*#\s*include\s+([^\s<"]\S*)/gm)) {
+        for (const match of commentFree.matchAll(nonliteralIncludePattern)) {
             unresolvedIncludes.push(match[1]);
             hasUnknownDependencies = true;
         }
@@ -1619,7 +1748,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             watchedCandidates.push(...candidates);
         }
     }
-    return { dependencies, unresolvedIncludes, watchedCandidates, hasUnknownDependencies, contentHashes };
+    return { dependencies, unresolvedIncludes, unresolvedNamedIncludes, watchedCandidates, hasUnknownDependencies, contentHashes };
 }
 
 /** Options controlling the staleness check of a module interface file. */
@@ -1668,6 +1797,21 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
      * unit on every run.
      */
     previousUnresolvedIncludes?: string[];
+    /**
+     * The implicit headers recorded at the last successful compilation (see
+     * ModuleUnitGenerationRecord.implicitHeaders): covered by the recorded
+     * fingerprint -- one of them missing or changed makes the unit stale.
+     * null: none could be recorded (the compiler gave no answer). Absent:
+     * nothing is recorded about them, and the unit has unresolved includes:
+     * it is stale, to have them recorded.
+     */
+    previousImplicitHeaders?: string[] | null;
+    /**
+     * The unit's dependency scan, when the caller already made it (the
+     * generation scans each unit once, before deciding whether it needs
+     * compilation, and reuses the result here).
+     */
+    scan?: LocalDependencyScan;
     /**
      * The identity (size and mtime) of the produced module interface file
      * at the last generation. A mismatch means the output was rewritten by
@@ -1736,9 +1880,20 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
                 return true;
             }
         }
-        const scan: LocalDependencyScan = await collectLocalDependencies(
+        const scan: LocalDependencyScan = options?.scan ?? await collectLocalDependencies(
             interfaceFilePath, targetDir, options?.includeDirs ?? [], options?.preincludeFiles ?? [],
             options?.moduleDirs ?? [], moduleFileName);
+        if (options?.previousUnresolvedIncludes !== undefined && options.previousUnresolvedIncludes.length > 0
+            && options.previousImplicitHeaders === undefined) {
+            // The unit has includes the scan could not resolve, and nothing
+            // is recorded about the files the compiler found for them (a
+            // record from before those were tracked): regenerate it once, to
+            // have them recorded (see
+            // ModuleUnitGenerationRecord.implicitHeaders). Nothing recorded
+            // them, so an edit to such a header since the unit was last
+            // compiled could have gone unnoticed.
+            return true;
+        }
         if (treatUnresolvedAsStale) {
             if (scan.hasUnknownDependencies) {
                 // The scan encountered dependencies whose actual identity or
@@ -1778,14 +1933,22 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
                 return true;
             }
         }
-        if (options?.previousFingerprint !== undefined
-            && inputFingerprint(interfaceFilePath, scan) !== options.previousFingerprint) {
-            // The input CONTENTS changed since the last generation: the
-            // output was built from different inputs than the current ones,
-            // whatever the modification times claim (clock skew, copied or
-            // preserved timestamps). Regenerate instead of reusing the
-            // stale output.
-            return true;
+        if (options?.previousFingerprint !== undefined) {
+            // The implicit headers are part of the recorded fingerprint (see
+            // fingerprintWithImplicitHeaders): one of them missing makes the
+            // unit stale, one of them changed shows in the fingerprint.
+            const implicitPart: string | undefined = options.previousImplicitHeaders !== undefined && options.previousImplicitHeaders !== null
+                ? await implicitHeadersFingerprint(options.previousImplicitHeaders, options.hashCache ?? new Map<string, string>())
+                : "";
+            if (implicitPart === undefined
+                || fingerprintWithImplicitHeaders(inputFingerprint(interfaceFilePath, scan), implicitPart) !== options.previousFingerprint) {
+                // The input CONTENTS changed since the last generation: the
+                // output was built from different inputs than the current ones,
+                // whatever the modification times claim (clock skew, copied or
+                // preserved timestamps). Regenerate instead of reusing the
+                // stale output.
+                return true;
+            }
         }
         // With a recorded fingerprint that matches, the output was built
         // from exactly the current inputs and the unit is current; the
@@ -2010,9 +2173,10 @@ interface ModuleUnitGenerationRecord {
     dependencies: string[];
     /**
      * The input fingerprint at the last successful generation (a content
-     * hash over the source and its resolved inputs): the output is
-     * regenerated when the current inputs hash differently, so stale
-     * outputs are not reused on the strength of modification times alone.
+     * hash over the source and its resolved inputs, and over its implicit
+     * headers, see implicitHeaders): the output is regenerated when the
+     * current inputs hash differently, so stale outputs are not reused on
+     * the strength of modification times alone.
      */
     fingerprint?: string;
     /**
@@ -2024,6 +2188,19 @@ interface ModuleUnitGenerationRecord {
      * current unit on every run.
      */
     unresolvedIncludes?: string[];
+    /**
+     * The files the compiler read for the unit that its scan did not
+     * resolve (see implicitHeadersOf): the headers it found through paths
+     * of its own -- its built-in include directories, an SDK's -- which the
+     * include names among the unresolved includes lead to. They are inputs
+     * like the resolved dependencies: covered by the fingerprint, and
+     * watched. null: the compiler gave no answer (it has no preprocess-only
+     * pass, or the pass failed). Absent: nothing was asked yet -- a unit
+     * with unresolved includes and no answer recorded is regenerated once,
+     * for the answer (its output may have been built from such a header
+     * that changed since, nothing having recorded it).
+     */
+    implicitHeaders?: string[] | null;
     /**
      * The identity (size and mtime) of the produced module interface file:
      * outputs are named only by module name, so a file rewritten by a
@@ -2127,6 +2304,11 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
                 unresolvedIncludes: Array.isArray(rawRecord.unresolvedIncludes)
                     ? (rawRecord.unresolvedIncludes as unknown[]).filter((includeName: unknown): boolean => typeof includeName === "string") as string[]
                     : undefined,
+                implicitHeaders: rawRecord.implicitHeaders === null
+                    ? null
+                    : Array.isArray(rawRecord.implicitHeaders)
+                        ? (rawRecord.implicitHeaders as unknown[]).filter((header: unknown): boolean => typeof header === "string") as string[]
+                        : undefined,
                 outputIdentity: rawRecord.outputIdentity !== null && typeof rawRecord.outputIdentity === "object"
                     && typeof (rawRecord.outputIdentity as Record<string, unknown>).size === "number"
                     && typeof (rawRecord.outputIdentity as Record<string, unknown>).mtimeMs === "number"
@@ -2768,7 +2950,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     const scanOptions: ModuleDependencyScanOptions = {
         includeDirs: extractIncludeDirs(options.extraArgs),
         preincludeFiles: extractPreincludeFiles(options.extraArgs),
-        moduleDirs: extractModuleDirs(options.extraArgs)
+        moduleDirs: extractModuleDirs(options.extraArgs),
+        // The content hashes of the units' implicit headers, shared by the
+        // units of this run (see implicitHeadersFingerprint).
+        hashCache: new Map<string, string>()
     };
     const everCompiled: Set<string> = new Set<string>();
     const pending: Set<string> = new Set(interfaceFilePaths);
@@ -2804,6 +2989,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // run: a stable set (system headers) does not make the unit stale on
     // the next run's first check.
     const lastSuccessfulUnresolvedIncludes: Map<string, string[]> = new Map<string, string[]>();
+    // The implicit headers of each unit's latest successful compilation in
+    // this run (see ModuleUnitGenerationRecord.implicitHeaders): the
+    // re-checks compare the recorded fingerprint with them included.
+    const lastSuccessfulImplicitHeaders: Map<string, string[] | null> = new Map<string, string[] | null>();
     // Units whose inputs (source or dependencies) changed while their
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
@@ -2980,6 +3169,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                 }
             }
+            // The unit's dependency scan. The staleness check needs it, and
+            // so does the compilation when one follows: the compiler is
+            // asked about the headers it found through paths of its own
+            // when the scan left include names unresolved (see
+            // implicitHeadersOf). Scanned once per pass, not once per use.
+            const unitScan: LocalDependencyScan = await collectLocalDependencies(
+                interfaceFilePath, targetDir, scanOptions.includeDirs ?? [], scanOptions.preincludeFiles ?? [],
+                scanOptions.moduleDirs ?? [], moduleFileNames.get(interfaceFilePath));
             const needsCompilation: boolean =
                 lastError.has(interfaceFilePath)
                 || inputsChanged.has(interfaceFilePath)
@@ -2992,6 +3189,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 || (failedPreviously.has(interfaceFilePath) && !everCompiledThisRun)
                 || await moduleFileNeedsRegeneration(interfaceFilePath, targetDir, {
                     ...scanOptions,
+                    scan: unitScan,
                     // The predicted module file name (the recorded output's
                     // name for conditionally ambiguous declarations): the
                     // staleness check examines the file this unit actually
@@ -3016,6 +3214,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         ?? (everCompiledThisRun ? undefined : previousRecord?.fingerprint),
                     previousUnresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
                         ?? (everCompiledThisRun ? undefined : previousRecord?.unresolvedIncludes),
+                    previousImplicitHeaders: lastSuccessfulImplicitHeaders.has(interfaceFilePath)
+                        ? lastSuccessfulImplicitHeaders.get(interfaceFilePath)
+                        : everCompiledThisRun ? null : previousRecord?.implicitHeaders,
                     previousOutputIdentity: everCompiledThisRun ? undefined : previousRecord?.outputIdentity
                 });
             if (!needsCompilation) {
@@ -3190,36 +3391,44 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             for (const byProduct of getCompilerByProductFiles(interfaceFilePath, targetDir)) {
                 byProductsBefore.set(byProduct, await fs.promises.stat(byProduct).catch(() => undefined));
             }
-            // The module whose interface the compiler builds decides where a
-            // STAGED output is published, so it must be known beforehand.
-            // For an unambiguous declaration it is the predicted name. For a
-            // conditionally ambiguous one it is whatever the compiler's
-            // preprocessing selects: the front end is asked for the
-            // preprocessed unit (a preprocess-only pass, before anything is
-            // snapshotted -- a compiler that does not know that pass may
-            // compile the unit instead), whose single module declaration
-            // names it. When the front end cannot be asked this way, or the
-            // answer is not one of the declaration's candidates, the unit is
-            // compiled IN PLACE, where the compiler names its output itself
-            // (see the output adoption below).
+            // A preprocess-only pass of the unit, when one is needed: the
+            // front end is asked for the preprocessed unit before anything is
+            // snapshotted. Its line markers name every file the compiler
+            // read (see implicitHeadersOf): the headers it found through
+            // paths of its own, which the scan could not resolve -- nothing
+            // recorded them, so an edit to one left the output stale. Its
+            // module declaration names the module a conditionally ambiguous
+            // unit builds, which decides where a STAGED output is published
+            // (for an unambiguous declaration that is the predicted name;
+            // when the front end cannot be asked, or the answer is not one
+            // of the declaration's candidates, the unit is compiled IN
+            // PLACE, where the compiler names its output itself -- see the
+            // output adoption below). A compiler that does not know the
+            // pass may compile the unit instead: like an in-place
+            // compilation, the pass gets the existing candidate inodes
+            // protected (POSIX); once the compiler answered the pass,
+            // nothing is moved.
+            let preprocessed: CompilerInvocationResult | undefined;
+            // The files the compiler read that the scan did not resolve to
+            // (see ModuleUnitGenerationRecord.implicitHeaders): null when the
+            // compiler gave no answer. Asked for when the scan left include
+            // names unresolved; else there are none.
+            let unitImplicitHeaders: string[] | null = unitScan.unresolvedNamedIncludes.length === 0 ? [] : null;
             let publishAs: string | undefined = predictedModuleFileName;
+            const needsPreprocessPass: boolean = unitImplicitHeaders === null || ambiguousModuleUnits.has(interfaceFilePath);
             if (ambiguousModuleUnits.has(interfaceFilePath)) {
                 publishAs = undefined;
-                // Like an in-place compilation, the probe gets the existing
-                // candidate inodes protected (POSIX): a compiler that does
-                // not know the preprocess-only pass compiles the unit
-                // instead -- in place, truncating whatever has the
-                // candidates' names. Once the compiler answered the pass,
-                // nothing is moved.
+            }
+            if (needsPreprocessPass) {
                 const probeBackups: Map<string, string> = preprocessPassHonored ? new Map<string, string>()
                     : await moveCandidateOutputsAside(candidateOutputsBefore, new Set<string>());
-                let preprocessed: CompilerInvocationResult;
                 try {
                     preprocessed = await invokeCompiler(
                         options.compilerPath, [...getEdgStandardArgs(options.cppStandard), "--modules", "--preprocess", ...options.extraArgs, interfaceFilePath],
                         targetDir,
                         (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned),
-                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "m"));
+                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "m"),
+                        preprocessedLineMarkerPattern);
                 } finally {
                     // A candidate the probe wrote keeps its new file -- the
                     // compilation below replaces it --; the others get their
@@ -3232,7 +3441,16 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 if (!await writeGenerationLockHeartbeat(lock)) {
                     return abortOnLostLock();
                 }
-                if (preprocessed.error === undefined && preprocessed.extracted !== undefined) {
+                if (preprocessed.error === undefined && preprocessed.collected !== undefined && preprocessed.collected.length > 0) {
+                    // The compiler answered the pass: it reported where it
+                    // reads from. (No marker at all -- it compiled instead,
+                    // or prints none --: no answer.)
+                    preprocessPassHonored = true;
+                    if (unitImplicitHeaders === null) {
+                        unitImplicitHeaders = implicitHeadersOf(preprocessed.collected, interfaceFilePath, targetDir, unitScan);
+                    }
+                }
+                if (ambiguousModuleUnits.has(interfaceFilePath) && preprocessed.error === undefined && preprocessed.extracted !== undefined) {
                     const preprocessedName: string = moduleFileSpelling(normalizeModuleName(preprocessed.extracted));
                     if (candidates.includes(preprocessedName)) {
                         publishAs = preprocessedName;
@@ -3249,7 +3467,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // timestamp would otherwise mask the change (the staleness
             // check compares mtimes). The unit is retried in that case.
             const inputSnapshot: InputSnapshot = await snapshotInputRevisions(
-                interfaceFilePath, targetDir, scanOptions, moduleFileNames.get(interfaceFilePath));
+                interfaceFilePath, targetDir, scanOptions, moduleFileNames.get(interfaceFilePath),
+                moduleFileNames.get(interfaceFilePath) === predictedModuleFileName ? unitScan : undefined);
+            // The implicit headers are inputs too: one of them changing or
+            // vanishing while the compiler runs is a change the retry must
+            // see, like one of the resolved dependencies.
+            for (const implicitHeader of unitImplicitHeaders ?? []) {
+                const stat: fs.Stats | undefined = await fs.promises.stat(implicitHeader).catch(() => undefined);
+                inputSnapshot.revisions.push({ path: implicitHeader, mtimeMs: stat === undefined ? -1 : stat.mtimeMs });
+            }
             lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
             inputsChanged.delete(interfaceFilePath);
             outputOverwritten.delete(interfaceFilePath);
@@ -3563,6 +3789,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         lastSuccessfulDependencies.delete(displacedDuplicate);
                         lastSuccessfulFingerprints.delete(displacedDuplicate);
                         lastSuccessfulUnresolvedIncludes.delete(displacedDuplicate);
+                        lastSuccessfulImplicitHeaders.delete(displacedDuplicate);
                         const duplicateError: string = duplicateModuleError(resolvedModuleFile, interfaceFilePath);
                         result.failed.push({ file: displacedDuplicate, error: duplicateError });
                         lastError.set(displacedDuplicate, duplicateError);
@@ -3597,8 +3824,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         recordedUnresolvedIncludes = adoptedScan.unresolvedIncludes;
                     }
                     lastSuccessfulDependencies.set(interfaceFilePath, recordedDependencies);
-                    lastSuccessfulFingerprints.set(interfaceFilePath, recordedFingerprint);
                     lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, recordedUnresolvedIncludes);
+                    // The implicit headers are part of the recorded
+                    // fingerprint (see fingerprintWithImplicitHeaders). One
+                    // that vanished during the compilation is noticed by the
+                    // snapshot's revisions: the unit is retried then.
+                    const implicitPart: string | undefined = unitImplicitHeaders === null ? ""
+                        : await implicitHeadersFingerprint(unitImplicitHeaders, scanOptions.hashCache ?? new Map<string, string>());
+                    lastSuccessfulImplicitHeaders.set(interfaceFilePath, unitImplicitHeaders);
+                    lastSuccessfulFingerprints.set(interfaceFilePath, fingerprintWithImplicitHeaders(recordedFingerprint, implicitPart ?? ""));
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -3782,6 +4016,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ?? metadata?.units?.[interfaceFilePath]?.fingerprint,
                 unresolvedIncludes: lastSuccessfulUnresolvedIncludes.get(interfaceFilePath)
                     ?? metadata?.units?.[interfaceFilePath]?.unresolvedIncludes,
+                implicitHeaders: lastSuccessfulImplicitHeaders.has(interfaceFilePath)
+                    ? lastSuccessfulImplicitHeaders.get(interfaceFilePath)
+                    : metadata?.units?.[interfaceFilePath]?.implicitHeaders,
                 outputIdentity
             };
         } else if (failed || unchangedFailed || deferred) {
@@ -3871,6 +4108,12 @@ interface CompilerInvocationResult {
      * match or matched more than once.
      */
     extracted?: string;
+    /**
+     * With a collection pattern (see invokeCompiler): the first groups of
+     * ALL the matches in the output, in order and without repeats -- unlike
+     * `extracted`, which is about a single match.
+     */
+    collected?: string[];
 }
 
 function quoteForCmd(arg: string, pctEnvVar?: string): string {
@@ -4081,7 +4324,7 @@ async function killProcessTree(child: ChildProcess): Promise<void> {
 }
 
 async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
-    lockLost?: () => Promise<boolean>, extract?: RegExp): Promise<CompilerInvocationResult> {
+    lockLost?: () => Promise<boolean>, extract?: RegExp, collect?: RegExp): Promise<CompilerInvocationResult> {
     // Resolve the command the way the launch resolves it (see
     // resolveCompilerExecutablePath): on Windows a bare command such as
     // "eccp" can resolve to a batch file ("eccp.cmd") in the working
@@ -4090,7 +4333,7 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
     // RESOLVED executable, not for the configured spelling, and the
     // resolved path is what gets invoked.
     const resolvedCompilerPath: string = await resolveCompilerExecutablePath(compilerPath, cwd) ?? compilerPath;
-    return invokeResolvedCompiler(resolvedCompilerPath, args, cwd, lockLost, extract);
+    return invokeResolvedCompiler(resolvedCompilerPath, args, cwd, lockLost, extract, collect);
 }
 
 /**
@@ -4100,10 +4343,12 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
  * preprocess-only pass can emit megabytes): each incoming chunk is searched
  * in its entirety for the pattern, and the first match's first group is
  * reported as `extracted` -- unless the output matches a second time, in
- * which case nothing is.
+ * which case nothing is. With `collect`, every match's first group is
+ * reported as `collected` as well (the line markers of a preprocessed unit,
+ * say); with either, the output is not captured as a whole.
  */
 function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: string,
-    lockLost?: () => Promise<boolean>, extract?: RegExp): Promise<CompilerInvocationResult> {
+    lockLost?: () => Promise<boolean>, extract?: RegExp, collect?: RegExp): Promise<CompilerInvocationResult> {
     return new Promise<CompilerInvocationResult>((resolve) => {
         let output: string = "";
         // The extraction state: the unmatched tail of the output, the first
@@ -4115,12 +4360,42 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         let extractionAmbiguous: boolean = false;
         const extractor: RegExp | undefined = extract === undefined ? undefined
             : new RegExp(extract.source, extract.flags.includes("g") ? extract.flags : `${extract.flags}g`);
+        // The collection state (see invokeCompiler): its own tail, since
+        // both patterns begin at a line start and keep their own place.
+        const collector: RegExp | undefined = collect === undefined ? undefined
+            : new RegExp(collect.source, collect.flags.includes("g") ? collect.flags : `${collect.flags}g`);
+        let collectionTail: string = "";
+        const collected: string[] = [];
+        const collectedSeen: Set<string> = new Set<string>();
         const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
+            if (collector !== undefined && collected.length < 10000) {
+                const text: string = collectionTail + chunk.toString();
+                collector.lastIndex = 0;
+                // What of the text no match consumed any more.
+                let rest: number = text.length;
+                while (collected.length < 10000) {
+                    const match: RegExpExecArray | null = collector.exec(text);
+                    if (match === null) {
+                        break;
+                    }
+                    rest = collector.lastIndex;
+                    if (!collectedSeen.has(match[1])) {
+                        collectedSeen.add(match[1]);
+                        collected.push(match[1]);
+                    }
+                }
+                // Only the last -- possibly partial -- line of it is retained
+                // for the next chunk.
+                collectionTail = text.substring(rest);
+                collectionTail = collectionTail.substring(collectionTail.lastIndexOf("\n") + 1);
+            }
             if (extractor === undefined) {
-                output += chunk.toString();
-                // Bound the captured output.
-                if (output.length > 16384) {
-                    output = output.substring(0, 16384);
+                if (collector === undefined) {
+                    output += chunk.toString();
+                    // Bound the captured output.
+                    if (output.length > 16384) {
+                        output = output.substring(0, 16384);
+                    }
                 }
                 return;
             }
@@ -4313,7 +4588,7 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     clearInterval(lockMonitorTimer);
                     lockMonitorTimer = undefined;
                 }
-                resolve(result);
+                resolve(collector === undefined ? result : { ...result, collected });
             }
         };
         if (lockLost !== undefined) {

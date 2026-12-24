@@ -150,17 +150,38 @@ export function changedDuringGeneration(before: ReadonlyMap<string, FileStamp | 
     return changed;
 }
 
-/** The stat fields of a file whose change must be noticed without watcher events. */
+/**
+ * The state of a file whose change must be noticed without watcher events:
+ * its modification time and size -- and, for a symbolic link, which file it
+ * leads to.
+ */
 export interface FileStamp {
     mtimeMs: number;
     size: number;
+    /**
+     * The real path a symbolic link leads to (absent for a plain file). The
+     * followed modification time and size do not tell a retargeted link
+     * apart when the new target happens to share them: a link to "v2/api.h"
+     * denotes other contents than one to "v1/api.h", whatever their stamps.
+     */
+    linkTarget?: string;
 }
 
 /** The stamp of the given file, or undefined when it does not exist (any more). */
 export function statFileStamp(filePath: string): FileStamp | undefined {
     try {
         const stats: fs.Stats = fs.statSync(filePath);
-        return { mtimeMs: stats.mtimeMs, size: stats.size };
+        const stamp: FileStamp = { mtimeMs: stats.mtimeMs, size: stats.size };
+        if (fs.lstatSync(filePath).isSymbolicLink()) {
+            try {
+                stamp.linkTarget = fs.realpathSync(filePath);
+            } catch {
+                // A link whose target cannot be resolved (any more): it is
+                // not "no link" -- the empty target keeps that visible.
+                stamp.linkTarget = "";
+            }
+        }
+        return stamp;
     } catch {
         return undefined;
     }
@@ -168,11 +189,12 @@ export function statFileStamp(filePath: string): FileStamp | undefined {
 
 /**
  * Whether two stamps denote the same state of a file: both missing, or the
- * same modification time and size.
+ * same modification time and size and (for a symbolic link) the same target.
  */
 function sameFileStamp(stampA: FileStamp | undefined, stampB: FileStamp | undefined): boolean {
     return stampA === stampB
-        || (stampA !== undefined && stampB !== undefined && stampA.mtimeMs === stampB.mtimeMs && stampA.size === stampB.size);
+        || (stampA !== undefined && stampB !== undefined && stampA.mtimeMs === stampB.mtimeMs && stampA.size === stampB.size
+            && stampA.linkTarget === stampB.linkTarget);
 }
 
 /**
