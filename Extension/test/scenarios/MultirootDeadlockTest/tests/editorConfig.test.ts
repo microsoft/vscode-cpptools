@@ -146,15 +146,17 @@ suite("EditorConfig in a multi-root workspace", () => {
     });
 
     test("restores ancestor watches when a visible document's workspace folder is removed", async () => {
-        const workspaceFile = vscode.workspace.workspaceFile ?? assert.fail("Workspace file is unavailable");
-        const workspaceContents = await readFile(workspaceFile.fsPath);
         const originalFolders = vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()) ?? [];
         const originalClients = vscode.workspace.workspaceFolders?.map(folder => extension.clients.getClientForFolder(folder)) ?? [];
+        const removedOriginalFolders: string[] = [];
         const isolatedRoot = await mkdtemp(path.join(path.dirname(secondFolder.uri.fsPath), 'editorconfig-root-'));
         directories.push(isolatedRoot);
         const isolatedUri = vscode.Uri.file(isolatedRoot);
         const sandbox = sinon.createSandbox();
         const creations = sandbox.spy(vscode.workspace, "createFileSystemWatcher");
+        const folderChanges = vscode.workspace.onDidChangeWorkspaceFolders(event => {
+            removedOriginalFolders.push(...event.removed.map(folder => folder.uri.toString()).filter(uri => originalFolders.includes(uri)));
+        });
 
         async function changeFolder(remove: boolean): Promise<void> {
             let subscription: vscode.Disposable | undefined;
@@ -200,14 +202,16 @@ suite("EditorConfig in a multi-root workspace", () => {
             } finally {
                 sandbox.restore();
                 try {
+                    // VS Code owns the workspace file; rewriting it can reload an empty workspace.
                     if (vscode.workspace.workspaceFolders?.some(folder => folder.uri.toString() === isolatedUri.toString())) {
                         await changeFolder(true);
                     }
                 } finally {
-                    await writeFile(workspaceFile.fsPath, workspaceContents);
+                    folderChanges.dispose();
                 }
             }
         }
+        assert.deepStrictEqual(removedOriginalFolders, [], "Existing workspace folders should not be removed");
         assert.deepStrictEqual(vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()) ?? [], originalFolders);
         vscode.workspace.workspaceFolders?.forEach((folder, index) => {
             assert.strictEqual(extension.clients.getClientForFolder(folder), originalClients[index],

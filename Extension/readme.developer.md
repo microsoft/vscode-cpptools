@@ -333,8 +333,8 @@ This will watch for changes to the walkthrough files and automatically copy them
 ### `yarn prep`
 > #### `yarn prep` - extension preparation
 
-This will call `yarn copy-walkthrough-media`, `yarn generate-native-strings`, `yarn translations-generate` to ensure
-that the generated files are up to date.
+This runs `yarn prep:dts`, `yarn copy-walkthrough-media`, `yarn generate-native-strings`, and
+`yarn translations-generate` to acquire the VS Code `*.d.ts` files and update generated files.
 
 ---
 ### `yarn lint`
@@ -387,8 +387,8 @@ This will use webpack to build the extension. This is only necessary when packag
 
 ---
 ### `yarn install`
-> #### `yarn install` - post `yarn install` steps (runs the `postinstall` script)
+> #### `yarn install` - install project dependencies
 
-Installs the VS Code `*.d.ts` files and then runs `yarn prep`
+Run [`yarn prep`](#yarn-prep) to acquire the VS Code `*.d.ts` files and prepare the extension for a build.
 
 You should run `npm run bootstrap` after merging from upstream or switching branches. 
