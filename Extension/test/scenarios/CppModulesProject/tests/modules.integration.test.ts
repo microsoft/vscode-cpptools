@@ -2486,10 +2486,13 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
 
             // The unit changes once: its regeneration stops the language
             // server ONCE, for ONE generation with the stopped server (the
-            // module's output is in use until then). The fake compiler
-            // rewrites both module interface files on every invocation, so
-            // that generation also regenerates the other module, whose
-            // output its identity check finds rewritten: two compilations.
+            // module's output is in use until then). The module interface
+            // compiler is invoked three times: the module's preprocess-only
+            // pass (the unit's dependencies are unknowable, so the generator
+            // asks the front end which files it reads -- this front end does
+            // not know the pass and compiles instead), the module itself,
+            // and the other module, whose output the fake compiler rewrites
+            // on every invocation and whose identity check finds rewritten.
             const serversBeforeEdit: number = serverPids.size;
             const invocationsBeforeEdit: number = invocationCount();
             const beforeEdit: number = mtimeOfMathModule();
@@ -2498,8 +2501,8 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await awaitModuleFileRegeneration(mathModuleFile, beforeEdit, "after an imported module with unknowable dependencies changed");
             const serversAfterRegeneration: number = serverPids.size;
             const invocationsAfterRegeneration: number = invocationCount();
-            assert.strictEqual(invocationsAfterRegeneration, invocationsBeforeEdit + 2,
-                "expected the edit to cost one generation with the stopped server (two compilations: the module, and the other one the fake compiler rewrites)");
+            assert.strictEqual(invocationsAfterRegeneration, invocationsBeforeEdit + 3,
+                "expected the edit to cost one generation with the stopped server (three invocations: the module's preprocess-only pass, the module, and the other one the fake compiler rewrites)");
 
             // ...and the client recreated after it does not rebuild the
             // unit again, although it is stale on the first check of every
