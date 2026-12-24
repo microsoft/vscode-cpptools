@@ -1,5 +1,9 @@
 # C/C++ for Visual Studio Code Changelog
 
+## Unreleased
+### Bug Fixes
+* Fix duplicate attach configurations in the Debug and Configure Active File menus. [#13655](https://github.com/microsoft/vscode-cpptools/issues/13655)
+
 ## Version 1.36.0: November 19, 2026
 ### New Features
 * Add 'Type Hierarchy' support for C++ classes and structs. [#3799](https://github.com/microsoft/vscode-cpptools/issues/3799)
