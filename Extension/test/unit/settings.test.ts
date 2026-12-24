@@ -187,3 +187,63 @@ describe('Include Cleaner mapping settings', () => {
         }
     });
 });
+
+describe('module interface compiler settings telemetry', () => {
+    // The three module interface compiler settings may carry local paths,
+    // usernames, and sensitive defines (in the compiler arguments): only
+    // whether they are used may reach telemetry.
+    const defaults: Record<string, unknown> = {
+        intelliSenseModuleSearchPath: null,
+        intelliSenseModuleCompilerPath: null,
+        intelliSenseModuleCompilerArgs: []
+    };
+    let values: Record<string, unknown>;
+    // A configuration that knows only these settings.
+    const moduleConfiguration = {
+        intelliSenseModuleSearchPath: undefined,
+        intelliSenseModuleCompilerPath: undefined,
+        intelliSenseModuleCompilerArgs: undefined,
+        get: (key: string) => values[key],
+        inspect: (key: string) => ({ defaultValue: defaults[key] })
+    };
+    const moduleVscode = {
+        extensions: { getExtension: () => ({ packageJSON: packageJson }) },
+        workspace: { getConfiguration: () => moduleConfiguration }
+    };
+    // A tracker bound to the module settings' configuration (a fresh load:
+    // the tracker at the top of this file is bound to another one).
+    const loadModuleSettingsTracker: () => typeof import('../../src/LanguageServer/settingsTracker').SettingsTracker = () =>
+        load('../../src/LanguageServer/settingsTracker', { vscode: moduleVscode, '../common': common }).SettingsTracker;
+
+    beforeEach(() => {
+        values = {};
+    });
+
+    it('redacts the module interface compiler settings from telemetry', () => {
+        values = {
+            intelliSenseModuleSearchPath: 'C:\\Users\\someone\\private\\modules',
+            intelliSenseModuleCompilerPath: '/home/someone/secret/eccp',
+            intelliSenseModuleCompilerArgs: ['--define_macro', 'SECRET_TOKEN=abc', '--include_directory', '/home/someone/private/include']
+        };
+        const redacted: Record<string, string> = {
+            intelliSenseModuleSearchPath: '...',
+            intelliSenseModuleCompilerPath: '...',
+            intelliSenseModuleCompilerArgs: '...'
+        };
+        const tracker = new (loadModuleSettingsTracker())(undefined);
+        deepStrictEqual(tracker.getUserModifiedSettings(), redacted);
+        deepStrictEqual(tracker.getChangedSettings(), {});
+        // A change is reported the same way -- for the arguments too, which
+        // reach the redaction as an array rather than as a string.
+        values.intelliSenseModuleCompilerPath = '/somewhere/else/eccp';
+        values.intelliSenseModuleCompilerArgs = ['--define_macro', 'OTHER_TOKEN=xyz'];
+        deepStrictEqual(tracker.getChangedSettings(), { intelliSenseModuleCompilerPath: '...', intelliSenseModuleCompilerArgs: '...' });
+    });
+
+    it('does not report module interface compiler settings left at their defaults', () => {
+        values = { ...defaults };
+        const tracker = new (loadModuleSettingsTracker())(undefined);
+        deepStrictEqual(tracker.getUserModifiedSettings(), {});
+        deepStrictEqual(tracker.getChangedSettings(), {});
+    });
+});
