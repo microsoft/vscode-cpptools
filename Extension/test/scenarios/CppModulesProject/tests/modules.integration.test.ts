@@ -449,6 +449,51 @@ async function writeStagedModuleCompiler(counterFile: string): Promise<void> {
     }
 }
 
+// Write a fake module interface "compiler" like the default one (see
+// writeFakeModuleCompiler), whose "--preprocess" pass reports reading the
+// given files, as the line markers of a preprocessed unit: the files the
+// front end found through include paths of its own, which the generator's
+// dependency scan cannot resolve.
+async function writeImplicitHeaderModuleCompiler(headers: string[]): Promise<void> {
+    const fixturesDir: string = moduleFilesDir();
+    const scriptPath: string = fakeModuleCompilerPath();
+    if (process.platform === 'win32') {
+        await util.writeFileText(scriptPath, [
+            "@echo off",
+            "setlocal",
+            "set \"preprocess=\"",
+            ":next",
+            "if \"%~1\"==\"\" goto run",
+            "if /i \"%~1\"==\"--preprocess\" set \"preprocess=1\"",
+            "shift",
+            "goto next",
+            ":run",
+            // Not inside a parenthesized block: a path may hold parentheses.
+            "if defined preprocess goto preprocess",
+            `copy /Y "${fixturesDir}\\*.eifc" "%CD%\\" >nul`,
+            'for %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul',
+            "exit /b 0",
+            ":preprocess",
+            ...headers.map((header: string): string => `echo #line 1 "${header}"`),
+            "exit /b 0"
+        ].join("\r\n") + "\r\n");
+    } else {
+        await util.writeFileText(scriptPath, [
+            "#!/bin/sh",
+            'for a in "$@"; do',
+            '  if [ "$a" = "--preprocess" ]; then',
+            ...headers.map((header: string): string => `    printf '#line 1 "%s"\\n' "${header}"`),
+            "    exit 0",
+            "  fi",
+            "done",
+            `cp "${fixturesDir}"/*.eifc "$PWD/"`,
+            'touch "$PWD"/*.eifc',
+            "exit 0"
+        ].join("\n") + "\n");
+        await util.chmodAsync(scriptPath, '755');
+    }
+}
+
 /* **************************************************************************** */
 
 // Wait for a generation in progress (or debounced) to become QUIESCENT: the
@@ -1357,6 +1402,83 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             }
             await waitForModuleFileRegeneration(geometryModuleFile, beforeRestore);
             await awaitGenerationIdle("after the sources of the glob metacharacter test were restored");
+        }
+    });
+
+    test("a header the compiler finds through a path of its own is watched from the generation that discovered it", async function(): Promise<void> {
+        // Which files the front end reads through include paths of its own,
+        // the generator learns only from the compilation (the line markers
+        // of a preprocess-only pass): the refresh of the dependency watchers
+        // before a generation cannot know them. Such a file is outside the
+        // workspace and every configured include directory -- no other
+        // watcher reports it. A unit that acquired one would go stale on
+        // its next edit until an unrelated event happened to trigger a
+        // generation, unless the generation that discovered it leaves a
+        // watcher behind. A deleted one must keep its watcher for the same
+        // reason: nothing else would report its return.
+        const mathSource: string = path.join(workspacePath(), "math.cppm");
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        const sdkDirectory: string = path.join(os.tmpdir(), `cpptools-cppmodules-sdk-${process.pid}`);
+        const header: string = path.join(sdkDirectory, "sdk.h");
+        const compilerScript: string = fakeModuleCompilerPath();
+        const originalScript: string = await util.readFileText(compilerScript);
+        const originalSource: string = await util.readFileText(mathSource);
+        const mtimeOfMathModule: () => number = (): number => mtimeOfModuleFile(mathModuleFile) ?? -1;
+        // The headers the generation's record names for the unit (its
+        // implicit ones, and those of them recorded as missing).
+        const recordedHeaders: () => string[] = (): string[] => {
+            const metadataPath: string = path.join(generatedModulesDir(), ".cpptools-module-generation.json");
+            const metadata: { units: Record<string, { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[] }> } =
+                JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+            const sourceKey: string | undefined = Object.keys(metadata.units).find((key: string): boolean => path.basename(key) === "math.cppm");
+            const record: { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[] } | undefined =
+                sourceKey === undefined ? undefined : metadata.units[sourceKey];
+            return [...record?.implicitHeaders ?? [], ...record?.missingImplicitHeaders ?? []];
+        };
+        const isRecorded: (context: string) => void = (context: string): void => {
+            assert.ok(recordedHeaders().some((recorded: string): boolean => recorded.toLowerCase() === header.toLowerCase()),
+                `expected the generation to record the header for the unit ${context}: ${JSON.stringify(recordedHeaders())}`);
+        };
+        try {
+            fs.mkdirSync(sdkDirectory, { recursive: true });
+            await util.writeFileText(header, "#define SDK_VERSION 1\n");
+            await writeImplicitHeaderModuleCompiler([header]);
+            const beforeInclude: number = mtimeOfMathModule();
+            await util.writeFileText(mathSource, `module;\n#include "sdk.h"\n\n${originalSource}`);
+            // The unit's own change is reported by the workspace watcher.
+            // The generation it triggers compiles the unit, learns of the
+            // header from the front end, and records it...
+            await awaitModuleFileRegeneration(mathModuleFile, beforeInclude, "after the unit acquired a header the compiler finds through a path of its own");
+            isRecorded("after the unit acquired the header");
+            // ...and watches it from then on: an edit of it triggers a
+            // regeneration, although nothing else reports the file.
+            const beforeHeaderEdit: number = mtimeOfMathModule();
+            await util.writeFileText(header, "#define SDK_VERSION 2\n");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeHeaderEdit, "after a header the compiler finds through a path of its own changed");
+            // Deleted: the generation this triggers compiles the unit
+            // without the header (the fake front end does not check
+            // includes) and keeps its path recorded, as missing...
+            const beforeDeletion: number = mtimeOfMathModule();
+            await util.deleteFile(header);
+            await awaitModuleFileRegeneration(mathModuleFile, beforeDeletion, "after a header the compiler finds through a path of its own was deleted");
+            isRecorded("after the header was deleted");
+            // ...so its path stays watched: restoring it -- with the very
+            // contents it had -- is noticed, and regenerates the unit.
+            const beforeRestore: number = mtimeOfMathModule();
+            await util.writeFileText(header, "#define SDK_VERSION 2\n");
+            await awaitModuleFileRegeneration(mathModuleFile, beforeRestore, "after a header the compiler finds through a path of its own was restored");
+        } finally {
+            // Restore the compiler and the unit for the remaining tests,
+            // and remove the SDK directory.
+            const beforeCleanup: number = mtimeOfMathModule();
+            await util.writeFileText(compilerScript, originalScript);
+            if (process.platform !== 'win32') {
+                await util.chmodAsync(compilerScript, '755');
+            }
+            await util.writeFileText(mathSource, originalSource);
+            fs.rmSync(sdkDirectory, { recursive: true, force: true });
+            await waitForModuleFileRegeneration(mathModuleFile, beforeCleanup);
+            await awaitGenerationIdle("after the sources of the implicit header test were restored");
         }
     });
 

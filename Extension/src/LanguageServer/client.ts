@@ -3489,6 +3489,31 @@ export class DefaultClient implements Client {
                 // state before the generation.
                 await this.refreshModuleFileGeneratorArtifacts(generationSettings, interfaceFiles);
                 this.checkPolledInputsAfterGeneration(stampsBeforeCompilation);
+                if (result.recordedImplicitHeaderStamps !== undefined) {
+                    // The run learned of inputs only while it compiled: the
+                    // files the compiler read through paths of its own (see
+                    // ModuleUnitGenerationRecord.implicitHeaders) are
+                    // recorded by the compilation, so the refresh before the
+                    // generation could not know them. Such a file is outside
+                    // the workspace and every configured include directory
+                    // -- nothing else reports it. Without a watcher from
+                    // THIS run, an edit to one would not schedule a
+                    // regeneration until an unrelated event did. The
+                    // watchers and the poll are brought in line with the
+                    // completed state -- after the comparison above, which
+                    // needs the stamps taken before the generation.
+                    const changedSinceRecorded: string[] = changedDuringGeneration(
+                        result.recordedImplicitHeaderStamps, this.snapshotFileStamps(result.recordedImplicitHeaderStamps.keys()));
+                    if (changedSinceRecorded.length > 0) {
+                        // One of them differs from the state its unit's
+                        // compilation consumed: it changed after the
+                        // generator's last look at it, before anything
+                        // observed it. The next generation consumes that.
+                        out.appendLine(`a header the compiler found through a path of its own changed during the generation: ${changedSinceRecorded.map((filePath: string): string => path.basename(filePath)).join(", ")}`);
+                        this.scheduleModuleFileRegeneration();
+                    }
+                    await this.updateModuleFileDependencyWatchers(generationSettings, interfaceFiles, result.recordedImplicitHeaderStamps);
+                }
             }
             return result;
         } catch (error) {
@@ -3799,12 +3824,22 @@ export class DefaultClient implements Client {
      * compiled on, instead of being lost until another event happens to
      * trigger a generation.
      *
-     * Returns the stamps of the files that no watcher reports, as they are
-     * now (see updateModuleFilePolledInputs), for the comparison once the
-     * generation is through (checkPolledInputsAfterGeneration); undefined
-     * when the client was disposed meanwhile.
+     * Called again AFTER a generation that recorded implicit headers (see
+     * generateModuleInterfaceFiles), with the states the run consumed them in
+     * (`recordedImplicitHeaderStamps`): the files the compiler read through
+     * paths of its own are known only once the run compiled. That refresh is
+     * the same, except for the files that no watcher reports: their stamps
+     * are not taken anew, but kept (see retainModuleFilePolledInputs).
+     *
+     * Returns the stamps of the files that no watcher reports, for the
+     * comparison once the generation is through
+     * (checkPolledInputsAfterGeneration): as they are now when called before
+     * the generation (see updateModuleFilePolledInputs), the retained ones
+     * when called after it; undefined when the client was disposed
+     * meanwhile.
      */
-    private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[]): Promise<Map<string, FileStamp | undefined> | undefined> {
+    private async updateModuleFileDependencyWatchers(generationSettings: ModuleFileGenerationSettings, interfaceFiles: string[],
+        recordedImplicitHeaderStamps?: ReadonlyMap<string, FileStamp | undefined>): Promise<Map<string, FileStamp | undefined> | undefined> {
         if (!this.rootRealPath) {
             return undefined;
         }
@@ -3963,7 +3998,9 @@ export class DefaultClient implements Client {
                 polledInputs.add(retainedUnit);
             }
         }
-        const stampsBeforeCompilation: Map<string, FileStamp | undefined> = this.updateModuleFilePolledInputs(polledInputs);
+        const stampsBeforeCompilation: Map<string, FileStamp | undefined> = recordedImplicitHeaderStamps === undefined
+            ? this.updateModuleFilePolledInputs(polledInputs)
+            : this.retainModuleFilePolledInputs(polledInputs, recordedImplicitHeaderStamps);
         if (dependencyScanFailed) {
             // Keep the per-file watchers created by earlier, successful
             // scans (their paths may no longer be derivable).
@@ -4239,6 +4276,29 @@ export class DefaultClient implements Client {
      */
     private updateModuleFilePolledInputs(polledInputs: ReadonlySet<string>): Map<string, FileStamp | undefined> {
         const snapshot: Map<string, FileStamp | undefined> = this.snapshotFileStamps(polledInputs);
+        this.moduleFilePolledInputs = snapshot;
+        this.updateModuleFilePollTimer();
+        return snapshot;
+    }
+
+    /**
+     * The poll's files after a generation (see
+     * updateModuleFileDependencyWatchers): the observed set is the given
+     * one, but a file that was observed before keeps the stamp later
+     * changes are compared with -- the one the check after the generation
+     * left (see checkPolledInputsAfterGeneration). A file observed from now
+     * on starts from the state the generation consumed it in, when the run
+     * recorded it (`recordedStamps`: a header the compiler found through a
+     * path of its own), and from its state now otherwise: nothing looked at
+     * it earlier. Returns the stamps.
+     */
+    private retainModuleFilePolledInputs(polledInputs: ReadonlySet<string>, recordedStamps: ReadonlyMap<string, FileStamp | undefined>): Map<string, FileStamp | undefined> {
+        const snapshot: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
+        for (const polledInput of polledInputs) {
+            snapshot.set(polledInput, this.moduleFilePolledInputs.has(polledInput) ? this.moduleFilePolledInputs.get(polledInput)
+                : recordedStamps.has(polledInput) ? recordedStamps.get(polledInput)
+                : statFileStamp(polledInput));
+        }
         this.moduleFilePolledInputs = snapshot;
         this.updateModuleFilePollTimer();
         return snapshot;

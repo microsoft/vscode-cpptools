@@ -7,7 +7,9 @@ import { createHash } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import { processTreeTimeouts, ProcessRoot, TrackedProcess, TreeQuery, WindowsProcessTree } from './processTree';
+import { FileStamp, statFileStamp } from './watcherExclusions';
 
 /**
  * Generation of module interface files (.eifc) for IntelliSense import
@@ -591,14 +593,20 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     }
     // The headers the compiler found through paths of its own (recorded at
     // the units' last successful generations, see
-    // ModuleUnitGenerationRecord.implicitHeaders) are inputs like the
-    // resolved ones, and are watched like them. Only those that exist: a
-    // missing one makes its unit stale, which the next generation notices.
+    // ModuleUnitGenerationRecord.implicitHeaders and
+    // missingImplicitHeaders) are inputs like the resolved ones, and are
+    // watched like them -- MISSING ones included. Such a header is outside
+    // the workspace and every configured include directory: nothing else
+    // reports its path. A missing one is what its unit was last compiled
+    // without, or what makes the unit stale: when it returns, the compiler
+    // may read it again, so the unit must be regenerated then. Dropping it
+    // from the watched set on the deletion-triggered generation would leave
+    // its return unreported, and the module stale or failed until an
+    // unrelated edit.
     for (const interfaceFilePath of interfaceFilePaths) {
-        for (const implicitHeader of metadata?.units?.[interfaceFilePath]?.implicitHeaders ?? []) {
-            if (fs.existsSync(implicitHeader)) {
-                dependencies.add(implicitHeader);
-            }
+        const record: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+        for (const implicitHeader of [...record?.implicitHeaders ?? [], ...record?.missingImplicitHeaders ?? []]) {
+            dependencies.add(implicitHeader);
         }
     }
     return { dependencies: Array.from(dependencies), hasUnknownDependencies };
@@ -1034,6 +1042,27 @@ function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string
 const preprocessedLineMarkerPattern: RegExp = /^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+[ \t]+"([^"\r\n]+)"/gm;
 
 /**
+ * Longer than any line marker: no file system supports a path of that
+ * length. A partial line exceeding it is not waited for (see
+ * invokeResolvedCompiler).
+ */
+const maxLineMarkerLength: number = 65536;
+
+/** Whether the given path is a file that exists now. */
+function isRegularFile(filePath: string): boolean {
+    try {
+        return fs.statSync(filePath).isFile();
+    } catch {
+        return false;
+    }
+}
+
+/** The given list when it has entries, undefined otherwise: an empty one is left out of the metadata. */
+function nonEmpty(list: readonly string[] | undefined): string[] | undefined {
+    return list !== undefined && list.length > 0 ? [...list] : undefined;
+}
+
+/**
  * The files among the line markers of a unit's preprocessed output that
  * its scan did not resolve to, and that exist: the headers the compiler
  * found through paths of its own -- its built-in include directories, an
@@ -1051,14 +1080,7 @@ function implicitHeadersOf(collected: readonly string[], interfaceFilePath: stri
     const headers: string[] = [];
     for (const marker of collected) {
         const file: string = path.resolve(targetDir, marker);
-        if (file === unit || resolved.has(file) || headers.includes(file)) {
-            continue;
-        }
-        try {
-            if (!fs.statSync(file).isFile()) {
-                continue;
-            }
-        } catch {
+        if (file === unit || resolved.has(file) || headers.includes(file) || !isRegularFile(file)) {
             continue;
         }
         headers.push(file);
@@ -1108,6 +1130,46 @@ async function implicitHeadersFingerprint(implicitHeaders: readonly string[], ha
 /** A unit's input fingerprint, extended by the fingerprint of its implicit headers (see implicitHeadersFingerprint). */
 function fingerprintWithImplicitHeaders(fingerprint: string, implicitHeadersFingerprint: string): string {
     return implicitHeadersFingerprint === "" ? fingerprint : createHash("sha1").update(fingerprint).update("\0").update(implicitHeadersFingerprint).digest("hex");
+}
+
+/**
+ * The implicit headers a unit's record names after a successful
+ * compilation of it (see ModuleUnitGenerationRecord.implicitHeaders and
+ * missingImplicitHeaders). `answer`: what the preprocess-only pass reported
+ * (null: no answer); `previousImplicit` and `previousMissing`: the lists
+ * recorded so far.
+ *
+ * A header is an input while the compiler reads it. One it read before,
+ * and that is MISSING now, it could not read: its unit was compiled
+ * without it, and it is recorded among the missing headers -- still
+ * tracked (watched, polled), so that its return is noticed and makes the
+ * unit stale, while its absence alone does not. Nothing else reports such
+ * a path (it is outside the workspace and every configured include
+ * directory): a record that dropped it would leave its return unreported.
+ * A header that exists but was not read (the compiler's answer leaves it
+ * out) is no input, and is not recorded any more. Without an answer the
+ * headers recorded so far stand: they were inputs when the compiler could
+ * last say, so they stay fingerprinted and watched.
+ */
+function recordedImplicitHeaders(answer: string[] | null, previousImplicit: readonly string[] | null | undefined, previousMissing: readonly string[] | undefined,
+    exists: (header: string) => boolean = isRegularFile): { implicitHeaders: string[] | null; missingImplicitHeaders: string[] } {
+    const implicitHeaders: string[] | null = answer !== null ? [...answer] : previousImplicit ? [] : null;
+    const recorded: Set<string> = new Set<string>(implicitHeaders ?? []);
+    const missingImplicitHeaders: string[] = [];
+    for (const header of [...previousImplicit ?? [], ...previousMissing ?? []]) {
+        if (recorded.has(header)) {
+            continue;
+        }
+        if (!exists(header)) {
+            missingImplicitHeaders.push(header);
+        } else if (answer === null && implicitHeaders !== null) {
+            // It exists, and the compiler did not say whether it read it:
+            // an input, to be safe.
+            implicitHeaders.push(header);
+        }
+        recorded.add(header);
+    }
+    return { implicitHeaders, missingImplicitHeaders };
 }
 
 /**
@@ -1807,6 +1869,14 @@ export interface ModuleFileStalenessOptions extends ModuleDependencyScanOptions 
      */
     previousImplicitHeaders?: string[] | null;
     /**
+     * The implicit headers recorded as MISSING at the last successful
+     * compilation (see ModuleUnitGenerationRecord.missingImplicitHeaders):
+     * the unit was compiled without them. One of them existing again makes
+     * the unit stale -- the compiler may read it now --; their absence
+     * does not.
+     */
+    previousMissingImplicitHeaders?: string[];
+    /**
      * The unit's dependency scan, when the caller already made it (the
      * generation scans each unit once, before deciding whether it needs
      * compilation, and reuses the result here).
@@ -1893,6 +1963,13 @@ export async function moduleFileNeedsRegeneration(interfaceFilePath: string, tar
             // them, so an edit to such a header since the unit was last
             // compiled could have gone unnoticed.
             return true;
+        }
+        for (const missingHeader of options?.previousMissingImplicitHeaders ?? []) {
+            if (await fs.promises.stat(missingHeader).then((stat: fs.Stats): boolean => stat.isFile()).catch(() => false)) {
+                // A header the compiler could not read at the last
+                // compilation, and may read again now that it is back.
+                return true;
+            }
         }
         if (treatUnresolvedAsStale) {
             if (scan.hasUnknownDependencies) {
@@ -2092,6 +2169,19 @@ export interface ModuleFileGenerationResult {
      * one. undefined when the run did not track them (it failed).
      */
     touchedOutputs?: string[];
+    /**
+     * The implicit headers the run recorded for the units it compiled (see
+     * ModuleUnitGenerationRecord.implicitHeaders and
+     * missingImplicitHeaders), each with its state as the compilation
+     * consumed it (undefined: it was missing). The run learns of these
+     * files only while it compiles, so a caller that starts observing one
+     * once the generation is over -- polling it under a
+     * "files.watcherExclude" pattern, or giving it a per-file watcher --
+     * must start from this state, not from whatever the file is when it
+     * gets to it: a change in between would otherwise be lost. undefined
+     * when the run recorded none.
+     */
+    recordedImplicitHeaderStamps?: Map<string, FileStamp | undefined>;
 }
 
 /** The metadata file name used to track the generation configuration. */
@@ -2195,12 +2285,24 @@ interface ModuleUnitGenerationRecord {
      * include names among the unresolved includes lead to. They are inputs
      * like the resolved dependencies: covered by the fingerprint, and
      * watched. null: the compiler gave no answer (it has no preprocess-only
-     * pass, or the pass failed). Absent: nothing was asked yet -- a unit
-     * with unresolved includes and no answer recorded is regenerated once,
-     * for the answer (its output may have been built from such a header
-     * that changed since, nothing having recorded it).
+     * pass, or the pass failed) and nothing was recorded before. Absent:
+     * nothing was asked yet -- a unit with unresolved includes and no
+     * answer recorded is regenerated once, for the answer (its output may
+     * have been built from such a header that changed since, nothing
+     * having recorded it). A recorded header that went missing is moved to
+     * missingImplicitHeaders when the unit is compiled again.
      */
     implicitHeaders?: string[] | null;
+    /**
+     * The implicit headers of earlier compilations that were MISSING at
+     * the last successful one: the compiler could not read them, the unit
+     * was compiled without them. They are still tracked -- watched and
+     * polled like inputs, for their path is outside the workspace and
+     * every configured include directory -- and one of them existing again
+     * makes the unit stale. Not part of the fingerprint: the output was
+     * built without them. Absent when there are none.
+     */
+    missingImplicitHeaders?: string[];
     /**
      * The identity (size and mtime) of the produced module interface file:
      * outputs are named only by module name, so a file rewritten by a
@@ -2309,6 +2411,9 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
                     : Array.isArray(rawRecord.implicitHeaders)
                         ? (rawRecord.implicitHeaders as unknown[]).filter((header: unknown): boolean => typeof header === "string") as string[]
                         : undefined,
+                missingImplicitHeaders: Array.isArray(rawRecord.missingImplicitHeaders)
+                    ? (rawRecord.missingImplicitHeaders as unknown[]).filter((header: unknown): boolean => typeof header === "string") as string[]
+                    : undefined,
                 outputIdentity: rawRecord.outputIdentity !== null && typeof rawRecord.outputIdentity === "object"
                     && typeof (rawRecord.outputIdentity as Record<string, unknown>).size === "number"
                     && typeof (rawRecord.outputIdentity as Record<string, unknown>).mtimeMs === "number"
@@ -2993,6 +3098,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // this run (see ModuleUnitGenerationRecord.implicitHeaders): the
     // re-checks compare the recorded fingerprint with them included.
     const lastSuccessfulImplicitHeaders: Map<string, string[] | null> = new Map<string, string[] | null>();
+    // The implicit headers each of those compilations recorded as missing
+    // (see ModuleUnitGenerationRecord.missingImplicitHeaders).
+    const lastSuccessfulMissingImplicitHeaders: Map<string, string[]> = new Map<string, string[]>();
+    // The state of every implicit header the run recorded, as its unit's
+    // compilation consumed it (see
+    // ModuleFileGenerationResult.recordedImplicitHeaderStamps).
+    const recordedImplicitHeaderStamps: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
     // Units whose inputs (source or dependencies) changed while their
     // compiler was running: their output (if any) was produced from the old
     // inputs and must be recompiled.
@@ -3217,6 +3329,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     previousImplicitHeaders: lastSuccessfulImplicitHeaders.has(interfaceFilePath)
                         ? lastSuccessfulImplicitHeaders.get(interfaceFilePath)
                         : everCompiledThisRun ? null : previousRecord?.implicitHeaders,
+                    previousMissingImplicitHeaders: lastSuccessfulMissingImplicitHeaders.has(interfaceFilePath)
+                        ? lastSuccessfulMissingImplicitHeaders.get(interfaceFilePath)
+                        : everCompiledThisRun ? undefined : previousRecord?.missingImplicitHeaders,
                     previousOutputIdentity: everCompiledThisRun ? undefined : previousRecord?.outputIdentity
                 });
             if (!needsCompilation) {
@@ -3471,10 +3586,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 moduleFileNames.get(interfaceFilePath) === predictedModuleFileName ? unitScan : undefined);
             // The implicit headers are inputs too: one of them changing or
             // vanishing while the compiler runs is a change the retry must
-            // see, like one of the resolved dependencies.
+            // see, like one of the resolved dependencies. Their state as
+            // snapshotted now is the state a successful compilation consumed
+            // (see ModuleFileGenerationResult.recordedImplicitHeaderStamps).
+            const implicitHeaderStamps: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
             for (const implicitHeader of unitImplicitHeaders ?? []) {
-                const stat: fs.Stats | undefined = await fs.promises.stat(implicitHeader).catch(() => undefined);
-                inputSnapshot.revisions.push({ path: implicitHeader, mtimeMs: stat === undefined ? -1 : stat.mtimeMs });
+                const stamp: FileStamp | undefined = statFileStamp(implicitHeader);
+                implicitHeaderStamps.set(implicitHeader, stamp);
+                inputSnapshot.revisions.push({ path: implicitHeader, mtimeMs: stamp === undefined ? -1 : stamp.mtimeMs });
             }
             lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
             inputsChanged.delete(interfaceFilePath);
@@ -3790,6 +3909,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         lastSuccessfulFingerprints.delete(displacedDuplicate);
                         lastSuccessfulUnresolvedIncludes.delete(displacedDuplicate);
                         lastSuccessfulImplicitHeaders.delete(displacedDuplicate);
+                        lastSuccessfulMissingImplicitHeaders.delete(displacedDuplicate);
                         const duplicateError: string = duplicateModuleError(resolvedModuleFile, interfaceFilePath);
                         result.failed.push({ file: displacedDuplicate, error: duplicateError });
                         lastError.set(displacedDuplicate, duplicateError);
@@ -3825,14 +3945,38 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                     lastSuccessfulDependencies.set(interfaceFilePath, recordedDependencies);
                     lastSuccessfulUnresolvedIncludes.set(interfaceFilePath, recordedUnresolvedIncludes);
-                    // The implicit headers are part of the recorded
+                    // The implicit headers the record names (see
+                    // recordedImplicitHeaders): what the pass reported, and
+                    // the earlier recorded ones that are missing now. When
+                    // the scan resolves every include name, the compiler
+                    // reads none through a path of its own, and nothing
+                    // recorded before carries over.
+                    const asksForImplicitHeaders: boolean = unitScan.unresolvedNamedIncludes.length > 0;
+                    const recordedHeaders: { implicitHeaders: string[] | null; missingImplicitHeaders: string[] } = recordedImplicitHeaders(
+                        unitImplicitHeaders,
+                        asksForImplicitHeaders
+                            ? lastSuccessfulImplicitHeaders.has(interfaceFilePath) ? lastSuccessfulImplicitHeaders.get(interfaceFilePath) : previousRecord?.implicitHeaders
+                            : undefined,
+                        asksForImplicitHeaders
+                            ? lastSuccessfulMissingImplicitHeaders.has(interfaceFilePath) ? lastSuccessfulMissingImplicitHeaders.get(interfaceFilePath) : previousRecord?.missingImplicitHeaders
+                            : undefined);
+                    // The recorded ones that exist are part of the recorded
                     // fingerprint (see fingerprintWithImplicitHeaders). One
                     // that vanished during the compilation is noticed by the
                     // snapshot's revisions: the unit is retried then.
-                    const implicitPart: string | undefined = unitImplicitHeaders === null ? ""
-                        : await implicitHeadersFingerprint(unitImplicitHeaders, scanOptions.hashCache ?? new Map<string, string>());
-                    lastSuccessfulImplicitHeaders.set(interfaceFilePath, unitImplicitHeaders);
+                    const implicitPart: string | undefined = recordedHeaders.implicitHeaders === null ? ""
+                        : await implicitHeadersFingerprint(recordedHeaders.implicitHeaders, scanOptions.hashCache ?? new Map<string, string>());
+                    lastSuccessfulImplicitHeaders.set(interfaceFilePath, recordedHeaders.implicitHeaders);
+                    lastSuccessfulMissingImplicitHeaders.set(interfaceFilePath, recordedHeaders.missingImplicitHeaders);
                     lastSuccessfulFingerprints.set(interfaceFilePath, fingerprintWithImplicitHeaders(recordedFingerprint, implicitPart ?? ""));
+                    // Their state as this compilation consumed it: that of
+                    // the snapshot taken right before it, which the
+                    // revision check below sees unchanged -- or has the
+                    // unit retried. (A header kept without an answer was no
+                    // input of this compilation's snapshot: its state now.)
+                    for (const implicitHeader of [...recordedHeaders.implicitHeaders ?? [], ...recordedHeaders.missingImplicitHeaders]) {
+                        recordedImplicitHeaderStamps.set(implicitHeader, implicitHeaderStamps.get(implicitHeader) ?? statFileStamp(implicitHeader));
+                    }
                     if (spawned.output) {
                         log(`module interface file generated for ${path.basename(interfaceFilePath)}: ${spawned.output}`);
                     }
@@ -4019,6 +4163,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 implicitHeaders: lastSuccessfulImplicitHeaders.has(interfaceFilePath)
                     ? lastSuccessfulImplicitHeaders.get(interfaceFilePath)
                     : metadata?.units?.[interfaceFilePath]?.implicitHeaders,
+                // The missing implicit headers of this run's successful
+                // compilations, or of the retained record of a unit that was
+                // skipped as up to date; none: the field is left out.
+                missingImplicitHeaders: nonEmpty(lastSuccessfulMissingImplicitHeaders.has(interfaceFilePath)
+                    ? lastSuccessfulMissingImplicitHeaders.get(interfaceFilePath)
+                    : metadata?.units?.[interfaceFilePath]?.missingImplicitHeaders),
                 outputIdentity
             };
         } else if (failed || unchangedFailed || deferred) {
@@ -4094,7 +4244,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     await writeGenerationMetadata(targetDir, metadataToWrite);
     // The run examined every output it needed to: its list of the outputs
     // in use is complete.
-    return { ...result, outputsInUse, deferredUnits: [...deferredUnits], touchedOutputs: [...touchedOutputs] };
+    return {
+        ...result, outputsInUse, deferredUnits: [...deferredUnits], touchedOutputs: [...touchedOutputs],
+        recordedImplicitHeaderStamps: recordedImplicitHeaderStamps.size > 0 ? recordedImplicitHeaderStamps : undefined
+    };
 }
 
 interface CompilerInvocationResult {
@@ -4367,14 +4520,28 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         let collectionTail: string = "";
         const collected: string[] = [];
         const collectedSeen: Set<string> = new Set<string>();
-        const appendOutput: (chunk: Buffer | string) => void = (chunk: Buffer | string) => {
+        // The output is decoded incrementally, per stream: a chunk can end
+        // inside a multi-byte character (a path with letters outside ASCII),
+        // and decoding each chunk on its own turns its halves into
+        // replacement characters -- the file a line marker names would not
+        // be recognized, and neither tracked nor fingerprinted.
+        const stdoutDecoder: StringDecoder = new StringDecoder("utf8");
+        const stderrDecoder: StringDecoder = new StringDecoder("utf8");
+        const appendOutput: (chunk: Buffer | string, decoder?: StringDecoder) => void = (chunk: Buffer | string, decoder?: StringDecoder): void => {
+            const chunkText: string = typeof chunk === "string" ? chunk : (decoder ?? stdoutDecoder).write(chunk);
             if (collector !== undefined && collected.length < 10000) {
-                const text: string = collectionTail + chunk.toString();
                 collector.lastIndex = 0;
-                // What of the text no match consumed any more.
-                let rest: number = text.length;
+                // The retained tail included: a match the chunk boundary
+                // cut in two completes only in its next chunk.
+                const searched: string = collectionTail + chunkText;
+                // What of the text no match consumed any more: ALL of it
+                // when none did. (Starting from the end dropped a partial
+                // line marker: '# 12 "/sdk/include/ap' collected nothing,
+                // and so did the 'i.h"' that completed it in the next
+                // chunk.)
+                let rest: number = 0;
                 while (collected.length < 10000) {
-                    const match: RegExpExecArray | null = collector.exec(text);
+                    const match: RegExpExecArray | null = collector.exec(searched);
                     if (match === null) {
                         break;
                     }
@@ -4385,13 +4552,22 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
                     }
                 }
                 // Only the last -- possibly partial -- line of it is retained
-                // for the next chunk.
-                collectionTail = text.substring(rest);
+                // for the next chunk: a match begins at a line start, so
+                // nothing before it can complete one.
+                collectionTail = searched.substring(rest);
                 collectionTail = collectionTail.substring(collectionTail.lastIndexOf("\n") + 1);
+                // A partial line too long for a line marker is none, and is
+                // not waited for. One character stays that can neither start
+                // a match nor be the whitespace before one: the rest of that
+                // line, in the chunks to come, is not taken for a line of its
+                // own.
+                if (collectionTail.length > maxLineMarkerLength) {
+                    collectionTail = "\0";
+                }
             }
             if (extractor === undefined) {
                 if (collector === undefined) {
-                    output += chunk.toString();
+                    output += chunkText;
                     // Bound the captured output.
                     if (output.length > 16384) {
                         output = output.substring(0, 16384);
@@ -4405,7 +4581,7 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
             // The complete incoming output is searched -- a declaration near
             // the beginning of a large chunk must not be cut off -- and only
             // the unmatched tail is retained for the next chunk.
-            const text: string = extractionTail + chunk.toString();
+            const text: string = extractionTail + chunkText;
             let searchFrom: number = 0;
             for (;;) {
                 extractor.lastIndex = searchFrom;
@@ -4699,8 +4875,8 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
             void expire();
         }, compilerInvocationTimeouts.timeoutMs);
 
-        child.stdout?.on('data', appendOutput);
-        child.stderr?.on('data', appendOutput);
+        child.stdout?.on('data', (chunk: Buffer): void => appendOutput(chunk, stdoutDecoder));
+        child.stderr?.on('data', (chunk: Buffer): void => appendOutput(chunk, stderrDecoder));
         child.on('error', (err: Error) => {
             stopObserving();
             if (terminating !== undefined) {

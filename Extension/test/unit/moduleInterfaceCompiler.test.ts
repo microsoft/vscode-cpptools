@@ -348,6 +348,21 @@ describe('module file regeneration check', () => {
         strictEqual(await moduleFileNeedsRegeneration(source, dir, { unresolvedDependenciesAreStale: true }), true);
     });
 
+    it('is stale when a header recorded as missing exists again, and not while it is missing', async () => {
+        // A header the compiler found through a path of its own, and could
+        // not read at the last compilation: the unit was compiled without
+        // it. Its absence alone is no change; its return may be.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const missingHeader: string = path.join(makeTempDir(), "sdk.h");
+        fs.writeFileSync(source, "export module math;\n");
+        fs.writeFileSync(moduleFile, "ifc");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { previousMissingImplicitHeaders: [missingHeader] }), false);
+        fs.writeFileSync(missingHeader, "#define SDK 1\n");
+        strictEqual(await moduleFileNeedsRegeneration(source, dir, { previousMissingImplicitHeaders: [missingHeader] }), true);
+    });
+
     it('does not resolve angle includes through the source directory', async () => {
         const dir: string = makeTempDir();
         const source: string = path.join(dir, "math.cppm");
@@ -853,8 +868,15 @@ describe('module file generation configuration invalidation', () => {
      * line markers of a preprocessed unit ("#line 1 "<file>""). With neither
      * `preprocess` nor `markers` the pass is not known: the unit is compiled
      * instead. `preprocessExitCode`: the pass fails with this code.
+     * `requires`: files the front end must be able to read: the pass reports
+     * a marker for each, and fails -- as does the compilation -- when one is
+     * missing.
+     * `preprocessChunks`: the pass writes these pieces in separate writes, a
+     * pause between them, so that each reaches the generator as a chunk of
+     * its own (a number array is written as raw bytes: a multi-byte
+     * character can be cut in two).
      */
-    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; preprocessExitCode?: number }): string {
+    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; requires?: string[]; preprocessExitCode?: number; preprocessChunks?: (string | number[])[] }): string {
         const scriptPath: string = path.join(dir, "stagedCompiler.js");
         fs.writeFileSync(scriptPath, [
             "const fs = require('fs');",
@@ -863,11 +885,25 @@ describe('module file generation configuration invalidation', () => {
             `const behavior = ${JSON.stringify(behavior ?? {})};`,
             "if (behavior.logArgs) { fs.appendFileSync(behavior.logArgs, JSON.stringify(args) + '\\n'); }",
             "if (args.includes('--preprocess') && behavior.preprocessExitCode !== undefined) { process.exit(behavior.preprocessExitCode); }",
-            "if (args.includes('--preprocess') && (behavior.preprocess !== undefined || behavior.markers !== undefined)) {",
+            // Like a front end that cannot do without a file it must read:
+            // without one of `requires`, the pass gives no answer and the
+            // compilation fails.
+            "const missingRequired = (behavior.requires ?? []).filter(file => !fs.existsSync(file));",
+            "if (args.includes('--preprocess') && missingRequired.length > 0) { process.exit(1); }",
+            "if (args.includes('--preprocess') && behavior.preprocessChunks !== undefined) {",
+            "  (async () => {",
+            "    for (const chunk of behavior.preprocessChunks) {",
+            "      process.stdout.write(typeof chunk === 'string' ? chunk : Buffer.from(chunk));",
+            "      await new Promise(resolve => setTimeout(resolve, 100));",
+            "    }",
+            "  })();",
+            "  return;",
+            "}",
+            "if (args.includes('--preprocess') && (behavior.preprocess !== undefined || behavior.markers !== undefined || behavior.requires !== undefined)) {",
             // No process.exit here: on Linux a pipe write is asynchronous,
             // and exiting explicitly can cut the output short. The process
             // ends by itself once the write is through.
-            "  for (const marker of behavior.markers ?? []) { process.stdout.write('#line 1 \"' + marker + '\"\\n'); }",
+            "  for (const marker of [...(behavior.markers ?? []), ...(behavior.requires ?? [])]) { process.stdout.write('#line 1 \"' + marker + '\"\\n'); }",
             "  if (behavior.preprocess !== undefined) { process.stdout.write(behavior.preprocess); }",
             "  return;",
             "}",
@@ -882,7 +918,7 @@ describe('module file generation configuration invalidation', () => {
             "  while (Date.now() < end) {}",
             "  if (!behavior.fail) { fs.writeFileSync(output, complete); }",
             "}",
-            "process.exit(behavior.fail ? 1 : 0);"
+            "process.exit(behavior.fail || missingRequired.length > 0 ? 1 : 0);"
         ].join("\n"));
         const wrapperPath: string = path.join(dir, process.platform === "win32" ? "stagedCompiler.cmd" : "stagedCompiler.sh");
         if (process.platform === "win32") {
@@ -1524,8 +1560,8 @@ describe('module file generation configuration invalidation', () => {
     });
 
     /** What the metadata records for a unit: its implicit headers and the rest of its record. */
-    function recordedUnit(dir: string, source: string): { implicitHeaders?: string[] | null; unresolvedIncludes?: string[]; fingerprint?: string } {
-        const metadata: { units: Record<string, { implicitHeaders?: string[] | null; unresolvedIncludes?: string[]; fingerprint?: string }> } =
+    function recordedUnit(dir: string, source: string): { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string } {
+        const metadata: { units: Record<string, { implicitHeaders?: string[] | null; missingImplicitHeaders?: string[]; unresolvedIncludes?: string[]; fingerprint?: string }> } =
             JSON.parse(fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8"));
         return metadata.units[source];
     }
@@ -1634,6 +1670,174 @@ describe('module file generation configuration invalidation', () => {
         const third: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
         deepStrictEqual(third.generated, []);
         ok(third.skipped.includes(source));
+    });
+
+    it('collects a line marker that a chunk boundary cut in two', async () => {
+        // The compiler's output reaches the generator in chunks whose
+        // boundaries fall where they may -- one can end inside a line
+        // marker. Its beginning must be kept for the chunk that completes
+        // it, or the header it names is recorded by nothing: neither
+        // fingerprinted nor watched.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "api.h");
+        fs.writeFileSync(source, 'export module math;\n#include "api.h"\n');
+        fs.writeFileSync(sdkHeader, "#define API 1\n");
+        // The marker of the header, cut inside its file name.
+        const marker: string = `#line 1 "${sdkHeader}"\n`;
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
+                `#line 1 "${source}"\n`, marker.substring(0, marker.length - 4), marker.substring(marker.length - 4)] }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader], "the header of a line marker cut by a chunk boundary should be recorded");
+    });
+
+    it('collects a line marker whose path holds a character that a chunk boundary cut in two', async () => {
+        // A character outside ASCII takes several bytes in UTF-8, and a
+        // chunk can end between them: decoding each chunk on its own turns
+        // the halves into replacement characters, and the path names no
+        // file.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "api-\u00e9.h");
+        fs.writeFileSync(source, 'export module math;\n#include "api-\u00e9.h"\n');
+        fs.writeFileSync(sdkHeader, "#define API 1\n");
+        // The marker in the bytes the compiler writes, cut between the two
+        // bytes of the "\u00e9".
+        const bytes: number[] = Array.from(Buffer.from(`#line 1 "${sdkHeader}"\n`, "utf8"));
+        const firstByte: number = bytes.indexOf(0xc3);
+        ok(firstByte > 0, "the marker should hold the two-byte character");
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
+                Array.from(Buffer.from(`#line 1 "${source}"\n`, "utf8")), bytes.slice(0, firstByte + 1), bytes.slice(firstByte + 1)] }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader], "the header of a line marker whose character a chunk boundary cut in two should be recorded");
+    });
+
+    it('does not take the rest of a line too long for a line marker for a line of its own', async () => {
+        // A partial line longer than any line marker is not waited for. The
+        // rest of that line must not pass for a line of its own in the next
+        // chunk -- wherever the boundary fell.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        const decoy: string = path.join(sdkDir, "decoy.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n#include "decoy.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        fs.writeFileSync(decoy, "#define DECOY 1\n");
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
+                // A line too long for a marker, not ended in its chunk...
+                `#line 1 "${"a".repeat(70000)}`,
+                // ...whose rest happens to start like a marker.
+                ` # 12 "${decoy}"\n`,
+                `#line 1 "${sdkHeader}"\n`
+            ] }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+    });
+
+    it('keeps a header the compiler found through a path of its own tracked while it is missing, and regenerates the unit when it returns', async () => {
+        // Such a header is outside the workspace and every configured
+        // include directory: only the generator's record makes anything
+        // watch its path. Deleted, it must not drop out of the record on
+        // the generation the deletion triggers -- nothing would report its
+        // return, and the module would stay as it was compiled without it.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source] }), extraArgs: [], cppStandard: undefined };
+        const generate = async (): Promise<ModuleFileGenerationResult> => generateModuleFiles(options, [source], dir, () => {});
+        const tracked = async (): Promise<string[]> => (await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies;
+        deepStrictEqual((await generate()).generated, [source]);
+        ok((await tracked()).includes(sdkHeader));
+        // Deleted. The generation this triggers compiles the unit without
+        // the header (this front end does not check includes)...
+        fs.rmSync(sdkHeader);
+        const withoutHeader: ModuleFileGenerationResult = await generate();
+        deepStrictEqual(withoutHeader.failed, []);
+        deepStrictEqual(withoutHeader.generated, [source]);
+        // ...and keeps it in the record, as missing: still tracked.
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, []);
+        deepStrictEqual(recordedUnit(dir, source).missingImplicitHeaders, [sdkHeader]);
+        ok((await tracked()).includes(sdkHeader), "a missing header should stay tracked, so that its return is noticed");
+        // Its absence alone does not make the unit stale on every run.
+        const whileMissing: ModuleFileGenerationResult = await generate();
+        deepStrictEqual(whileMissing.generated, []);
+        ok(whileMissing.skipped.includes(source));
+        // Back, with the very contents it had: the compiler may read it
+        // again, so the unit is regenerated...
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const restored: ModuleFileGenerationResult = await generate();
+        deepStrictEqual(restored.generated, [source], "the unit should be regenerated when a header recorded as missing returns");
+        // ...and the header is an input again, none being recorded as missing.
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+        strictEqual(recordedUnit(dir, source).missingImplicitHeaders, undefined);
+        deepStrictEqual((await generate()).generated, []);
+    });
+
+    it('keeps a header the compiler found through a path of its own tracked while its unit fails without it', async () => {
+        // A front end that cannot do without the header. The compilation
+        // that fails keeps the record of the last successful one -- the
+        // header in it --, whose path stays tracked; restored, the failed
+        // unit is compiled again.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { requires: [sdkHeader] }), extraArgs: [], cppStandard: undefined };
+        const generate = async (): Promise<ModuleFileGenerationResult> => generateModuleFiles(options, [source], dir, () => {});
+        const tracked = async (): Promise<string[]> => (await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies;
+        deepStrictEqual((await generate()).generated, [source]);
+        fs.rmSync(sdkHeader);
+        const failing: ModuleFileGenerationResult = await generate();
+        deepStrictEqual(failing.failed.map((failure: { file: string; error: string }): string => failure.file), [source]);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+        ok((await tracked()).includes(sdkHeader), "the header a failed unit needs should stay tracked while it is missing");
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const restored: ModuleFileGenerationResult = await generate();
+        deepStrictEqual(restored.failed, []);
+        deepStrictEqual(restored.generated, [source], "the failed unit should be compiled again once the header it needs is back");
+    });
+
+    it('keeps the headers recorded so far when the compiler no longer says which files it read', async () => {
+        // A pass that gives no answer says nothing about the headers
+        // recorded earlier: they were inputs when the compiler could last
+        // say, and stay fingerprinted and watched.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const compiler: string = writeStagedCompiler(dir, { markers: [sdkHeader, source] });
+        strictEqual((await generateModuleFiles({ compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {})).generated.length, 1);
+        // The front end, rewritten in place, no longer answers the pass;
+        // a source change has the unit compiled again.
+        strictEqual(writeStagedCompiler(dir, {}), compiler);
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\nexport int version();\n');
+        const result: ModuleFileGenerationResult = await generateModuleFiles({ compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(result.generated, [source]);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+        ok((await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies.includes(sdkHeader));
     });
 
     it('recompiles a unit with a macro include on every run', async () => {
