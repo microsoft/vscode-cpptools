@@ -1007,7 +1007,12 @@
         ]
     },
     "c_cpp.debuggers.symbolSearchPath.description": "Semicolon separated list of directories to use to search for symbol (that is, pdb or .so) files. Example: \"c:\\dir1;c:\\dir2\".",
-    "c_cpp.debuggers.dumpPath.description": "Optional full path to a dump file for the specified program. Example: \"c:\\temp\\app.dmp\". Defaults to null.",
+    "c_cpp.debuggers.dumpPath.description": {
+        "message": "Full path to the Windows dump file to open instead of launching an executable. For example: \"c:\\temp\\app.dmp\". The launch configuration requires 'program'. Use the matching executable if available; otherwise, a placeholder string satisfies the configuration requirement.",
+        "comment": [
+            "{Locked=\"'program'\"}"
+        ]
+    },
     "c_cpp.debuggers.enableDebugHeap.description": {
         "message": "If false, the process will be launched with debug heap disabled. This sets the environment variable '_NO_DEBUG_HEAP' to '1'.",
         "comment": [
