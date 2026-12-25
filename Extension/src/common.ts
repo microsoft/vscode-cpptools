@@ -1496,7 +1496,7 @@ export function escapeStringForRegex(str: string): string {
 export function replaceAll(str: string, searchValue: string, replaceValue: string): string {
     const pattern: string = escapeStringForRegex(searchValue);
     const re: RegExp = new RegExp(pattern, 'g');
-    return str.replace(re, replaceValue);
+    return str.replace(re, () => replaceValue);
 }
 
 export interface ISshHostInfo {
