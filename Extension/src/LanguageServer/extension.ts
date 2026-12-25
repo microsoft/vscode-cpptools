@@ -291,6 +291,9 @@ export function updateLanguageConfigurations(): void {
  * workspace events
  */
 async function onDidChangeSettings(event: vscode.ConfigurationChangeEvent): Promise<void> {
+    if (event.affectsConfiguration("C_Cpp.alwaysShowConfigurationInStatusBar")) {
+        ui.didChangeActiveEditor();
+    }
     let settingsChanged: boolean = false;
     clients.forEach(client => {
         if (client instanceof DefaultClient) {

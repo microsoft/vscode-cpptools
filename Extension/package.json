@@ -3903,6 +3903,12 @@
                         "markdownDescription": "%c_cpp.configuration.autoAddFileAssociations.markdownDescription%",
                         "scope": "window"
                     },
+                    "C_Cpp.alwaysShowConfigurationInStatusBar": {
+                        "type": "boolean",
+                        "default": false,
+                        "markdownDescription": "%c_cpp.configuration.alwaysShowConfigurationInStatusBar.markdownDescription%",
+                        "scope": "window"
+                    },
                     "C_Cpp.preferredPathSeparator": {
                         "type": "string",
                         "enum": [

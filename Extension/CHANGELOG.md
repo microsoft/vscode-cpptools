@@ -1,5 +1,9 @@
 # C/C++ for Visual Studio Code Changelog
 
+## Version 1.37.0: Pending
+### Enhancement
+* Add the `C_Cpp.alwaysShowConfigurationInStatusBar` setting to always show the active C/C++ configuration in the status bar. [#5822](https://github.com/microsoft/vscode-cpptools/issues/5822)
+
 ## Version 1.36.0: November 19, 2026
 ### New Features
 * Add 'Type Hierarchy' support for C++ classes and structs. [#3799](https://github.com/microsoft/vscode-cpptools/issues/3799)

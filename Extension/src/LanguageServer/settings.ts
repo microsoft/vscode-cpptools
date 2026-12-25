@@ -444,6 +444,7 @@ export class CppSettings extends Settings {
     public get autocompleteAddParentheses(): boolean { return this.getAsBoolean("autocompleteAddParentheses"); }
     public get loggingLevel(): string { return this.getAsString("loggingLevel"); }
     public get autoAddFileAssociations(): boolean { return this.getAsBoolean("autoAddFileAssociations"); }
+    public get alwaysShowConfigurationInStatusBar(): boolean { return this.getAsBoolean("alwaysShowConfigurationInStatusBar"); }
     public get workspaceParsingPriority(): string { return this.getAsString("workspaceParsingPriority"); }
     public get workspaceSymbols(): string { return this.getAsString("workspaceSymbols"); }
     public get exclusionPolicy(): string { return this.getAsString("exclusionPolicy"); }
