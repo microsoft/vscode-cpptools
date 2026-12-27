@@ -85,6 +85,26 @@ export class ClientCollection {
     }
 
     /**
+     * Make the client for the workspace folder containing a non-C/C++ document the active client, so that UI shown
+     * for non-C/C++ documents (e.g. the configuration status bar item) applies to that folder.
+     * The language server is not notified, since it does not track non-C/C++ documents.
+     * Documents outside of any workspace folder leave the active client unchanged.
+     */
+    public activateClientForNonCppDocument(document: vscode.TextDocument): void {
+        const folder: vscode.WorkspaceFolder | undefined = vscode.workspace.getWorkspaceFolder(document.uri);
+        if (!folder) {
+            return;
+        }
+        this.activeDocument = undefined;
+        const activeClient: cpptools.Client = this.getClientForFolder(folder);
+        if (activeClient !== this.activeClient) {
+            activeClient.activate();
+            this.activeClient.deactivate();
+            this.activeClient = activeClient;
+        }
+    }
+
+    /**
      * get a handle to a language client. returns undefined if the client was not found.
      */
     public get(key: string): cpptools.Client | undefined {
