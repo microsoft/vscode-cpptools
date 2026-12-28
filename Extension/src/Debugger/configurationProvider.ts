@@ -516,9 +516,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
             }))).filter((item): item is CppDebugConfiguration => !!item);
         }
         configs.push(defaultTemplateConfig);
-        // Only offer launches here. The debug panel also needs to look up existing attach configurations.
-        const launches = this.getLaunchConfigs(folder, type)?.filter(config => config.request === "launch");
-        const existingConfigs = launches?.map(config => {
+        const existingConfigs: CppDebugConfiguration[] | undefined = this.getLaunchConfigs(folder, type)?.map(config => {
             if (!config.detail && config.preLaunchTask) {
                 config.detail = localize("pre.Launch.Task", "preLaunchTask: {0}", config.preLaunchTask);
             }
@@ -987,6 +985,8 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
         if (os.platform() === 'win32') {
             configs = configs.concat(await this.provideDebugConfigurationsForType(DebuggerType.cppvsdbg, folder));
         }
+        // Active file commands launch a program; the Run and Debug picker also supports attach.
+        configs = configs.filter(config => config.request === "launch");
         if (onlyWorkspaceFolder) {
             configs = configs.filter(item => !item.configSource || item.configSource === ConfigSource.workspaceFolder);
         }

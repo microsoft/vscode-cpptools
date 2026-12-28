@@ -6,7 +6,7 @@
 import { it } from 'mocha';
 import { deepStrictEqual } from 'node:assert';
 import type { TextEditor } from 'vscode';
-import type { ConfigMenu } from '../../src/Debugger/configurations';
+import type { ConfigMenu, DebuggerType } from '../../src/Debugger/configurations';
 import proxyquire = require('proxyquire');
 
 it('offers only matching launches in the active file pickers with both Windows debuggers', async () => {
@@ -20,7 +20,7 @@ it('offers only matching launches in the active file pickers with both Windows d
     const inspect = () => ({
         workspaceFolderValue: [{ ...attach }, { ...launch }, { ...launch, type: 'cppvsdbg' }],
         workspaceValue: [{ ...attach }, { ...launch, name: 'Workspace' }],
-        globalValue: [{ ...launch, name: 'User' }]
+        globalValue: [{ ...launch, name: 'User' }, { ...attach, type: 'cppvsdbg' }]
     });
     const menus: string[][] = [];
     const { DebugConfigurationProvider }: typeof import('../../src/Debugger/configurationProvider') = load('../../src/Debugger/configurationProvider', {
@@ -47,10 +47,13 @@ it('offers only matching launches in the active file pickers with both Windows d
         getConfigurationSnippets: () => []
     }, DebuggerType.cppdbg);
 
-    // The debug panel still needs to resolve saved attach configurations.
-    const saved = provider.getLaunchConfigs(undefined, DebuggerType.cppdbg);
-    const attachments = saved?.filter(config => config.request === 'attach');
-    deepStrictEqual(attachments?.map(config => config.configSource), [ConfigSource.workspaceFolder, ConfigSource.workspace]);
+    // The Run and Debug picker should keep saved attachments for the selected debugger.
+    const attachments = async (type: DebuggerType) => {
+        const configs = await provider.provideDebugConfigurationsForType(type);
+        return configs.filter(config => config.request === 'attach').map(config => config.configSource);
+    };
+    deepStrictEqual(await attachments(DebuggerType.cppdbg), [ConfigSource.workspaceFolder, ConfigSource.workspace]);
+    deepStrictEqual(await attachments(DebuggerType.cppvsdbg), [ConfigSource.global]);
 
     const editor = { document: {} } as TextEditor;
     await provider.addDebugConfiguration(editor);
