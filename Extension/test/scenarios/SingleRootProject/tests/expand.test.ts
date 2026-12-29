@@ -7,6 +7,23 @@ import { describe, test } from "mocha";
 import { ExpansionOptions, expandAllStrings } from "../../../../src/expand";
 
 describe('${Variable} Expansion', () => {
+    // Each token has a special meaning in the replacement string of String.prototype.replace.
+    for (const token of ["$$", "$&", "$`", "$'"]) {
+        test(`Preserve ${token} in substituted values`, async () => {
+            const input = { args: ["prefix-${argument}-suffix"] };
+            const expansionOptions: ExpansionOptions = {
+                vars: {
+                    workspaceFolder: '{workspaceFolder}',
+                    workspaceFolderBasename: '{workspaceFolderBasename}',
+                    argument: `one${token}two`
+                },
+                recursive: true
+            };
+            await expandAllStrings(input, expansionOptions);
+            assert.deepStrictEqual(input.args, [`prefix-one${token}two-suffix`]);
+        });
+    }
+
     test('Expand all strings', async () => {
         const input: object = {
             in1: "${test2}",
