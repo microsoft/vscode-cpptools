@@ -213,8 +213,14 @@ export class RemoteAttachPicker {
             throw new Error(localize('failed.to.make.gdb.connection', 'Failed to make GDB connection: "{0}".', processListOutput.output));
         }
 
-        if (processListOutput.outputError.length !== 0) {
-            throw new Error(localize('failed.to.make.gdb.connection', 'Failed to make GDB connection: "{0}".', processListOutput.outputError));
+        // GDB may print non-fatal warnings to stderr (e.g. about slow file transfers from remote targets
+        // when sysroot is not set). Only treat stderr output other than warnings as a failure.
+        const outputError: string = processListOutput.outputError
+            .split(/\r?\n/)
+            .filter(line => line.trim().length !== 0 && !line.trimStart().startsWith('warning:'))
+            .join(os.EOL);
+        if (outputError.length !== 0) {
+            throw new Error(localize('failed.to.make.gdb.connection', 'Failed to make GDB connection: "{0}".', outputError));
         }
 
         const processes: AttachItem[] = this.parseProcessesFromInfoOsProcesses(processListOutput.output);
