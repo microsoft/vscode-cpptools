@@ -1417,8 +1417,12 @@ describe('module file generation configuration invalidation', () => {
         ok(!firstSeenContent.startsWith("PARTIAL"), `the output directory held a partially written module interface file: ${firstSeenContent}`);
         strictEqual(firstSeenContent, fs.readFileSync(moduleFile, "utf8"));
         // The complete file, written by a compiler that ran in the output
-        // directory: its relative paths still resolve there.
-        strictEqual(firstSeenContent, `math built in ${dir} relative:true`);
+        // directory: its relative paths still resolve there. The working
+        // directory is compared the way the process sees it, its REAL path:
+        // macOS's temporary directories live behind a link ("/var" ->
+        // "/private/var"), and a process reports the directory it runs in
+        // resolved.
+        strictEqual(firstSeenContent, `math built in ${realPathOf(dir)} relative:true`);
         ok(firstSeenAfterMs >= 1000, `the file was published before the compiler completed it (${firstSeenAfterMs} ms)`);
         // The run reports its own write, and leaves no staging directory.
         deepStrictEqual(result.touchedOutputs, [moduleFile]);
