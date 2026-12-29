@@ -187,6 +187,7 @@ export async function activate(): Promise<void> {
     disposables.push(vscode.workspace.onDidChangeConfiguration(onDidChangeSettings));
     disposables.push(vscode.window.onDidChangeTextEditorVisibleRanges(e => onDidChangeTextEditorVisibleRanges(e)));
     disposables.push(vscode.window.onDidChangeActiveTextEditor(e => onDidChangeActiveTextEditor(e)));
+    activateClientForNonCppEditor(vscode.window.activeTextEditor);
     ui.didChangeActiveEditor(); // Handle already active documents (for non-cpp files that we don't register didOpen).
     disposables.push(vscode.window.onDidChangeTextEditorSelection(e => onDidChangeTextEditorSelection(e)));
     disposables.push(vscode.window.onDidChangeVisibleTextEditors(e => onDidChangeVisibleTextEditors(e)));
@@ -291,6 +292,10 @@ export function updateLanguageConfigurations(): void {
  * workspace events
  */
 async function onDidChangeSettings(event: vscode.ConfigurationChangeEvent): Promise<void> {
+    if (event.affectsConfiguration("C_Cpp.alwaysShowConfigurationInStatusBar")) {
+        activateClientForNonCppEditor(vscode.window.activeTextEditor);
+        ui.didChangeActiveEditor();
+    }
     let settingsChanged: boolean = false;
     clients.forEach(client => {
         if (client instanceof DefaultClient) {
@@ -361,7 +366,19 @@ function onDidChangeActiveTextEditor(editor?: vscode.TextEditor): void {
             //clients.ActiveClient.selectionChanged(makeLspRange(editor.selection));
         } else {
             activeDocument = undefined;
+            activateClientForNonCppEditor(editor);
         }
+    }
+}
+
+/**
+ * When the configuration is always shown in the status bar, make the client for the workspace folder of a
+ * non-C/C++ active editor the active client, so that in a multi-root workspace the configuration shown (and
+ * selected via the status bar) is the one for that editor's folder.
+ */
+function activateClientForNonCppEditor(editor: vscode.TextEditor | undefined): void {
+    if (editor && !util.isCppOrRelated(editor.document) && new CppSettings().alwaysShowConfigurationInStatusBar) {
+        clients.activateClientForNonCppDocument(editor.document);
     }
 }
 
