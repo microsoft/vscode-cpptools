@@ -12,6 +12,15 @@ import { processTreeTimeouts, ProcessRoot, TrackedProcess, TreeQuery, WindowsPro
 import { FileStamp, statFileStamp } from './watcherExclusions';
 
 /**
+ * The environment variable the EDG front end reads a module directory from
+ * (the last one it looks imports up in, see collectLocalDependencies). The
+ * extension names the language server's module search path with it (see
+ * moduleSearchPath.ts); the compiler inherits whatever the extension host's
+ * environment holds.
+ */
+export const moduleSearchPathEnvVar: string = "EDG_MODULES_PATH";
+
+/**
  * Generation of module interface files (.eifc) for IntelliSense import
  * resolution, using the open-source EDG front end
  * (https://github.com/edgcpp/compiler).
@@ -1066,10 +1075,56 @@ function inputFingerprint(sourcePath: string, scan: LocalDependencyScan): string
 /**
  * The line markers of a preprocessed unit ("#line 12 "/sdk/inc/api.h"" or
  * "# 12 "/sdk/inc/api.h" 1 3"): the first group is the file the compiler
- * reads there. A preprocess-only pass names every file it reads this way,
- * headers it found through paths of its own included.
+ * reads there, as the front end SPELLS it. A quote or a backslash in a file
+ * name is escaped with a backslash ("C:\\sdk\\api.h"; on Linux a name may
+ * hold both: "we\"ird\\.h") -- see write_file_name_to_text_buffer in the
+ * front end's host_envir.c --, so the pattern accepts escaped characters,
+ * and decodeFileNameEscapes turns the spelling back into the name. A
+ * preprocess-only pass names every file it reads this way, headers it
+ * found through paths of its own included.
  */
-const preprocessedLineMarkerPattern: RegExp = /^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+[ \t]+"([^"\r\n]+)"/gm;
+const preprocessedLineMarkerPattern: RegExp = /^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+[ \t]+"((?:[^"\\\r\n]|\\.)+)"/gm;
+
+/**
+ * The file name a line marker spells, its escapes decoded. The front end
+ * writes a quote or a backslash of a name preceded by a backslash, a
+ * newline as "\n", and a character that does not print as three octal
+ * digits, each naming one byte of the (UTF-8) name (see
+ * write_file_name_to_text_buffer in the front end's host_envir.c). A
+ * backslash that begins none of these is no escape of the front end's, and
+ * stands for itself.
+ */
+function decodeFileNameEscapes(spelled: string): string {
+    const bytes: number[] = [];
+    let text: string = "";
+    const takeText = (): void => {
+        for (const byte of Buffer.from(text, "utf8")) {
+            bytes.push(byte);
+        }
+        text = "";
+    };
+    for (let index: number = 0; index < spelled.length; ++index) {
+        const character: string = spelled.charAt(index);
+        if (character !== "\\") {
+            text += character;
+            continue;
+        }
+        const next: string = spelled.charAt(index + 1);
+        const octal: RegExpMatchArray | null = spelled.substring(index + 1).match(/^[0-7]{3}/);
+        if (next === '"' || next === "\\" || next === "n") {
+            text += next === "n" ? "\n" : next;
+            ++index;
+        } else if (octal !== null) {
+            takeText();
+            bytes.push(parseInt(octal[0], 8));
+            index += 3;
+        } else {
+            text += character;
+        }
+    }
+    takeText();
+    return Buffer.from(bytes).toString("utf8");
+}
 
 /**
  * Longer than any line marker: no file system supports a path of that
@@ -1109,7 +1164,8 @@ function implicitHeadersOf(collected: readonly string[], interfaceFilePath: stri
     const unit: string = path.resolve(interfaceFilePath);
     const headers: string[] = [];
     for (const marker of collected) {
-        const file: string = path.resolve(targetDir, marker);
+        // The name as the front end spelled it, decoded.
+        const file: string = path.resolve(targetDir, decodeFileNameEscapes(marker));
         if (file === unit || resolved.has(file) || headers.includes(file) || !isRegularFile(file)) {
             continue;
         }
@@ -1633,13 +1689,22 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
             // 3. Directories given by --modules_directory (in CLI order,
             //    relative paths resolved against targetDir, the compiler's
             //    working directory)
-            // 4. The EDG_MODULES_PATH environment variable -- the target
-            //    directory again in this setup, so it is deduplicated away
+            // 4. The EDG_MODULES_PATH environment variable, as the COMPILER'S
+            //    environment holds it: the compiler inherits the extension
+            //    host's environment, not the language server's -- the
+            //    override that names the target directory reaches the
+            //    engine only. A user's environment may name another
+            //    directory, and an import the front end finds there is an
+            //    input like any other: resolved, fingerprinted, and watched.
+            //    (One directory; a relative one resolves against the
+            //    working directory, like a configured one.)
             const fileName: string = `${moduleFileBase}.eifc`;
+            const inheritedModuleDir: string | undefined = process.env[moduleSearchPathEnvVar];
             const ordered: string[] = [
                 path.resolve(importingDir, fileName),
                 path.resolve(targetDir, fileName),
-                ...moduleDirs.map((dir: string): string => path.resolve(targetDir, dir, fileName))
+                ...moduleDirs.map((dir: string): string => path.resolve(targetDir, dir, fileName)),
+                ...inheritedModuleDir !== undefined && inheritedModuleDir !== "" ? [path.resolve(targetDir, inheritedModuleDir, fileName)] : []
             ];
             const unique: string[] = [];
             for (const candidate of ordered) {
@@ -2517,10 +2582,33 @@ async function readGenerationMetadata(targetDir: string): Promise<ModuleGenerati
 }
 
 /**
- * Write the generation metadata to the target directory.
+ * Write the generation metadata to the target directory -- as a whole.
+ * The JSON goes to a temporary file in the lock directory this run holds
+ * (on the same volume) and is then renamed over the metadata file: a
+ * rename within a directory replaces the file in one step, so a reader
+ * always sees either the previous or the new metadata, complete. A plain
+ * write truncates the file first: another window reads the metadata
+ * before it acquires the lock (for the implicit headers to watch, say),
+ * and could find it half written -- a failed JSON read is taken for no
+ * metadata, the recorded watchers are dropped, and a generation that then
+ * skips every unit writes nothing back to restore them.
+ *
+ * When the file cannot be replaced -- another program holds it open
+ * without sharing its deletion, which Windows allows -- its content is
+ * written over instead: a torn read is possible then, but losing the
+ * record altogether would be worse.
  */
-async function writeGenerationMetadata(targetDir: string, metadata: ModuleGenerationMetadata): Promise<void> {
-    await fs.promises.writeFile(path.join(targetDir, metadataFileName), JSON.stringify(metadata, null, 2), "utf8");
+async function writeGenerationMetadata(targetDir: string, lockPath: string, metadata: ModuleGenerationMetadata): Promise<void> {
+    const metadataFile: string = path.join(targetDir, metadataFileName);
+    const content: string = JSON.stringify(metadata, null, 2);
+    const temporaryFile: string = path.join(lockPath, `${metadataFileName}.tmp`);
+    await fs.promises.writeFile(temporaryFile, content, "utf8");
+    try {
+        await fs.promises.rename(temporaryFile, metadataFile);
+    } catch {
+        await fs.promises.unlink(temporaryFile).catch((): undefined => undefined);
+        await fs.promises.writeFile(metadataFile, content, "utf8");
+    }
 }
 
 /**
@@ -4286,7 +4374,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     if (!await writeGenerationLockHeartbeat(lock)) {
         return abortOnLostLock();
     }
-    await writeGenerationMetadata(targetDir, metadataToWrite);
+    await writeGenerationMetadata(targetDir, lock.lockPath, metadataToWrite);
     // The run examined every output it needed to: its list of the outputs
     // in use is complete.
     return {

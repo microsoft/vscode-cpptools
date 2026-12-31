@@ -7,6 +7,7 @@ import * as crypto from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 import { getCacheStoragePath } from '../common';
+import { moduleSearchPathEnvVar } from './moduleInterfaceCompiler';
 
 /**
  * Module interface file search path support.
@@ -32,7 +33,7 @@ import { getCacheStoragePath } from '../common';
  */
 
 /** The environment variable read by the IntelliSense engine. */
-export const moduleSearchPathEnvVar: string = "EDG_MODULES_PATH";
+export { moduleSearchPathEnvVar };
 
 /**
  * Replace the ${workspaceFolder} variable in the given setting value with the

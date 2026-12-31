@@ -205,6 +205,34 @@ describeOnWindows("the Windows process tree helper", () => {
         deepStrictEqualPids(found, [unrelated.pid, liveQuery.live[1].pid], `the recorded process and its child should be found by its own creation time: ${JSON.stringify(found)}`);
     });
 
+    it("terminates through the handle whose creation time it checked", async () => {
+        // The control for the tests above: with the process's own creation
+        // time, it and its child ARE terminated. Each through ONE handle:
+        // the process is opened, its creation time is read through that
+        // handle, and it is terminated through it -- a process id can be
+        // another process's by the time of the termination, and looking the
+        // id up again could end that one instead.
+        const helper: WindowsProcessTree = WindowsProcessTree.shared;
+        strictEqual(await helper.whenReady(), true, "the helper did not come up");
+        const unrelated: ChildProcess = startUnrelatedTree();
+        spawned.push(unrelated);
+        ok(unrelated.pid !== undefined, "the process was not started");
+        await delay(400);
+        const liveQuery = await helper.liveDescendants({ pid: unrelated.pid, created: "" }, new Map<number, TrackedProcess>());
+        strictEqual(liveQuery.live.length, 2, `expected the process and its child, got ${JSON.stringify(liveQuery.live)}`);
+        // The root as a caller recorded it that is still running: its
+        // creation time known, never seen ended.
+        const record: Map<number, TrackedProcess> = new Map<number, TrackedProcess>();
+        for (const live of liveQuery.live) {
+            record.set(live.pid, live);
+        }
+        const terminated = await helper.terminate({ pid: unrelated.pid, created: liveQuery.live[0].created }, record);
+        deepStrictEqualPids({ live: terminated, gone: [] }, [unrelated.pid, liveQuery.live[1].pid], `the process and its child should be taken for termination: ${JSON.stringify(terminated)}`);
+        await delay(400);
+        strictEqual(isRunning(unrelated.pid), false, "the process was not terminated");
+        strictEqual(isRunning(liveQuery.live[1].pid), false, "the child was not terminated");
+    });
+
     it("does not follow what is below the id of an ended process whose creation time is unknown", async () => {
         // A wrapper that exits before it was ever observed leaves nothing
         // that tells when its process began. Its id may have belonged to an

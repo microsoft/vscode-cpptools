@@ -161,6 +161,59 @@ public static class CpptoolsProcessTree {
     public static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetProcessTimes(IntPtr process, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    // PROCESS_QUERY_LIMITED_INFORMATION: enough to read a process's times.
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    // PROCESS_TERMINATE: enough to end it.
+    private const uint ProcessTerminate = 0x0001;
+    // The ticks (of the .NET calendar, which counts from the year 1) up to the year 1601, where the
+    // system's file times begin.
+    private const long FileTimeOffset = 504911232000000000L;
+    // The creation time of the process the handle is open on, as the system recorded it (a file time);
+    // 0 when it cannot be read. "ended" tells whether the process already ended.
+    private static long CreationFileTime(IntPtr process, out bool ended) {
+        FILETIME creation, exit, kernel, user;
+        ended = true;
+        if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) return 0;
+        ended = exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0;
+        return (long)(((ulong)creation.dwHighDateTime << 32) | (ulong)creation.dwLowDateTime);
+    }
+    // The creation time of the RUNNING process with the given id, in .NET ticks (UTC), or 0 when the
+    // process is gone or cannot be opened. Read as the system recorded it: converting a file time to a
+    // calendar time and back (as Process.StartTime and ToUniversalTime do, through local time) is
+    // ambiguous for a process that began in the hour a clock is turned back.
+    public static long CreationTimeTicks(uint processId) {
+        IntPtr process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (process == IntPtr.Zero) return 0;
+        try {
+            bool ended;
+            long created = CreationFileTime(process, out ended);
+            return ended ? 0 : created + FileTimeOffset;
+        } finally { CloseHandle(process); }
+    }
+    // Terminates the process with the given id when it is the very one whose creation time is the given
+    // one (.NET ticks, UTC, as CreationTimeTicks reports it), and returns whether it was. Through ONE
+    // handle: the process is opened once, its creation time is read through that handle, and it is
+    // terminated through the same handle. A process id is given to another process the moment its
+    // holder exits; looked up again between the check and the termination, that other process would
+    // be the one terminated -- exactly what the creation time is to prevent.
+    public static bool Terminate(uint processId, long createdTicks) {
+        IntPtr process = OpenProcess(ProcessQueryLimitedInformation | ProcessTerminate, false, processId);
+        if (process == IntPtr.Zero) return false;
+        try {
+            bool ended;
+            long created = CreationFileTime(process, out ended);
+            if (ended || created == 0 || created + FileTimeOffset != createdTicks) return false;
+            return TerminateProcess(process, 0xffffffff);
+        } finally { CloseHandle(process); }
+    }
     // TH32CS_SNAPPROCESS: every process, with its parent's id.
     public static Dictionary<uint, List<uint>> Children() {
         Dictionary<uint, List<uint>> children = new Dictionary<uint, List<uint>>();
@@ -184,12 +237,11 @@ public static class CpptoolsProcessTree {
 }
 '@
 function Get-CreationTime([int]$processId) {
-    # The start time of a RUNNING process (UTC ticks), or '' when it is gone.
-    try {
-        $process = [System.Diagnostics.Process]::GetProcessById($processId)
-        if ($process.HasExited) { return '' }
-        return $process.StartTime.ToUniversalTime().Ticks.ToString()
-    } catch { return '' }
+    # The start time of a RUNNING process (UTC ticks), or '' when it is gone. Read as the system recorded
+    # it, through a handle of the process -- the same way the termination reads it (see Terminate).
+    $created = [CpptoolsProcessTree]::CreationTimeTicks([uint32]$processId)
+    if ($created -eq 0) { return '' }
+    return $created.ToString()
 }
 $epochTicks = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).Ticks
 [Console]::Out.WriteLine('ready')
@@ -273,10 +325,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 # In the order found: the compiler's own process first, then what it started (a batch
                 # file whose child is killed first runs on to its next line, and writes its output).
                 foreach ($entry in $accepted) {
-                    # Only what is still the very process that was accepted.
-                    if ((Get-CreationTime ([int]$entry[0])) -eq $entry[1]) {
-                        try { Stop-Process -Id ([int]$entry[0]) -Force -ErrorAction SilentlyContinue } catch {}
-                    }
+                    # Only what is still the very process that was accepted. Its handle is opened once, and its
+                    # creation time is checked through that handle and it is terminated through it: the id
+                    # may belong to another process by now, and that one must not be looked up and killed.
+                    [void][CpptoolsProcessTree]::Terminate([uint32]$entry[0], [long]$entry[1])
                 }
             }
         }

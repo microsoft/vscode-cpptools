@@ -474,7 +474,8 @@ async function writeImplicitHeaderModuleCompiler(headers: string[]): Promise<voi
             'for %%f in ("%CD%\\*.eifc") do copy /b "%%f"+,, >nul',
             "exit /b 0",
             ":preprocess",
-            ...headers.map((header: string): string => `echo #line 1 "${header}"`),
+            // Spelled as the front end spells a file name in a line marker: a backslash escaped with a backslash.
+            ...headers.map((header: string): string => `echo #line 1 "${header.replace(/\\/g, "\\\\")}"`),
             "exit /b 0"
         ].join("\r\n") + "\r\n");
     } else {
@@ -482,7 +483,7 @@ async function writeImplicitHeaderModuleCompiler(headers: string[]): Promise<voi
             "#!/bin/sh",
             'for a in "$@"; do',
             '  if [ "$a" = "--preprocess" ]; then',
-            ...headers.map((header: string): string => `    printf '#line 1 "%s"\\n' "${header}"`),
+            ...headers.map((header: string): string => `    printf '#line 1 "%s"\\n' "$(printf '%s' "${header}" | sed 's/\\\\/\\\\\\\\/g')"`),
             "    exit 0",
             "  fi",
             "done",

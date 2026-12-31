@@ -884,7 +884,8 @@ describe('module file generation configuration invalidation', () => {
      * appended to. `inPlace`: ignore the output request and always write
      * into the working directory, like a wrapper that does not know it.
      * `markers`: the files a "--preprocess" pass reports reading, as the
-     * line markers of a preprocessed unit ("#line 1 "<file>""). With neither
+     * line markers of a preprocessed unit ("#line 1 "<file>"", a quote or a
+     * backslash of the name escaped as the front end spells it). With neither
      * `preprocess` nor `markers` the pass is not known: the unit is compiled
      * instead. `preprocessExitCode`: the pass fails with this code.
      * `requires`: files the front end must be able to read: the pass reports
@@ -922,7 +923,7 @@ describe('module file generation configuration invalidation', () => {
             // No process.exit here: on Linux a pipe write is asynchronous,
             // and exiting explicitly can cut the output short. The process
             // ends by itself once the write is through.
-            "  for (const marker of [...(behavior.markers ?? []), ...(behavior.requires ?? [])]) { process.stdout.write('#line 1 \"' + marker + '\"\\n'); }",
+            "  for (const marker of [...(behavior.markers ?? []), ...(behavior.requires ?? [])]) { process.stdout.write('#line 1 \"' + marker.replace(/[\\\\\"]/g, '\\\\$&') + '\"\\n'); }",
             "  if (behavior.preprocess !== undefined) { process.stdout.write(behavior.preprocess); }",
             "  return;",
             "}",
@@ -930,7 +931,7 @@ describe('module file generation configuration invalidation', () => {
             "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([^\\s;]+)\\s*;/g), m => m[1].replace(/\\u([0-9a-fA-F]{4})/g, (h, x) => String.fromCharCode(parseInt(x, 16))).replace(':', '-'));",
             "const outputIndex = behavior.inPlace ? -1 : args.indexOf('--create_module_interface');",
             "const output = outputIndex === -1 ? p.join(process.cwd(), names[names.length - 1] + '.eifc') : args[outputIndex + 1];",
-            "const complete = names[names.length - 1] + ' built in ' + process.cwd() + ' relative:' + fs.existsSync('relative_probe.inc');",
+            "const complete = names[names.length - 1] + ' built in ' + fs.realpathSync.native(process.cwd()) + ' relative:' + fs.existsSync('relative_probe.inc');",
             "fs.writeFileSync(output, behavior.partialMs ? 'PARTIAL' : complete);",
             "if (behavior.partialMs) {",
             "  const end = Date.now() + behavior.partialMs;",
@@ -1417,11 +1418,12 @@ describe('module file generation configuration invalidation', () => {
         ok(!firstSeenContent.startsWith("PARTIAL"), `the output directory held a partially written module interface file: ${firstSeenContent}`);
         strictEqual(firstSeenContent, fs.readFileSync(moduleFile, "utf8"));
         // The complete file, written by a compiler that ran in the output
-        // directory: its relative paths still resolve there. The working
-        // directory is compared the way the process sees it, its REAL path:
-        // macOS's temporary directories live behind a link ("/var" ->
-        // "/private/var"), and a process reports the directory it runs in
-        // resolved.
+        // directory: its relative paths still resolve there. Both sides of
+        // the comparison are REAL paths: a process reports the directory it
+        // runs in under the platform's own spelling -- resolved where it lies
+        // behind a link (macOS: "/var" -> "/private/var"), as spelled where
+        // the spelling is a short name (the Windows CI runner's temporary
+        // directory is "C:\Users\RUNNER~1\..."), which resolving expands.
         strictEqual(firstSeenContent, `math built in ${realPathOf(dir)} relative:true`);
         ok(firstSeenAfterMs >= 1000, `the file was published before the compiler completed it (${firstSeenAfterMs} ms)`);
         // The run reports its own write, and leaves no staging directory.
@@ -1589,6 +1591,11 @@ describe('module file generation configuration invalidation', () => {
         return metadata.units[source];
     }
 
+    /** A line marker as the front end writes it: a quote or a backslash of the file name escaped with a backslash. */
+    function lineMarker(file: string): string {
+        return `#line 1 "${file.replace(/[\\"]/g, "\\$&")}"\n`;
+    }
+
     it('tracks the headers the compiler finds through paths of its own', async () => {
         // The unit includes a header that neither its directory nor a
         // configured include directory holds: the compiler finds it through
@@ -1708,10 +1715,10 @@ describe('module file generation configuration invalidation', () => {
         fs.writeFileSync(source, 'export module math;\n#include "api.h"\n');
         fs.writeFileSync(sdkHeader, "#define API 1\n");
         // The marker of the header, cut inside its file name.
-        const marker: string = `#line 1 "${sdkHeader}"\n`;
+        const marker: string = lineMarker(sdkHeader);
         const options: ModuleCompilerOptions = {
             compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
-                `#line 1 "${source}"\n`, marker.substring(0, marker.length - 4), marker.substring(marker.length - 4)] }),
+                lineMarker(source), marker.substring(0, marker.length - 4), marker.substring(marker.length - 4)] }),
             extraArgs: [], cppStandard: undefined
         };
         const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
@@ -1732,12 +1739,12 @@ describe('module file generation configuration invalidation', () => {
         fs.writeFileSync(sdkHeader, "#define API 1\n");
         // The marker in the bytes the compiler writes, cut between the two
         // bytes of the "\u00e9".
-        const bytes: number[] = Array.from(Buffer.from(`#line 1 "${sdkHeader}"\n`, "utf8"));
+        const bytes: number[] = Array.from(Buffer.from(lineMarker(sdkHeader), "utf8"));
         const firstByte: number = bytes.indexOf(0xc3);
         ok(firstByte > 0, "the marker should hold the two-byte character");
         const options: ModuleCompilerOptions = {
             compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
-                Array.from(Buffer.from(`#line 1 "${source}"\n`, "utf8")), bytes.slice(0, firstByte + 1), bytes.slice(firstByte + 1)] }),
+                Array.from(Buffer.from(lineMarker(source), "utf8")), bytes.slice(0, firstByte + 1), bytes.slice(firstByte + 1)] }),
             extraArgs: [], cppStandard: undefined
         };
         const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
@@ -1957,6 +1964,118 @@ describe('module file generation configuration invalidation', () => {
             const tracked: TrackedDependencies = await collectTrackedDependencies([importer], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] });
             ok(tracked.dependencies.includes(moduleFile), `the import should resolve to the module interface file: ${JSON.stringify(tracked.dependencies)}`);
         }
+    });
+
+    (process.platform === "win32" ? it.skip : it)('collects a line marker of a header whose name holds a quote and a backslash', async () => {
+        // On Linux a file name may hold both. The front end escapes them in
+        // a line marker ("we\"ird\\.h"); the pattern must accept the escapes,
+        // and the name must be decoded from them -- or the header is recorded
+        // by nothing, and neither fingerprinted nor watched.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, 'we"ird\\.h');
+        fs.writeFileSync(source, 'export module math;\n#include "we\\"ird\\\\.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source] }), extraArgs: [], cppStandard: undefined };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader]);
+    });
+
+    it('resolves an import through the EDG_MODULES_PATH the compiler inherits', async () => {
+        // The compiler inherits the extension host's environment. When that
+        // names a module directory, the front end looks imports up there
+        // too -- after the configured module directories (see
+        // init_module_search_path in its host_envir.c) --, and the file it
+        // finds is an input like any other: resolved, fingerprinted, watched.
+        const dir: string = makeTempDir();
+        const inheritedDir: string = path.join(dir, "inherited");
+        const configuredDir: string = path.join(dir, "configured");
+        fs.mkdirSync(inheritedDir);
+        fs.mkdirSync(configuredDir);
+        const source: string = path.join(dir, "importer.cppm");
+        fs.writeFileSync(source, "export module importer;\nimport other;\n");
+        const inheritedFile: string = path.join(inheritedDir, "other.eifc");
+        fs.writeFileSync(inheritedFile, "");
+        const scan = async (moduleDirs: string[]): Promise<string[]> => (await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs })).dependencies;
+        const previous: string | undefined = process.env.EDG_MODULES_PATH;
+        try {
+            for (const spelling of [inheritedDir, "inherited"]) {
+                // An absolute directory, and a relative one, which resolves
+                // against the compiler's working directory.
+                process.env.EDG_MODULES_PATH = spelling;
+                ok((await scan([])).includes(inheritedFile), `the import should resolve through EDG_MODULES_PATH=${spelling}: ${JSON.stringify(await scan([]))}`);
+            }
+            // After the configured directories: a copy there shadows it.
+            const configuredFile: string = path.join(configuredDir, "other.eifc");
+            fs.writeFileSync(configuredFile, "");
+            const shadowing: string[] = await scan([configuredDir]);
+            ok(shadowing.includes(configuredFile), JSON.stringify(shadowing));
+            ok(!shadowing.includes(inheritedFile), `the inherited directory was searched before the configured one: ${JSON.stringify(shadowing)}`);
+        } finally {
+            if (previous === undefined) {
+                delete process.env.EDG_MODULES_PATH;
+            } else {
+                process.env.EDG_MODULES_PATH = previous;
+            }
+        }
+    });
+
+    it('replaces the generation metadata as a whole', async () => {
+        // Another window reads the metadata before it takes the generation
+        // lock (for the implicit headers to watch). While a plain write is in
+        // progress it would find the file truncated or half written, take it
+        // for no metadata, and drop the watchers -- and a generation that then
+        // skips every unit writes nothing back to restore them. The metadata is
+        // therefore written to a temporary file and renamed over the old one:
+        // a reader sees the previous or the new content, complete.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        fs.writeFileSync(source, "export module math;\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined };
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1);
+        const firstContent: string = fs.readFileSync(metadataFile, "utf8");
+        await new Promise(r => setTimeout(r, 15));
+        fs.writeFileSync(source, "export module math;\nexport int add(int a, int b);\n");
+        // What a reader finds while the metadata is being written, and where
+        // it is written to.
+        const seenWhileWriting: (string | undefined)[] = [];
+        const writtenTo: string[] = [];
+        const originalWriteFile: typeof fs.promises.writeFile = fs.promises.writeFile;
+        fs.promises.writeFile = async (file, data, encoding): Promise<void> => {
+            const target: string = String(file);
+            if (path.basename(target).startsWith(".cpptools-module-generation.json")) {
+                writtenTo.push(target);
+                const content: string = String(data);
+                await originalWriteFile(file, content.substring(0, Math.floor(content.length / 2)), encoding);
+                let seen: string | undefined;
+                try {
+                    seen = fs.readFileSync(metadataFile, "utf8");
+                } catch {
+                    seen = undefined;
+                }
+                seenWhileWriting.push(seen);
+                await originalWriteFile(file, data, encoding);
+                return;
+            }
+            await originalWriteFile(file, data, encoding);
+        };
+        try {
+            const second: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+            deepStrictEqual(second.failed, []);
+            deepStrictEqual(second.generated, [source]);
+        } finally {
+            fs.promises.writeFile = originalWriteFile;
+        }
+        strictEqual(writtenTo.length, 1, `the metadata should be written once: ${JSON.stringify(writtenTo)}`);
+        ok(path.basename(path.dirname(writtenTo[0])).startsWith(".cpptools-module-generation.lock"), `the metadata should be written to a temporary file in the lock directory: ${writtenTo[0]}`);
+        deepStrictEqual(seenWhileWriting, [firstContent], "a reader during the write should see the previous metadata, complete");
+        const finalContent: string = fs.readFileSync(metadataFile, "utf8");
+        strictEqual(finalContent === firstContent, false, "the source changed: the record should");
+        ok(JSON.parse(finalContent).units[source] !== undefined, "the metadata should be complete JSON");
+        deepStrictEqual(fs.readdirSync(dir).filter((name: string): boolean => name.startsWith(".cpptools-module")), [".cpptools-module-generation.json"], "no temporary file should be left behind");
     });
 
     it('recompiles a unit with a macro include on every run', async () => {
@@ -2398,7 +2517,9 @@ describe('module file generation configuration invalidation', () => {
                     }
                 });
                 holder.on("error", reject);
-                holder.on("exit", (code: number | null) => reject(new Error(`the holder exited before it held the file (${code})`)));
+                // Only a holder that ends BEFORE it announced itself is a failure: one that ends afterwards
+                // (the test's release) must not reject a promise that was settled already.
+                holder.on("exit", (code: number | null) => { if (!announced) { reject(new Error(`the holder exited before it held the file (${code})`)); } });
             });
 
             // The unit changes: its module interface file must be
@@ -2470,7 +2591,8 @@ describe('module file generation configuration invalidation', () => {
                     }
                 });
                 holder.on("error", reject);
-                holder.on("exit", (code: number | null) => reject(new Error(`the holder exited before it held the file (${code})`)));
+                // Only a holder that ends BEFORE it announced itself is a failure (see above).
+                holder.on("exit", (code: number | null) => { if (!announced) { reject(new Error(`the holder exited before it held the file (${code})`)); } });
             });
 
             // The configuration changed, so the unit must be rebuilt -- but
