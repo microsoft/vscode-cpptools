@@ -2404,6 +2404,11 @@ export class CppProperties implements vscode.Disposable {
 
         if (this.configurationJson) {
             this.configurationJson.configurations.forEach(e => {
+                // Not restored below, because handleConfigurationChange runs after the write and sets them again.
+                delete e.compilerPathInCppPropertiesJson;
+                delete e.compileCommandsInCppPropertiesJson;
+                delete e.configurationProviderInCppPropertiesJson;
+
                 savedCompilerPathIsExplicit.push(!!e.compilerPathIsExplicit);
                 if (e.compilerPathIsExplicit !== undefined) {
                     delete e.compilerPathIsExplicit;
