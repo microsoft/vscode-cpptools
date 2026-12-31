@@ -305,6 +305,46 @@ EMAIL=\${USER}@example.org`;
         assertEnvironmentEqual(result.Env, "COPY", "http://lower");
     });
 
+    test("Read the host environment as the host spells it when the target is not Windows", () => {
+        // Copilot, 23/12: for a target that is not Windows the names in the file are matched
+        // case-sensitively, but the fallback is the HOST environment, and a Windows host has
+        // no case-sensitive view of it - one name, one entry. A lowercase reference the file
+        // does not define therefore picks up the host's uppercase value on a Windows host,
+        // and stays bare off Windows. That is the host's behaviour, not a casing rule this
+        // code chooses, and it cannot be tightened from here: Windows keeps a single entry
+        // per name, so there is nothing case-sensitive to match against.
+        const upper: string = "CPPTOOLS_ENVFILE_HOST_CASE_TEST";
+        const lower: string = upper.toLowerCase();
+        const beforeUpper: string | undefined = process.env[upper];
+        const beforeLower: string | undefined = process.env[lower];
+        if (process.platform !== "win32") {
+            delete process.env[lower];
+        }
+        process.env[upper] = "from-host";
+        try {
+            const content: string = `COPY=\${${lower}}`;
+            const result: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromContent(
+                content, "TestEnvFileName", [], false);
+
+            const expected: string = process.platform === "win32" ? "from-host" : "${" + lower + "}";
+            assert(!result.Warning, `Failed to assert that Warning was empty: ${result.Warning}`);
+            assertEnvironmentEqual(result.Env, "COPY", expected);
+        } finally {
+            if (beforeUpper === undefined) {
+                delete process.env[upper];
+            } else {
+                process.env[upper] = beforeUpper;
+            }
+            if (process.platform !== "win32") {
+                if (beforeLower === undefined) {
+                    delete process.env[lower];
+                } else {
+                    process.env[lower] = beforeLower;
+                }
+            }
+        }
+    });
+
     test("Match an initial environment name regardless of case on Windows", () => {
         // Path and PATH are the same variable on Windows, and the launch configuration may use
         // either spelling. The name is not in the process environment, so off Windows the
