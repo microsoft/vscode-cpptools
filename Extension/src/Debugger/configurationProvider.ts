@@ -683,7 +683,11 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
                     envFilePath = envFilePath.replace(/(\${workspaceFolder}|\${workspaceRoot})/g, folder.uri.fsPath);
                 }
 
-                const parsedFile: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromFile(envFilePath, config["environment"]);
+                // Environment names are case-insensitive on a Windows debuggee, but only when it
+                // is this machine: over a pipe or an extended remote the program runs somewhere
+                // else, and a Linux target has HTTP_PROXY and http_proxy as two variables.
+                const foldNames: boolean = process.platform === "win32" && !config.pipeTransport && !config.useExtendedRemote;
+                const parsedFile: ParsedEnvironmentFile = ParsedEnvironmentFile.CreateFromFile(envFilePath, config["environment"], foldNames);
 
                 // show error message if single lines cannot get parsed
                 if (parsedFile.Warning) {
