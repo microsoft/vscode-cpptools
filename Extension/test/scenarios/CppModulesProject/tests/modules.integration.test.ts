@@ -543,30 +543,62 @@ async function awaitGenerationQuiescence(moduleFile: string, context: string): P
     assert.fail(`module interface file generation did not become quiescent ${context}: ${moduleFile}`);
 }
 
-// Wait for the generation to be IDLE: no run in progress and none pending.
-// A run holds its lock directory (in the output directory) from its start to
-// its end, and a pending run starts within the regeneration debounce, so the
-// lock directory -- or one of its renamed variants -- staying absent for
-// longer than the debounce means that no run is in progress and that none
-// will start. Unlike an output file's timestamp (awaitGenerationQuiescence),
-// this does not depend on the compiler rewriting the output: the
-// IntelliSense engine keeps the module interface files it has read open.
+// Wait for the generation to be IDLE: no run in progress, none pending, and
+// none about to start from a deferred output. A run holds its lock
+// directory (in the output directory) from its start to its end, and a
+// pending run starts within the regeneration debounce, so the lock
+// directory -- or one of its renamed variants -- staying absent for longer
+// than the debounce means that no run is in progress. Unlike an output
+// file's timestamp (awaitGenerationQuiescence), this does not depend on the
+// compiler rewriting the output: the IntelliSense engine keeps the module
+// interface files it has read open.
+//
+// That is not the whole of it, though. A generation that found an output in
+// use leaves a regeneration with the language server STOPPED pending: it
+// starts once no generation found an output in use for the restart quiet
+// period -- up to that long after the last generation --, takes the lock,
+// and the recreated clients' startup generation takes it again. Lock
+// absence alone said "idle" while that was still pending, and the next test
+// restored the compiler or changed the inputs under the run that followed.
+// Every run rewrites the generation metadata (even one that skips every
+// unit), so the metadata's modification time is when the last run ended:
+// idle also requires that no run ended within the quiet period (plus the
+// debounce) -- a run that starts meanwhile takes the lock, and the
+// observation begins anew.
 /** Whether a generation holds its lock directory (in the output directory): a run does from its start to its end. */
 function generationLockHeld(): boolean {
     const lockDirPrefix: string = ".cpptools-module-generation.lock";
     return fs.readdirSync(generatedModulesDir()).some((name: string): boolean => name.startsWith(lockDirPrefix));
 }
 
+/** When the last generation run ended: the modification time of the metadata every run rewrites (undefined before the first run). */
+function lastGenerationEndTime(): number | undefined {
+    try {
+        return fs.statSync(path.join(generatedModulesDir(), ".cpptools-module-generation.json")).mtimeMs;
+    } catch {
+        return undefined;
+    }
+}
+
 async function awaitGenerationIdle(context: string): Promise<void> {
     const debounceMs: number = 2000;
+    // The product's restart quiet period (DefaultClient.moduleFileServerRestartQuietPeriodMs): how long no generation may find an output in use before the language server is stopped for the regeneration that was pending.
+    const restartQuietPeriodMs: number = 10000;
+    // How long no run may have ended for a pending stopped-server regeneration to have started (and been seen by the lock) or not to exist.
+    const quietAfterLastRunMs: number = restartQuietPeriodMs + debounceMs + 1500;
     const deadline: number = Date.now() + testHelpers.defaultTimeout;
     let idleSince: number | undefined;
     while (Date.now() < deadline) {
+        const now: number = Date.now();
+        const lastRunEnded: number | undefined = lastGenerationEndTime();
         if (generationLockHeld()) {
             idleSince = undefined;
         } else if (idleSince === undefined) {
-            idleSince = Date.now();
-        } else if (Date.now() - idleSince > debounceMs + 1500) {
+            idleSince = now;
+        } else if (now - idleSince > debounceMs + 1500
+            && (lastRunEnded === undefined || now - lastRunEnded > quietAfterLastRunMs)) {
+            // No lock for longer than the debounce, and no run ended within
+            // a quiet period: nothing is pending that would still start.
             return;
         }
         await testHelpers.delay(250);
@@ -627,11 +659,23 @@ function startLanguageServerMonitor(): LanguageServerMonitor {
             `Start-Sleep -Milliseconds 300 }`],
         { stdio: ["ignore", "pipe", "ignore"] });
     monitor.stdout?.setEncoding("utf8");
+    // The monitor prints one process id per line, and a chunk of its output
+    // need not hold whole lines: "12345\r\n" may arrive as "123" and
+    // "45\r\n". Only complete lines are taken -- the unfinished rest is kept
+    // for the next chunk. (Split, "123" and "45" were taken for two
+    // process ids that do not exist: a wait for a restart was satisfied
+    // without one, or a "no restart" assertion failed.)
+    let pendingLine: string = "";
     monitor.stdout?.on("data", (data: string) => {
-        for (const pid of data.split(/\s+/)) {
-            if (pid !== "") {
-                serverPids.add(pid);
+        pendingLine += data;
+        let end: number = pendingLine.indexOf("\n");
+        while (end >= 0) {
+            const line: string = pendingLine.substring(0, end).trim();
+            pendingLine = pendingLine.substring(end + 1);
+            if (/^\d+$/.test(line)) {
+                serverPids.add(line);
             }
+            end = pendingLine.indexOf("\n");
         }
     });
     return {
@@ -1481,6 +1525,30 @@ suite("module import resolution through C_Cpp.intelliSenseModuleCompilerPath", f
             await waitForModuleFileRegeneration(mathModuleFile, beforeCleanup);
             await awaitGenerationIdle("after the sources of the implicit header test were restored");
         }
+    });
+
+    test("a module interface file replaced from outside while no generation runs is noticed and regenerated", async function(): Promise<void> {
+        // While this client is idle, another window's generation may replace
+        // the module interface files in the output directory. Nothing
+        // reported that: their events are filtered as the generator's own
+        // artifacts, and no generation ran whose end would notice the
+        // replacement -- on Linux and macOS the importers would have kept
+        // the old exports mapped indefinitely. The files are compared with
+        // their state after the client's own last generation by the poll:
+        // a replacement schedules a generation, which regenerates an output
+        // that is no longer the one it recorded.
+        const mathModuleFile: string = path.join(generatedModulesDir(), "math.eifc");
+        await awaitGenerationIdle("before the external replacement");
+        const beforeReplacement: number = mtimeOfModuleFile(mathModuleFile) ?? -1;
+        // Replaced from outside: other contents, written in place.
+        fs.writeFileSync(mathModuleFile, "replaced by another window\n");
+        const replacedAt: number = mtimeOfModuleFile(mathModuleFile) ?? -1;
+        assert.notStrictEqual(replacedAt, beforeReplacement, "the replacement should have changed the file");
+        // Noticed within the poll interval, and regenerated after the debounce.
+        assert.ok(await waitForModuleFileRegeneration(mathModuleFile, replacedAt),
+            "expected a regeneration after the module interface file was replaced while no generation ran");
+        assert.notStrictEqual(fs.readFileSync(mathModuleFile, "utf8"), "replaced by another window\n", "the replaced file should be regenerated");
+        await awaitGenerationIdle("after the external replacement was regenerated");
     });
 
     test("a module interface unit under a watcher-excluded directory is noticed when it is restored after a deletion", async function(): Promise<void> {

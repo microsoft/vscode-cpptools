@@ -278,8 +278,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 # When the caller started a process of an unknown creation time: it was created no earlier.
                 $notBefore = [long]0
                 if ($fields.Length -ge 4 -and $fields[3] -ne '0') { $notBefore = $epochTicks + [long]$fields[3] * 10000 }
+                # When the caller first saw the process ended, in milliseconds -- the END of that millisecond: creation times
+                # are 100 ns apart, and a child begun later in the same millisecond, before its parent exited, is the parent's.
+                # (The id-reuse clamp below still cuts this off at a process that holds the id now.)
                 $seenEnd = [long]0
-                if ($fields[2] -ne '0') { $seenEnd = $epochTicks + [long]$fields[2] * 10000 }
+                if ($fields[2] -ne '0') { $seenEnd = $epochTicks + ([long]$fields[2] + 1) * 10000 - 1 }
                 $currentCreated = Get-CreationTime $recordedId
                 $seen[[int]$recordedId] = $true
                 if ($seenEnd -eq 0 -and $currentCreated -ne '' -and ($recordedCreated -eq '-' -or $currentCreated -eq $recordedCreated)) {

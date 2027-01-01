@@ -191,7 +191,8 @@ export function statFileStamp(filePath: string): FileStamp | undefined {
  * Whether two stamps denote the same state of a file: both missing, or the
  * same modification time and size and (for a symbolic link) the same target.
  */
-function sameFileStamp(stampA: FileStamp | undefined, stampB: FileStamp | undefined): boolean {
+/** Whether two stamps denote the same state of a file: both missing, or the same modification time, size, and link target. */
+export function sameFileStamp(stampA: FileStamp | undefined, stampB: FileStamp | undefined): boolean {
     return stampA === stampB
         || (stampA !== undefined && stampB !== undefined && stampA.mtimeMs === stampB.mtimeMs && stampA.size === stampB.size
             && stampA.linkTarget === stampB.linkTarget);

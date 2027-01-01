@@ -58,8 +58,8 @@ import { CppSourceStr, clients, configPrefix, initializeIntervalTimer, isWriting
 import { IncludeCleanupPreferences, getIncludeCleanupPreferences } from './includeCleanupEditorConfig';
 import { InactiveRegion, InactiveRegionStore, getInactiveRegionStartLines } from './inactiveRegions';
 import { LanguageClient } from './languageClient';
-import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, symbolicLinksOnPath, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
-import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, statFileStamp, WatcherExclusions } from './watcherExclusions';
+import { collectTrackedDependencies, externallyLockedOutputRetryMs, extractIncludeDirs, extractModuleDirs, extractPreincludeFiles, generateModuleFiles, generationLockTimeouts, getGenerationMetadataHash, getGeneratorArtifactFiles, headerFileExtensions, isFileInUse, isGeneratorArtifact, metadataFileName, ModuleCompilerOptions, ModuleFileGenerationResult, moduleFileServerReleaseTimeoutMs, moduleInterfaceExtensions, moduleInterfaceGlob, moduleOutputEventKey, OutputLockPlan, planDependencyWatchers, planOutputLockRetry, realPathOf, symbolicLinksOnPath, TrackedDependencies, waitForFilesReleased } from './moduleInterfaceCompiler';
+import { changedDuringGeneration, changedFileStamps, FileStamp, fileWatchPattern, sameFileStamp, statFileStamp, WatcherExclusions } from './watcherExclusions';
 import { Offered, WatcherHandover, WatcherOwner } from './watcherHandover';
 import { expandWorkspaceFolder, getModuleFilesTargetDir, getModuleSearchPathServerEnv, moduleSearchPathEnvVar } from './moduleSearchPath';
 import { LocalizeStringParams, getLocaleId, getLocalizedString } from './localization';
@@ -971,6 +971,8 @@ export class DefaultClient implements Client {
      * them after its last generation (see moduleFilesReplacedSinceLastLook).
      */
     private moduleFileOutputsSeen: Map<string, FileStamp | undefined> | undefined;
+    /** The generation metadata as this client saw it after its last generation: another window's generation rewrites it. */
+    private moduleFileMetadataSeen: FileStamp | undefined;
     /**
      * The module interface files that changed since this client's last
      * generation without its own run touching them (see
@@ -2023,13 +2025,19 @@ export class DefaultClient implements Client {
         // workspace the language server is shared: the settings of the folder that starts it apply,
         // and only that folder's module interface units are generated.
         const settings: CppSettings = new CppSettings(this.RootUri);
-        const moduleCompilerPath: string | undefined = expandWorkspaceFolder(settings.intelliSenseModuleCompilerPath, this.RootPath);
+        // Like the other path settings of the client (see the configuration
+        // above): environment variables (${env:HOME}, ${HOME}) and "~" are
+        // resolved with the additional environment, and the workspace
+        // folder variable afterwards.
+        const moduleCompilerPath: string | undefined = expandWorkspaceFolder(
+            util.resolveVariables(settings.intelliSenseModuleCompilerPath, this.AdditionalEnvironment), this.RootPath);
+        const moduleSearchPath: string | undefined = util.resolveVariables(settings.intelliSenseModuleSearchPath, this.AdditionalEnvironment);
         let moduleSearchPathEnv: NodeJS.ProcessEnv | undefined;
         if (moduleCompilerPath) {
-            const targetDir: string | undefined = getModuleFilesTargetDir(settings.intelliSenseModuleSearchPath, this.RootPath);
+            const targetDir: string | undefined = getModuleFilesTargetDir(moduleSearchPath, this.RootPath);
             if (targetDir) {
-                const compilerArgs: string[] = (settings.intelliSenseModuleCompilerArgs ?? []).map(
-                    (arg: string) => expandWorkspaceFolder(arg, this.RootPath));
+                const compilerArgs: string[] = util.resolveVariablesArray(settings.intelliSenseModuleCompilerArgs, this.AdditionalEnvironment)
+                    .map((arg: string): string => expandWorkspaceFolder(arg, this.RootPath));
                 this.moduleFileGeneration = {
                     compilerPath: moduleCompilerPath,
                     extraArgs: compilerArgs,
@@ -2047,7 +2055,7 @@ export class DefaultClient implements Client {
                 moduleSearchPathEnv = { [moduleSearchPathEnvVar]: targetDir };
             }
         } else {
-            moduleSearchPathEnv = getModuleSearchPathServerEnv(settings.intelliSenseModuleSearchPath, this.RootPath);
+            moduleSearchPathEnv = getModuleSearchPathServerEnv(moduleSearchPath, this.RootPath);
         }
         let serverEnv: NodeJS.ProcessEnv | undefined;
         if (sanitizerServerEnv || moduleSearchPathEnv) {
@@ -3526,6 +3534,10 @@ export class DefaultClient implements Client {
             // finds replaced asks for a stop.
             const replacedSinceLastLook: string[] = await this.moduleFilesReplacedSinceLastLook(generationSettings.targetDir, result.touchedOutputs);
             this.moduleFileOutputsReplaced = languageServerStopped ? [] : replacedSinceLastLook;
+            if (this.moduleFileGeneration === generationSettings) {
+                // The outputs are observed from now on (see pollModuleFileChanges).
+                this.updateModuleFilePollTimer();
+            }
             if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
                 // The IntelliSense engine keeps a module interface file it
                 // has read memory-mapped for the lifetime of its process, so
@@ -3709,39 +3721,63 @@ export class DefaultClient implements Client {
     }
 
     /**
-     * The module interface files of the output directory that were REPLACED
-     * since this client's last generation by anything but its own run: one
-     * that existed after that generation and has other contents now, which
-     * the run did not touch (see ModuleFileGenerationResult.touchedOutputs).
-     * Another window's generation does that. Every file's state is taken
-     * here, for the next look: the first generation of a client has nothing
-     * to compare with, and a run that did not track what it touched (it
-     * failed) neither.
+     * The module interface files of the output directory as they are now,
+     * by path (undefined: gone). The generator's own housekeeping files in
+     * the directory -- the metadata, the lock, staging and backup files --
+     * have no place here: they are dot-prefixed, and not outputs.
      */
-    private async moduleFilesReplacedSinceLastLook(targetDir: string, touchedOutputs: readonly string[] | undefined): Promise<string[]> {
+    private async snapshotModuleFiles(targetDir: string): Promise<Map<string, FileStamp | undefined>> {
         const seen: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
         for (const name of await fs.promises.readdir(targetDir).catch((): string[] => [])) {
-            if (name.toLowerCase().endsWith(".eifc")) {
+            if (name.toLowerCase().endsWith(".eifc") && !name.startsWith(".")) {
                 const file: string = path.join(targetDir, name);
                 seen.set(file, statFileStamp(file));
             }
         }
-        const previous: Map<string, FileStamp | undefined> | undefined = this.moduleFileOutputsSeen;
-        this.moduleFileOutputsSeen = seen;
-        if (previous === undefined || touchedOutputs === undefined) {
-            return [];
-        }
-        const touched: Set<string> = new Set<string>(touchedOutputs.map(moduleOutputEventKey));
+        return seen;
+    }
+
+    /**
+     * The module interface files that were REPLACED between two snapshots
+     * of the output directory (see snapshotModuleFiles): ones that existed
+     * in both with other contents now. What the run in between touched
+     * itself (see ModuleFileGenerationResult.touchedOutputs) is not among
+     * them: a file this client's own generation wrote is its own write,
+     * not a replacement from outside.
+     */
+    private moduleFilesReplaced(previous: ReadonlyMap<string, FileStamp | undefined>, current: ReadonlyMap<string, FileStamp | undefined>,
+        touchedOutputs?: readonly string[]): string[] {
+        const touched: Set<string> = new Set<string>((touchedOutputs ?? []).map(moduleOutputEventKey));
         const replaced: string[] = [];
-        for (const [file, stamp] of seen) {
+        for (const [file, stamp] of current) {
             const before: FileStamp | undefined = previous.get(file);
-            if (before !== undefined && stamp !== undefined
-                && (before.mtimeMs !== stamp.mtimeMs || before.size !== stamp.size || before.linkTarget !== stamp.linkTarget)
-                && !touched.has(moduleOutputEventKey(file))) {
+            if (before !== undefined && stamp !== undefined && !sameFileStamp(before, stamp) && !touched.has(moduleOutputEventKey(file))) {
                 replaced.push(file);
             }
         }
         return replaced;
+    }
+
+    /**
+     * The module interface files of the output directory that were
+     * replaced since this client's last generation by anything but its own
+     * run (see moduleFilesReplaced): another window's generation does that.
+     * The state of every file, and of the metadata, is taken now, for the
+     * next look -- the next generation's, and the poll's between
+     * generations (see pollModuleFileChanges). The first generation of a
+     * client has nothing to compare with, and a run that did not track what
+     * it touched (it failed) neither.
+     */
+    private async moduleFilesReplacedSinceLastLook(targetDir: string, touchedOutputs: readonly string[] | undefined): Promise<string[]> {
+        const seen: Map<string, FileStamp | undefined> = await this.snapshotModuleFiles(targetDir);
+        const metadataSeen: FileStamp | undefined = statFileStamp(path.join(targetDir, metadataFileName));
+        const previous: Map<string, FileStamp | undefined> | undefined = this.moduleFileOutputsSeen;
+        this.moduleFileOutputsSeen = seen;
+        this.moduleFileMetadataSeen = metadataSeen;
+        if (previous === undefined || touchedOutputs === undefined) {
+            return [];
+        }
+        return this.moduleFilesReplaced(previous, seen, touchedOutputs);
     }
 
     /**
@@ -4450,7 +4486,9 @@ export class DefaultClient implements Client {
 
     /** Start or stop the poll: it runs while there is something to observe. */
     private updateModuleFilePollTimer(): void {
-        const needed: boolean = this.moduleFilePolledInputs.size > 0 || DefaultClient.moduleFileOutputsLockedExternally.size > 0;
+        // The module interface files of the output directory are observed as long as there are any: whether another window's generation replaced them (see pollModuleFileChanges).
+        const outputsToObserve: boolean = this.moduleFileOutputsSeen !== undefined && this.moduleFileOutputsSeen.size > 0;
+        const needed: boolean = this.moduleFilePolledInputs.size > 0 || DefaultClient.moduleFileOutputsLockedExternally.size > 0 || outputsToObserve;
         if (!needed) {
             this.stopModuleFilePolling();
         } else if (this.moduleFilePolledInputsTimer === undefined) {
@@ -4469,6 +4507,29 @@ export class DefaultClient implements Client {
         if (changed.length > 0) {
             getOutputChannelLogger().appendLine(`a file that no watcher reports changed: ${changed.map((filePath: string): string => path.basename(filePath)).join(", ")}`);
             this.scheduleModuleFileRegeneration();
+        }
+        // The module interface files this client's generations produced,
+        // and the metadata, as they were after the last of them (see
+        // moduleFilesReplacedSinceLastLook). While this client is idle,
+        // another window's generation may replace them: their events are
+        // no announcement of it, since everything about a generator artifact
+        // is filtered as this host's own write -- and no generation runs
+        // whose end would notice. So they are compared with their state
+        // after the last generation, which holds this host's confirmed
+        // writes: only what changed since is seen. (Not while a generation
+        // of this client is in flight: its own writes are no replacement,
+        // and its end takes the next state.)
+        const generationSettings: ModuleFileGenerationSettings | undefined = this.moduleFileGeneration;
+        if (generationSettings !== undefined && this.moduleFileOutputsSeen !== undefined && this.moduleFileOutputsSeen.size > 0
+            && !DefaultClient.moduleFileGenerationRunning) {
+            const replaced: string[] = this.moduleFilesReplaced(this.moduleFileOutputsSeen, await this.snapshotModuleFiles(generationSettings.targetDir));
+            const metadataSeenBefore: FileStamp | undefined = this.moduleFileMetadataSeen;
+            const metadataReplaced: boolean = metadataSeenBefore !== undefined
+                && !sameFileStamp(metadataSeenBefore, statFileStamp(path.join(generationSettings.targetDir, metadataFileName)));
+            if (replaced.length > 0 || metadataReplaced) {
+                getOutputChannelLogger().appendLine(`module interface files were replaced by another generation while no generation was running: ${replaced.map((file: string): string => path.basename(file)).join(", ")}${metadataReplaced ? `${replaced.length > 0 ? " and the" : "the"} generation metadata` : ""}`);
+                this.scheduleModuleFileRegeneration();
+            }
         }
         // The outputs held by another process: one that can be written
         // again no longer holds back the language server stop.

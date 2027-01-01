@@ -41,6 +41,7 @@ import {
     waitForFilesReleased
 } from '../../src/LanguageServer/moduleInterfaceCompiler';
 import { ProcessRoot, TrackedProcess, WindowsProcessTree } from '../../src/LanguageServer/processTree';
+import { FileStamp } from '../../src/LanguageServer/watcherExclusions';
 
 // Temp directories created during the tests.
 const tempDirs: string[] = [];
@@ -226,6 +227,22 @@ describe('module name parsing', () => {
         // valid one.
         strictEqual(parseModuleName('export module \\u002e\\u002e\\u002fvictim;\nexport module real;\n'), "real");
         deepStrictEqual(parseModuleFileCandidates('#ifdef A\nexport module \\u002e\\u002e\\u002fvictim;\n#else\nexport module real;\n#endif\n'), ["real"]);
+    });
+
+    it('accepts an attribute sequence before the semicolon of a module declaration', () => {
+        // "export module math [[vendor::tag]];" is valid C++20: attributes
+        // may end the declaration. Not recognized as one, the unit had no
+        // output name and no ownership record: it was compiled again and
+        // again, and its output could not be cleaned up.
+        strictEqual(parseModuleName("export module math [[vendor::tag]];\n"), "math");
+        strictEqual(parseModuleFileName("export module math [[vendor::tag]];\n"), "math");
+        // Several attributes, nested brackets in their arguments, and
+        // whitespace wherever it may appear.
+        strictEqual(parseModuleName("export module math [[omp::sequence(clause([[x]]))]] [[using: vendor]] ;\n"), "math");
+        strictEqual(parseModuleFileName("export module math : parts [[deprecated]];\n"), "math-parts");
+        deepStrictEqual(parseModuleFileCandidates("#ifdef A\nexport module x [[a]];\n#else\nexport module y [[b]];\n#endif\n"), ["x", "y"]);
+        // What is no attribute is no end of the declaration either.
+        strictEqual(parseModuleName("export module math [[vendor::tag;\n"), undefined);
     });
 
     it('collects all candidates of a conditionally ambiguous module declaration', () => {
@@ -957,7 +974,7 @@ describe('module file generation configuration invalidation', () => {
      * character can be cut in two; an object with `stderr` is written to
      * the standard error, like a diagnostic the front end prints).
      */
-    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; requires?: string[]; preprocessExitCode?: number; preprocessChunks?: (string | number[] | { stderr: string })[] }): string {
+    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; requires?: string[]; preprocessExitCode?: number; preprocessChunks?: (string | number[] | { stderr: string })[]; headerInOutput?: string; swapHeaderOnce?: { file: string; content: string } }): string {
         const scriptPath: string = path.join(dir, "stagedCompiler.js");
         fs.writeFileSync(scriptPath, [
             "const fs = require('fs');",
@@ -992,8 +1009,21 @@ describe('module file generation configuration invalidation', () => {
             "const names = Array.from(fs.readFileSync(source, 'utf8').matchAll(/export\\s+module\\s+([^\\s;]+)\\s*;/g), m => m[1].replace(/\\u([0-9a-fA-F]{4})/g, (h, x) => String.fromCharCode(parseInt(x, 16))).replace(':', '-'));",
             "const outputIndex = behavior.inPlace ? -1 : args.indexOf('--create_module_interface');",
             "const output = outputIndex === -1 ? p.join(process.cwd(), names[names.length - 1] + '.eifc') : args[outputIndex + 1];",
-            "const complete = names[names.length - 1] + ' built in ' + fs.realpathSync.native(process.cwd()) + ' relative:' + fs.existsSync('relative_probe.inc');",
+            "const complete = behavior.headerInOutput !== undefined ? fs.readFileSync(behavior.headerInOutput, 'utf8') : names[names.length - 1] + ' built in ' + fs.realpathSync.native(process.cwd()) + ' relative:' + fs.existsSync('relative_probe.inc');",
             "fs.writeFileSync(output, behavior.partialMs ? 'PARTIAL' : complete);",
+            "if (behavior.swapHeaderOnce !== undefined) {",
+            // Once: the first compilation that runs replaces a header with
+            // other contents of the same size, at the same modification time,
+            // after this compilation read it.
+            "  const marker = p.join(p.dirname(process.argv[1]), 'header-swapped');",
+            "  if (!fs.existsSync(marker)) {",
+            "    const file = behavior.swapHeaderOnce.file;",
+            "    const before = fs.statSync(file);",
+            "    fs.writeFileSync(file, behavior.swapHeaderOnce.content);",
+            "    fs.utimesSync(file, before.atimeMs / 1000, before.mtimeMs / 1000);",
+            "    fs.writeFileSync(marker, '');",
+            "  }",
+            "}",
             "if (behavior.partialMs) {",
             "  const end = Date.now() + behavior.partialMs;",
             "  while (Date.now() < end) {}",
@@ -2294,6 +2324,165 @@ describe('module file generation configuration invalidation', () => {
         fs.writeFileSync(sdkHeader, "#define SDK 2\n");
         const retried: ModuleFileGenerationResult = await generateModuleFiles(postStop, [source], dir, () => {});
         strictEqual(retried.failed.length, 1, "the failed unit should be compiled again after a header of its attempt changed");
+    });
+
+    it('tracks an import that ends with an attribute sequence', async () => {
+        // "export import math [[vendor::tag]];" is valid C++20. Left out of
+        // the dependency scan, rebuilding math.eifc invalidated neither the
+        // importing unit's dependency list nor its fingerprint: its
+        // interface could stay stale.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "importer.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, 'export module importer;\nexport import math [[vendor::tag]];\nimport geometry [[omp::sequence(clause([[x]]))]];\n');
+        fs.writeFileSync(moduleFile, "");
+        fs.writeFileSync(path.join(dir, "geometry.eifc"), "");
+        const tracked: TrackedDependencies = await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] });
+        ok(tracked.dependencies.includes(moduleFile), `the attributed import should resolve to the module interface file: ${JSON.stringify(tracked.dependencies)}`);
+        ok(tracked.dependencies.includes(path.join(dir, "geometry.eifc")), JSON.stringify(tracked.dependencies));
+    });
+
+    it('resolves a conditionally ambiguous declaration whose branches end with attribute sequences through the preprocess-only pass', async () => {
+        // The front end's answer names the module; attributes in the
+        // declaration's branches are no obstacle, in the sources or in the
+        // preprocessed unit.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "amb.cppm");
+        fs.writeFileSync(source, '#ifdef USE_ALT\nexport module alt [[vendor::alt]];\n#else\nexport module real [[vendor::real]];\n#endif\n');
+        const result: ModuleFileGenerationResult = await generateModuleFiles(
+            { compilerPath: writeStagedCompiler(dir, { preprocess: "export module real [[vendor::real]];\n" }), extraArgs: [], cppStandard: undefined },
+            [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(result.generated, [source]);
+        strictEqual(recordedUnit(dir, source).file, "real.eifc");
+    });
+
+    it('reports a lock-contended run as having touched nothing', async () => {
+        // The caller takes the outputs of a run as its own according to
+        // what the run says it touched; a run that could not even acquire
+        // the lock says so explicitly, so that what another process wrote
+        // meanwhile is not absorbed into the caller's state as this run's.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const lockPath: string = path.join(dir, ".cpptools-module-generation.lock");
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, "owner"), `${process.pid} ${Date.now()}`);
+        const originalAcquireMs: number = generationLockTimeouts.acquireMs;
+        generationLockTimeouts.acquireMs = 300;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            strictEqual(result.lockContended, true);
+            deepStrictEqual(result.touchedOutputs, []);
+        } finally {
+            generationLockTimeouts.acquireMs = originalAcquireMs;
+        }
+    });
+
+    it('defers removing an orphaned module interface file while existing outputs are deferred, and removes it with the server stopped', async () => {
+        // On Linux and macOS, unlinking an orphaned output succeeds even
+        // while the IntelliSense engine retains its mapping: the engine
+        // would keep serving the old exports for the rest of its life. With
+        // the language server running, the removal is deferred like the
+        // replacement of an output in use -- the file is reported, and its
+        // record kept --, and the generation with the server stopped
+        // removes it.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const metadataFile: string = path.join(dir, ".cpptools-module-generation.json");
+        fs.writeFileSync(source, "export module math;\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeFakeCompiler(dir, "math"), extraArgs: [], cppStandard: undefined };
+        strictEqual((await generateModuleFiles(options, [source], dir, () => {})).generated.length, 1);
+        fs.unlinkSync(source);
+        const deferred: ModuleFileGenerationResult = await generateModuleFiles({ ...options, deferExistingOutputs: true }, [], dir, () => {});
+        deepStrictEqual(deferred.removed, []);
+        deepStrictEqual(deferred.outputsInUse, [moduleFile], "the orphaned output should be reported as in use while existing outputs are deferred");
+        strictEqual(fs.existsSync(moduleFile), true, "the orphaned output should stay until the language server is stopped");
+        strictEqual(JSON.parse(fs.readFileSync(metadataFile, "utf8")).units[source]?.file, "math.eifc", "the record of the deferred orphan should be kept");
+        // The generation with the language server stopped removes it.
+        const stopped: ModuleFileGenerationResult = await generateModuleFiles({ ...options, deferExistingOutputs: false }, [], dir, () => {});
+        deepStrictEqual(stopped.removed, [moduleFile]);
+        strictEqual(fs.existsSync(moduleFile), false);
+        deepStrictEqual(stopped.outputsInUse, []);
+    });
+
+    it('recompiles a unit whose implicit header was replaced during its compilation at a preserved size and modification time, and records what it consumed', async () => {
+        // An SDK header the compiler read, replaced after that with other
+        // contents of the same size at the same modification time: the
+        // revision check, which compares modification times, saw nothing.
+        // The fingerprint was then hashed from the REPLACEMENT, and the old
+        // output -- built from the replaced contents -- appeared current on
+        // every later run. The contents are read before the compiler runs
+        // now, compared after it, and the retry records what it consumed.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source], headerInOutput: sdkHeader, swapHeaderOnce: { file: sdkHeader, content: "#define SDK 2\n" } }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const first: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(first.failed, []);
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), "#define SDK 2\n", "the unit should be recompiled from the replacement its first compilation could not have consumed");
+        // The record is current for what is on disk: nothing is rebuilt again.
+        const second: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(second.generated, []);
+        deepStrictEqual(second.failed, []);
+    });
+
+    it('reports the implicit headers of a failed compilation for watching, with their state before it', async () => {
+        // A failed first compilation discovers SDK headers outside every
+        // watched directory too: the client must learn of them, or fixing
+        // one of them never triggers the retry.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source], fail: true }), extraArgs: [], cppStandard: undefined };
+        const failed: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        strictEqual(failed.failed.length, 1);
+        const stamps: Map<string, FileStamp | undefined> | undefined = failed.recordedImplicitHeaderStamps;
+        ok(stamps !== undefined && stamps.has(sdkHeader), "the header a failed attempt found should be reported for watching");
+        ok(stamps?.get(sdkHeader) !== undefined, "with its state as it was before the compilation");
+    });
+
+    (process.platform === "win32" ? it.skip : it)('resolves a bare command through an empty PATH component to the compiler in the working directory', async () => {
+        // On POSIX an empty PATH component ("::" inside PATH, or a trailing
+        // ":") is the working directory. Dropped, a bare command selected a
+        // later compiler on PATH -- and the resolved absolute path is what
+        // gets launched and fingerprinted: the wrong front end ran.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        fs.writeFileSync(source, "export module math;\n");
+        const laterDir: string = makeTempDir();
+        const here: string = path.join(dir, "eccp");
+        const later: string = path.join(laterDir, "eccp");
+        fs.writeFileSync(here, "#!/bin/sh\necho working directory compiler > \"$PWD/math.eifc\"\n");
+        fs.writeFileSync(later, "#!/bin/sh\necho later on PATH > \"$PWD/math.eifc\"\n");
+        fs.chmodSync(here, "755");
+        fs.chmodSync(later, "755");
+        const originalPath: string | undefined = process.env.PATH;
+        process.env.PATH = [path.join(dir, "not-there"), "", laterDir].join(path.delimiter) + path.delimiter;
+        try {
+            const result: ModuleFileGenerationResult = await generateModuleFiles(
+                { compilerPath: "eccp", extraArgs: [], cppStandard: undefined }, [source], dir, () => {});
+            deepStrictEqual(result.failed, []);
+            strictEqual(fs.readFileSync(path.join(dir, "math.eifc"), "utf8"), "working directory compiler\n");
+        } finally {
+            if (originalPath === undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = originalPath;
+            }
+        }
     });
 
     it('recompiles a unit with a macro include on every run', async () => {

@@ -256,6 +256,49 @@ describeOnWindows("the Windows process tree helper", () => {
         strictEqual(isRunning(liveQuery.live[1].pid), false, "the child was not terminated");
     });
 
+    it("follows a child begun in the millisecond its parent was seen ended", async () => {
+        // When a process was first seen ended is known to the millisecond,
+        // a creation time to 100 ns. Taken as the START of that millisecond,
+        // a child begun later in the same millisecond -- before its parent
+        // actually exited -- was rejected: neither awaited nor terminated.
+        // The end of the millisecond is the bound, with the reuse clamp kept.
+        const helper: WindowsProcessTree = WindowsProcessTree.shared;
+        strictEqual(await helper.whenReady(), true, "the helper did not come up");
+        // A process that exits at once and leaves a child behind: the
+        // child's parent id is its (dead) parent's.
+        const leaver: ChildProcess = spawn("cmd.exe", ["/d", "/s", "/c", '"start "" /b ping -n 12 127.0.0.1 >nul"'], { stdio: "ignore", windowsVerbatimArguments: true });
+        const leaverPid: number | undefined = leaver.pid;
+        await new Promise<void>((resolve: () => void): void => {
+            leaver.on("exit", (): void => resolve());
+        });
+        ok(leaverPid !== undefined, "the process was not started");
+        const survivors: number[] = childrenOf(leaverPid);
+        strictEqual(survivors.length, 1, `expected the child the ended process left behind, got ${JSON.stringify(survivors)}`);
+        try {
+            // The child's creation time, as the helper reports it.
+            const childPid: number = survivors[0];
+            const identity: TreeQuery = await helper.liveDescendants({ pid: childPid, created: "" }, new Map<number, TrackedProcess>());
+            const childCreated: string | undefined = identity.live.find((tracked: TrackedProcess): boolean => tracked.pid === childPid)?.created;
+            ok(childCreated !== undefined, `the child's creation time was not reported: ${JSON.stringify(identity)}`);
+            // The parent seen ended in the child's millisecond: no later
+            // than that would the bound need to be to keep the child.
+            // (Creation times are .NET ticks: 100 ns since the year 1.)
+            const epochTicks: number = 621355968000000000;
+            const seenEndedMs: number = Math.floor((Number(childCreated) - epochTicks) / 10000);
+            const followed: TreeQuery = await helper.liveDescendants(
+                { pid: leaverPid, created: "", started: seenEndedMs - 60000, deadBy: seenEndedMs }, new Map<number, TrackedProcess>());
+            deepStrictEqualPids(followed, [childPid], `a child begun in the millisecond its parent was seen ended should be followed: ${JSON.stringify(followed)}`);
+        } finally {
+            for (const survivor of survivors) {
+                try {
+                    process.kill(survivor);
+                } catch {
+                    /* already gone */
+                }
+            }
+        }
+    });
+
     it("does not follow what is below the id of an ended process whose creation time is unknown", async () => {
         // A wrapper that exits before it was ever observed leaves nothing
         // that tells when its process began. Its id may have belonged to an

@@ -351,6 +351,16 @@ const cppIdentifierPattern: string = `(?:[_\\p{ID_Start}]|${universalCharacterNa
  */
 const moduleNamePattern: string = `${cppIdentifierPattern}(?:\\s*[.:]\\s*${cppIdentifierPattern})*`;
 
+/**
+ * The optional attribute sequence a module declaration or an import may
+ * end with, before its semicolon ("export module math [[vendor::tag]];",
+ * "export import math [[using: vendor]];"): attributes in double brackets,
+ * whose arguments may hold nested brackets. The pattern is not part of the
+ * name; without it such a declaration was not recognized at all -- the unit
+ * had no output name, and the import was no dependency.
+ */
+const attributeSequencePattern: string = "(?:\\s*\\[\\[(?:[^\\[\\]]|\\[\\[[^\\[\\]]*\\]\\])*\\]\\])*";
+
 /** Whether a character may begin a C++ identifier (a letter or "_", also one outside ASCII). */
 const identifierStartPattern: RegExp = /^[_\p{ID_Start}]$/u;
 
@@ -471,7 +481,7 @@ function stripPreprocessorLogicalLines(source: string): string {
 export function parseModuleName(source: string): string | undefined {
     const code: string = stripPreprocessorLogicalLines(
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
-    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "gu"))) {
+    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})${attributeSequencePattern}\\s*;`, "gu"))) {
         const name: string | undefined = normalizedModuleName(match[1]);
         if (name !== undefined) {
             return name;
@@ -498,7 +508,7 @@ export function parseModuleFileCandidates(source: string): string[] {
     const code: string = stripPreprocessorLogicalLines(
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
     const candidates: string[] = [];
-    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "gu"))) {
+    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})${attributeSequencePattern}\\s*;`, "gu"))) {
         // An invalid spelling names no file (see isValidModuleNameSpelling).
         const name: string | undefined = normalizedModuleName(match[1]);
         const fileName: string | undefined = name === undefined ? undefined : moduleFileNameOf(name);
@@ -1293,42 +1303,106 @@ function implicitHeadersOf(collected: readonly string[], interfaceFilePath: stri
 }
 
 /**
- * The fingerprint of a unit's implicit headers: a SHA-1 over the sorted
- * (path, content hash) pairs. undefined when one of them does not exist (any
- * more): the output was built from a file that is gone. The cache keeps a
- * file's hash by its size and modification time for the duration of a run
- * (path -> "size:mtimeMs:hash"): the same system header is an input of many
- * units.
+ * The fingerprint of a set of (header path, content hash) pairs: a SHA-1
+ * over the sorted pairs ("" for none). How a unit's implicit headers enter
+ * its recorded fingerprint (see implicitHeadersFingerprint and
+ * implicitHeadersFingerprintConsumed).
  */
-async function implicitHeadersFingerprint(implicitHeaders: readonly string[], hashCache: Map<string, string>): Promise<string | undefined> {
+function implicitFingerprintOf(hashes: Iterable<readonly [string, string]>): string {
     const entries: string[] = [];
-    for (const header of implicitHeaders) {
-        let stat: fs.Stats;
-        try {
-            stat = await fs.promises.stat(header);
-        } catch {
-            return undefined;
-        }
-        const stamp: string = `${stat.size}:${stat.mtimeMs}:`;
-        const cached: string | undefined = hashCache.get(header);
-        let hash: string;
-        if (cached !== undefined && cached.startsWith(stamp)) {
-            hash = cached.substring(stamp.length);
-        } else {
-            const content: Buffer | undefined = await fs.promises.readFile(header).catch(() => undefined);
-            if (content === undefined) {
-                return undefined;
-            }
-            hash = createHash("sha1").update(content).digest("hex");
-            if (hashCache.size > 5000) {
-                hashCache.clear();
-            }
-            hashCache.set(header, `${stamp}${hash}`);
-        }
+    for (const [header, hash] of hashes) {
         entries.push(`${header}:${hash}`);
     }
     entries.sort();
     return entries.length === 0 ? "" : createHash("sha1").update(entries.join("\n")).digest("hex");
+}
+
+/** The content hash of a file, read as it is now -- whatever its size and modification time say. undefined when it cannot be read. */
+async function contentHashOfFile(filePath: string): Promise<string | undefined> {
+    const content: Buffer | undefined = await fs.promises.readFile(filePath).catch((): undefined => undefined);
+    return content === undefined ? undefined : createHash("sha1").update(content).digest("hex");
+}
+
+/** A file's content hash by its size and modification time, from the cache when that was seen before (see implicitHeadersFingerprint). undefined when it does not exist. */
+async function contentHashCached(filePath: string, hashCache: Map<string, string>): Promise<string | undefined> {
+    let stat: fs.Stats;
+    try {
+        stat = await fs.promises.stat(filePath);
+    } catch {
+        return undefined;
+    }
+    const stamp: string = `${stat.size}:${stat.mtimeMs}:`;
+    const cached: string | undefined = hashCache.get(filePath);
+    if (cached !== undefined && cached.startsWith(stamp)) {
+        return cached.substring(stamp.length);
+    }
+    const hash: string | undefined = await contentHashOfFile(filePath);
+    if (hash === undefined) {
+        return undefined;
+    }
+    if (hashCache.size > 5000) {
+        hashCache.clear();
+    }
+    hashCache.set(filePath, `${stamp}${hash}`);
+    return hash;
+}
+
+/**
+ * The fingerprint of a unit's implicit headers: their content hashes, read
+ * now -- from the cache (path -> "size:mtimeMs:hash") when a file's size
+ * and modification time were seen before: the same system header is an
+ * input of many units. undefined when one of them does not exist (any
+ * more): the output was built from a file that is gone.
+ */
+async function implicitHeadersFingerprint(implicitHeaders: readonly string[], hashCache: Map<string, string>): Promise<string | undefined> {
+    const entries: [string, string][] = [];
+    for (const header of implicitHeaders) {
+        const hash: string | undefined = await contentHashCached(header, hashCache);
+        if (hash === undefined) {
+            return undefined;
+        }
+        entries.push([header, hash]);
+    }
+    return implicitFingerprintOf(entries);
+}
+
+/**
+ * The fingerprint of a unit's implicit headers as a compilation CONSUMED
+ * them: for each header the compilation read before the compiler ran
+ * (`consumed`, see implicitHashesConsumed in the generation), and only for
+ * one it did not read the content as it is now. Hashing after the
+ * compilation instead recorded whatever a replacement left behind: a
+ * header swapped after the compiler read it, preserving its size and
+ * modification time, passed the revision check and its contents were
+ * recorded as what the output was built from -- the old output appeared
+ * current ever after.
+ */
+async function implicitHeadersFingerprintConsumed(implicitHeaders: readonly string[], consumed: ReadonlyMap<string, string | undefined>,
+    hashCache: Map<string, string>): Promise<string | undefined> {
+    const entries: [string, string][] = [];
+    for (const header of implicitHeaders) {
+        const hash: string | undefined = consumed.has(header) ? consumed.get(header) : await contentHashCached(header, hashCache);
+        if (hash === undefined) {
+            return undefined;
+        }
+        entries.push([header, hash]);
+    }
+    return implicitFingerprintOf(entries);
+}
+
+/**
+ * Whether any of the given implicit headers has other contents now than
+ * the given hashes -- read anew, whatever its size and modification time
+ * say: a replacement preserving both passes the revision check, which
+ * compares modification times.
+ */
+async function implicitHeadersReplaced(consumed: ReadonlyMap<string, string | undefined>): Promise<boolean> {
+    for (const [header, hash] of consumed) {
+        if (await contentHashOfFile(header) !== hash) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /** A unit's input fingerprint, extended by the fingerprint of its implicit headers (see implicitHeadersFingerprint). */
@@ -1946,7 +2020,7 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // the same line. Whitespace between the name's tokens (around "."
         // and ":") is allowed and normalized.
         const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
-        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gmu"))) {
+        for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})${attributeSequencePattern}\\s*(?=;)`, "gmu"))) {
             // A partition import names no module before its ":".
             const partitionImport: boolean = match[1].startsWith(':');
             const rawName: string | undefined = normalizedModuleName(partitionImport ? match[1].substring(1).replace(/^\s+/, "") : match[1]);
@@ -2416,7 +2490,7 @@ export interface ModuleFileGenerationResult {
 }
 
 /** The metadata file name used to track the generation configuration. */
-const metadataFileName: string = ".cpptools-module-generation.json";
+export const metadataFileName: string = ".cpptools-module-generation.json";
 
 /**
  * Whether a compiler writes the module interface file where it is asked to
@@ -2843,8 +2917,14 @@ async function resolveCompilerExecutablePath(compilerPath: string, targetDir: st
     // a relative command is: the compiler's working directory is what it
     // means to the build the command comes from. (Checking it against the
     // extension host's working directory instead could pass over the
-    // intended compiler for one further down PATH.)
-    const dirs: string[] = envPath.split(path.delimiter).filter(dir => dir.length > 0).map(dir => path.resolve(targetDir, dir));
+    // intended compiler for one further down PATH.) On POSIX an EMPTY entry
+    // (PATH holding "::", or ending in ":") is the working directory too:
+    // dropped, a bare command would resolve to a later compiler instead of
+    // the one in targetDir -- and since the resolved absolute path is what
+    // gets launched and fingerprinted, the wrong front end would run.
+    const dirs: string[] = envPath.split(path.delimiter)
+        .filter((dir: string): boolean => dir.length > 0 || process.platform !== "win32")
+        .map((dir: string): string => path.resolve(targetDir, dir));
     for (const dir of dirs) {
         for (const ext of extensions) {
             const candidate: string = path.join(dir, `${compilerPath}${ext}`);
@@ -3053,7 +3133,7 @@ export async function waitForFilesReleased(files: readonly string[], timeoutMs: 
 
 async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileKeys: Set<string>, interfaceFilePaths: Set<string>,
     metadata: ModuleGenerationMetadata | undefined, lock: GenerationLock, caseInsensitiveModuleFiles: boolean,
-    log: (message: string) => void): Promise<OrphanCleanupResult> {
+    deferExistingOutputs: boolean, log: (message: string) => void): Promise<OrphanCleanupResult> {
     const removed: string[] = [];
     const inUse: OrphanCleanupResult["inUse"] = [];
     if (!metadata) {
@@ -3084,6 +3164,18 @@ async function removeOrphanedModuleFiles(targetDir: string, currentModuleFileKey
                 // Discard the ownership record (the metadata is rewritten
                 // without it), but leave the replacement file alone.
                 log(`discarding the ownership record of the replaced module interface file: ${record.file} (its source no longer exists, but the file was replaced)`);
+                continue;
+            }
+            if (deferExistingOutputs && fs.existsSync(filePath)) {
+                // The file may be mapped by the running language server
+                // (Linux and macOS, see deferExistingOutputs). Unlinking
+                // it would succeed there -- and the engine would keep
+                // serving the old exports from its mapping for the rest of
+                // its life. It is reported like an output in use, and its
+                // record kept: the generation with the language server
+                // stopped removes it.
+                inUse.push({ sourcePath, record });
+                log(`deferring removal of the orphaned module interface file: ${record.file} (its source no longer exists; it may be mapped by the running language server)`);
                 continue;
             }
             // Verify lock ownership before unlinking an orphaned output: a
@@ -3166,8 +3258,12 @@ export async function generateModuleFiles(options: ModuleCompilerOptions, interf
     if (lock === undefined) {
         // Another live process is generating into the same directory: skip
         // this run (its outputs serve this workspace too) and retry later.
-        // No output was examined (see ModuleFileGenerationResult.outputsInUse).
-        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true };
+        // No output was examined (see ModuleFileGenerationResult.outputsInUse)
+        // and nothing was written: the caller takes the outputs as they are
+        // now for its own -- so that what the other process wrote meanwhile
+        // is noticed as replaced from outside, not absorbed into its state
+        // as if it were this run's.
+        return { generated: [], skipped: [...interfaceFilePaths], failed: [], removed: [], lockContended: true, touchedOutputs: [] };
     }
     // The staging directory of this run (see GenerationStaging): removed
     // when the run is over, however it ends.
@@ -3277,7 +3373,8 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // removed (outputs of another workspace sharing the directory are
     // preserved).
     const orphanCleanup: OrphanCleanupResult = await removeOrphanedModuleFiles(
-        targetDir, currentModuleFileKeys, new Set<string>(interfaceFilePaths), metadata, lock, caseInsensitiveModuleFiles, log);
+        targetDir, currentModuleFileKeys, new Set<string>(interfaceFilePaths), metadata, lock, caseInsensitiveModuleFiles,
+        options.deferExistingOutputs === true, log);
     result.removed = orphanCleanup.removed;
     touchedOutputs.push(...orphanCleanup.removed);
     if (orphanCleanup.lockLost) {
@@ -3366,6 +3463,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // for them: what a FAILED attempt records (see
     // FailedUnitRecord.implicitHeaders), so that its headers stay watched.
     const lastAttemptedImplicitHeaders: Map<string, { answer: string[] | null; asks: boolean }> = new Map<string, { answer: string[] | null; asks: boolean }>();
+    // The content hashes of those headers as each attempt's compilation
+    // consumed them, read before its compiler ran (see
+    // implicitHeadersFingerprintConsumed): what a failed attempt records.
+    const lastAttemptedImplicitHashes: Map<string, ReadonlyMap<string, string | undefined>> = new Map<string, ReadonlyMap<string, string | undefined>>();
     // Units that failed in the preceding stopped-server generation and whose
     // inputs and configuration are still identical on disk during a startup
     // run with assumeUnknownDependenciesUnchanged: skipped without deferring
@@ -3578,9 +3679,12 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         === unresolvedIncludeSetKey(failedRecord.unresolvedIncludes);
                     // The implicit headers of the attempt (see
                     // FailedUnitRecord.implicitHeaders): one that changed or
-                    // came back since may be where the error was fixed.
+                    // came back since may be where the error was fixed. Read
+                    // as they are now, not through the run's cache: a
+                    // replacement that preserved a header's size and
+                    // modification time is a change all the same.
                     const implicitHeadersUnchanged: boolean = failedRecord.implicitFingerprint === undefined
-                        || await implicitHeadersFingerprint(failedRecord.implicitHeaders ?? [], scanOptions.hashCache ?? new Map<string, string>()) === failedRecord.implicitFingerprint;
+                        || await implicitHeadersFingerprint(failedRecord.implicitHeaders ?? [], new Map<string, string>()) === failedRecord.implicitFingerprint;
                     const noneCameBack: boolean = (failedRecord.missingImplicitHeaders ?? []).every((header: string): boolean => !isRegularFile(header));
                     if (depsMatch && fingerprintMatches && unresolvedMatches && implicitHeadersUnchanged && noneCameBack) {
                         unchangedFailedUnits.add(interfaceFilePath);
@@ -3874,7 +3978,7 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         options.compilerPath, [...getEdgStandardArgs(options.cppStandard), "--modules", "--preprocess", ...options.extraArgs, interfaceFilePath],
                         targetDir,
                         (): Promise<boolean> => writeGenerationLockHeartbeat(lock).then((owned: boolean) => !owned),
-                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})\\s*;`, "mu"),
+                        new RegExp(`^\\s*export\\s+module\\s+(${moduleNamePattern})${attributeSequencePattern}\\s*;`, "mu"),
                         preprocessedLineMarkerPattern);
                 } finally {
                     // A candidate the probe wrote keeps its new file -- the
@@ -3921,18 +4025,35 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // vanishing while the compiler runs is a change the retry must
             // see, like one of the resolved dependencies. Their state as
             // snapshotted now is the state a successful compilation consumed
-            // (see ModuleFileGenerationResult.recordedImplicitHeaderStamps).
+            // (see ModuleFileGenerationResult.recordedImplicitHeaderStamps) --
+            // and whether the compilation succeeds or fails, the client
+            // watches the headers from these stamps: a failed first
+            // compilation discovers SDK headers outside every watched
+            // directory too, and fixing one of them must trigger the retry.
             const implicitHeaderStamps: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
+            // Their contents as the compilation consumes them, read BEFORE
+            // the compiler runs (see implicitHeadersFingerprintConsumed).
+            const implicitHashesConsumed: Map<string, string | undefined> = new Map<string, string | undefined>();
             for (const implicitHeader of unitImplicitHeaders ?? []) {
                 const stamp: FileStamp | undefined = statFileStamp(implicitHeader);
                 implicitHeaderStamps.set(implicitHeader, stamp);
+                recordedImplicitHeaderStamps.set(implicitHeader, stamp);
                 inputSnapshot.revisions.push({ path: implicitHeader, mtimeMs: stamp === undefined ? -1 : stamp.mtimeMs });
+                const hash: string | undefined = await contentHashOfFile(implicitHeader);
+                implicitHashesConsumed.set(implicitHeader, hash);
+                // The cache keeps the consumed hash for the file's size and
+                // modification time: what a later check compares with is
+                // what the output was built from.
+                if (stamp !== undefined && hash !== undefined) {
+                    scanOptions.hashCache?.set(implicitHeader, `${stamp.size}:${stamp.mtimeMs}:${hash}`);
+                }
             }
             lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
             lastAttemptedImplicitHeaders.set(interfaceFilePath, {
                 answer: unitImplicitHeaders,
                 asks: unitScan.unresolvedNamedIncludes.length > 0 || unitScan.hasUnknownDependencies
             });
+            lastAttemptedImplicitHashes.set(interfaceFilePath, implicitHashesConsumed);
             inputsChanged.delete(interfaceFilePath);
             outputOverwritten.delete(interfaceFilePath);
             // The candidate outputs the unit imports itself: inputs of its
@@ -4337,11 +4458,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                             ? lastSuccessfulMissingImplicitHeaders.has(interfaceFilePath) ? lastSuccessfulMissingImplicitHeaders.get(interfaceFilePath) : previousRecord?.missingImplicitHeaders
                             : undefined);
                     // The recorded ones that exist are part of the recorded
-                    // fingerprint (see fingerprintWithImplicitHeaders). One
-                    // that vanished during the compilation is noticed by the
-                    // snapshot's revisions: the unit is retried then.
+                    // fingerprint (see fingerprintWithImplicitHeaders), with
+                    // the contents this compilation CONSUMED: read before the
+                    // compiler ran (see implicitHashesConsumed). One that
+                    // vanished or was replaced during the compilation is
+                    // noticed by the checks after it: the unit is retried
+                    // then, and records the contents of the retry.
                     const implicitPart: string | undefined = recordedHeaders.implicitHeaders === null ? ""
-                        : await implicitHeadersFingerprint(recordedHeaders.implicitHeaders, scanOptions.hashCache ?? new Map<string, string>());
+                        : await implicitHeadersFingerprintConsumed(recordedHeaders.implicitHeaders, implicitHashesConsumed, scanOptions.hashCache ?? new Map<string, string>());
                     lastSuccessfulImplicitHeaders.set(interfaceFilePath, recordedHeaders.implicitHeaders);
                     lastSuccessfulMissingImplicitHeaders.set(interfaceFilePath, recordedHeaders.missingImplicitHeaders);
                     lastSuccessfulFingerprints.set(interfaceFilePath, fingerprintWithImplicitHeaders(recordedFingerprint, implicitPart ?? ""));
@@ -4414,9 +4538,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     ++compiledThisPass;
                 }
             }
-            if (await inputRevisionsChanged(inputSnapshot.revisions)) {
-                // The source or a dependency changed while the compiler was
-                // running: force a recompilation of this unit.
+            if (await inputRevisionsChanged(inputSnapshot.revisions) || await implicitHeadersReplaced(implicitHashesConsumed)) {
+                // The source, a dependency, or an implicit header changed
+                // while the compiler was running -- a header even when its
+                // replacement preserved its size and modification time,
+                // which the revision check alone would not see: force a
+                // recompilation of this unit, from the contents that are
+                // there now.
                 inputsChanged.add(interfaceFilePath);
             }
             // Keep the lock heartbeat fresh so other processes do not
@@ -4595,8 +4723,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         unresolvedIncludes: attempted.unresolvedIncludes,
                         implicitHeaders: attempt === undefined ? undefined : attemptedHeaders.implicitHeaders,
                         missingImplicitHeaders: nonEmpty(attemptedHeaders.missingImplicitHeaders),
+                        // The contents the attempt consumed, read before its compiler ran.
                         implicitFingerprint: attempt === undefined ? undefined
-                            : await implicitHeadersFingerprint(attemptedHeaders.implicitHeaders ?? [], scanOptions.hashCache ?? new Map<string, string>()) ?? ""
+                            : await implicitHeadersFingerprintConsumed(attemptedHeaders.implicitHeaders ?? [],
+                                lastAttemptedImplicitHashes.get(interfaceFilePath) ?? new Map<string, string | undefined>(),
+                                scanOptions.hashCache ?? new Map<string, string>()) ?? ""
                     };
                 }
             }
