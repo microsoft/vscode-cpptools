@@ -864,8 +864,7 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
                 return item;
             }));
         }
-        detailedConfigs = detailedConfigs.filter((config: any) => config.name && config.request === "launch" && type ? (config.type === type) : true);
-        return detailedConfigs;
+        return detailedConfigs.filter(config => config.name && (!type || config.type === type));
     }
 
     private getLaunchJsonPath(): string | undefined {
@@ -986,6 +985,8 @@ export class DebugConfigurationProvider implements vscode.DebugConfigurationProv
         if (os.platform() === 'win32') {
             configs = configs.concat(await this.provideDebugConfigurationsForType(DebuggerType.cppvsdbg, folder));
         }
+        // Active file commands launch a program; the Run and Debug picker also supports attach.
+        configs = configs.filter(config => config.request === "launch");
         if (onlyWorkspaceFolder) {
             configs = configs.filter(item => !item.configSource || item.configSource === ConfigSource.workspaceFolder);
         }
