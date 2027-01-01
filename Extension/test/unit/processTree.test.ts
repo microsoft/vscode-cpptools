@@ -9,7 +9,7 @@ import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert';
 import { afterEach, describe, it } from 'mocha';
 import { PassThrough } from 'stream';
 import proxyquire = require('proxyquire');
-import { ProcessRoot, processTreeTimeouts, TrackedProcess, TreeQuery, WindowsProcessTree } from '../../src/LanguageServer/processTree';
+import { helperScript, ProcessRoot, processTreeTimeouts, TrackedProcess, TreeQuery, WindowsProcessTree } from '../../src/LanguageServer/processTree';
 
 // The helper is Windows-only.
 const describeOnWindows: (title: string, callback: () => void) => void = process.platform === 'win32' ? describe : describe.skip;
@@ -42,6 +42,14 @@ class FakeHelper extends EventEmitter {
     public readonly requests: string[] = [];
     private pendingInput: string = "";
     private dead: boolean = false;
+    /**
+     * The script the helper is started with (see WindowsProcessTree.ensureStarted) as it
+     * arrives ahead of the requests: its text while it arrives, "" once its ending line came.
+     */
+    public script: string = "";
+    /** Where the input is in the start-up preamble: the line announcing the script, the script, then the requests. */
+    private preamble: "announce" | "script" | "requests" = "announce";
+    private scriptToken: string | undefined = undefined;
 
     constructor() {
         super();
@@ -49,9 +57,21 @@ class FakeHelper extends EventEmitter {
             this.pendingInput += chunk.toString();
             let end: number = this.pendingInput.indexOf("\n");
             while (end >= 0) {
-                const line: string = this.pendingInput.substring(0, end);
+                const line: string = this.pendingInput.substring(0, end).replace(/\r$/, "");
                 this.pendingInput = this.pendingInput.substring(end + 1);
-                if (line !== "") {
+                if (this.preamble === "announce") {
+                    // The first line announces the script that follows (and the token that ends it): not a request.
+                    if (line.startsWith("script ")) {
+                        this.scriptToken = line.substring("script ".length);
+                        this.preamble = "script";
+                    }
+                } else if (this.preamble === "script") {
+                    if (line === this.scriptToken) {
+                        this.preamble = "requests";
+                    } else {
+                        this.script += line + "\n";
+                    }
+                } else if (line !== "") {
                     this.requests.push(line);
                 }
                 end = this.pendingInput.indexOf("\n");
@@ -82,25 +102,28 @@ class FakeHelper extends EventEmitter {
     }
 }
 
-/** The process tree module with every helper replaced by a FakeHelper, and the helpers started so far. */
+/** The process tree module with every helper replaced by a FakeHelper, the helpers started so far, and the arguments each was spawned with. */
 interface FakedProcessTree {
     module: { WindowsProcessTree: typeof WindowsProcessTree; processTreeTimeouts: typeof processTreeTimeouts };
     spawned: FakeHelper[];
+    spawnArguments: string[][];
 }
 
 function loadWithFakeHelpers(): FakedProcessTree {
     const spawned: FakeHelper[] = [];
+    const spawnArguments: string[][] = [];
     const module: FakedProcessTree['module'] = proxyquire.noCallThru()(
         '../../src/LanguageServer/processTree', {
             child_process: {
-                spawn: (): ChildProcess => {
+                spawn: (_command: string, args: string[]): ChildProcess => {
+                    spawnArguments.push(args);
                     const helper: FakeHelper = new FakeHelper();
                     spawned.push(helper);
                     return helper as unknown as ChildProcess;
                 }
             }
         });
-    return { module, spawned };
+    return { module, spawned, spawnArguments };
 }
 
 /** Whether a process with the given id is running. */
@@ -377,6 +400,92 @@ describe("the process tree helper's output stream", () => {
         await waitUntil((): boolean => helper.requests.length >= count, `request ${count} did not reach the helper`);
         return helper.requests[count - 1];
     }
+
+    it("sends the script through the standard input, ahead of the requests, on a short command line", async () => {
+        // The script used to BE the command line, base64-encoded. It grew
+        // with the helper until it passed what CreateProcess accepts on a
+        // command line (32,767 characters), and from then on the helper
+        // could not be started any more -- silently, since it fails open:
+        // nothing was known about any process tree, and a process a
+        // compiler left behind was no longer waited for. The command line
+        // holds a bootstrap now, which reads the script from the standard
+        // input, ended by a token the script cannot contain by accident.
+        const { module, spawned, spawnArguments } = loadWithFakeHelpers();
+        const ready: Promise<boolean> = module.WindowsProcessTree.shared.whenReady();
+        await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+        spawned[0].say("ready\r\n");
+        strictEqual(await ready, true, "the helper was not recognized as ready");
+        // A bootstrap, whatever the script's size (well under half the
+        // limit even once base64-encoded as UTF-16).
+        const commandLine: string = spawnArguments[0].join(" ");
+        ok(commandLine.length < 16000, `the command line should hold a bootstrap only: ${commandLine.length} characters`);
+        // The whole script, ahead of every request.
+        strictEqual(spawned[0].script, helperScript.replace(/\r\n/g, "\n") + "\n");
+        // And a request is a request.
+        const helper: WindowsProcessTree = module.WindowsProcessTree.shared;
+        const query: Promise<TreeQuery> = helper.liveDescendants({ pid: 1, created: "" }, new Map<number, TrackedProcess>());
+        strictEqual(await awaitRequest(spawned[0], 1), "q 1:-:0:0");
+        spawned[0].say("123 456\r\nend\r\n");
+        deepStrictEqual((await query).live, [{ pid: 123, created: "456" }]);
+    });
+
+    it("is started with a script the helper's input reads as it was written: plain ASCII", () => {
+        // The input is decoded with the console's code page, not as the
+        // UTF-16 an encoded command is.
+        strictEqual(/^[\x00-\x7F]*$/.test(helperScript), true, "the helper script must be plain ASCII");
+    });
+
+    it("discards what was found below an unidentified root that ended while the request was on its way, unless the helper saw the very process", async () => {
+        // A root whose creation time is not known yet is told from a later
+        // process with the same id by nothing but its being running. When
+        // it ended while the request was queued or being answered, its id
+        // may be another process's by the time the helper looks, and what
+        // the helper found is that process's tree: recorded as the
+        // compiler's, a later timeout would have terminated it.
+        const { module, spawned } = loadWithFakeHelpers();
+        const helper: WindowsProcessTree = module.WindowsProcessTree.shared;
+        const ready: Promise<boolean> = helper.whenReady();
+        await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+        spawned[0].say("ready\r\n");
+        strictEqual(await ready, true);
+        // Ended while the request was pending, and the root the helper
+        // reports began after the request: not the process that was
+        // started.
+        const reused: ProcessRoot = { pid: 1, created: "", started: Date.now() };
+        const first: Promise<TreeQuery> = helper.liveDescendants(reused, new Map<number, TrackedProcess>());
+        strictEqual(await awaitRequest(spawned[0], 1), `q 1:-:0:${reused.started}`);
+        reused.deadBy = Date.now();
+        spawned[0].say("1 99999999999999999999\n2 99999999999999999998\nend\r\n");
+        deepStrictEqual(await first, { live: [], gone: [] });
+        // The same, with the root reported as begun BEFORE the request: the
+        // very process, seen while it ran -- what was found below it is its
+        // own.
+        const seen: ProcessRoot = { pid: 3, created: "", started: Date.now() };
+        const second: Promise<TreeQuery> = helper.liveDescendants(seen, new Map<number, TrackedProcess>());
+        await awaitRequest(spawned[0], 2);
+        seen.deadBy = Date.now();
+        spawned[0].say("3 1\n4 2\ngone 5\nend\r\n");
+        deepStrictEqual(await second, { live: [{ pid: 3, created: "1" }, { pid: 4, created: "2" }], gone: [5] });
+    });
+
+    it("terminates an unidentified root only as an ended one", async () => {
+        // By the time the helper acts on the request, a root whose creation
+        // time is not known may have ended and its id may be another
+        // process's: the request carries the moment of the request as the
+        // one the process is seen ended by, so that nothing begun after it
+        // counts as its own.
+        const { module, spawned } = loadWithFakeHelpers();
+        const helper: WindowsProcessTree = module.WindowsProcessTree.shared;
+        const ready: Promise<boolean> = helper.whenReady();
+        await waitUntil((): boolean => spawned.length === 1, "the helper was not started");
+        spawned[0].say("ready\r\n");
+        strictEqual(await ready, true);
+        const terminated: Promise<TrackedProcess[]> = helper.terminate({ pid: 9, created: "", started: Date.now() }, new Map<number, TrackedProcess>());
+        const request: string = await awaitRequest(spawned[0], 1);
+        ok(request.startsWith("k 9:-:") && !request.startsWith("k 9:-:0:"), `the request should carry the moment the root is taken for ended: ${request}`);
+        spawned[0].say("end\r\n");
+        deepStrictEqual(await terminated, []);
+    });
 
     it("recognizes the greeting although its line end is split between two chunks", async () => {
         // The helper's output is read in chunks of arbitrary size: the

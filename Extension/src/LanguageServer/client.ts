@@ -951,6 +951,34 @@ export class DefaultClient implements Client {
     /** The pending request for an ordinary generation that re-examines the outputs held by another process once their retry period has passed. */
     private moduleFileExternalLockRetryTimer?: NodeJS.Timeout;
     /**
+     * Module interface files an EXTERNAL generation replaced while the
+     * shared language server may have had them read. STATIC like the state
+     * around it: the server is shared, and the stop these ask for must
+     * outlive the client that found them. On Linux and macOS the
+     * IntelliSense engine keeps a module interface file it has read mapped
+     * for the lifetime of its process, and a mapping survives the
+     * replacement of the file: the server has to be stopped once for it to
+     * read the new file -- restarting a document's IntelliSense is not that.
+     * The stop is requested like one for an output in use, and a generation
+     * that finds NOTHING in use (it skipped every unit, the metadata being
+     * current) does not cancel it, as it used to: importers kept the old
+     * exports although the files said otherwise. Windows needs none of
+     * this: a file the engine has mapped cannot be replaced there at all.
+     */
+    private static moduleFileMappedOutputsReplaced: string[] = [];
+    /**
+     * The module interface files of the output directory as this client saw
+     * them after its last generation (see moduleFilesReplacedSinceLastLook).
+     */
+    private moduleFileOutputsSeen: Map<string, FileStamp | undefined> | undefined;
+    /**
+     * The module interface files that changed since this client's last
+     * generation without its own run touching them (see
+     * moduleFilesReplacedSinceLastLook): another window's generation
+     * replaced them. Of the run that just completed.
+     */
+    private moduleFileOutputsReplaced: string[] = [];
+    /**
      * The files that VS Code's watchers cannot report (under
      * "files.watcherExclude"), with their last stamp -- undefined for a file
      * that is missing: they are polled, since no watcher event arrives for
@@ -1633,6 +1661,11 @@ export class DefaultClient implements Client {
                     this.languageClient.isStarted = false;
                     this.languageClient.setLanguageClient(undefined);
                 }
+                // A new language server process: whatever the old one had
+                // read is gone with it, and no replaced module interface
+                // file asks for a stop any more (see
+                // moduleFileMappedOutputsReplaced).
+                DefaultClient.moduleFileMappedOutputsReplaced = [];
                 firstClientStarted = this.createLanguageClient();
                 util.setProgress(util.getProgressExecutableStarted());
                 isFirstClient = true;
@@ -3293,13 +3326,31 @@ export class DefaultClient implements Client {
                         setTimeout(() => this.scheduleModuleFileRegeneration(), generationLockTimeouts.acquireMs);
                     }
                     // A run that did not examine the outputs (see
-                    // ModuleFileGenerationResult.outputsInUse: it lost the
-                    // generation lock, or it failed) leaves what is
+                    // ModuleFileGenerationResult.outputsInUse) leaves what is
                     // remembered about the outputs in use as it is -- the
                     // external locks and the restart backoff: clearing them
                     // would request a stop again right away.
+                    if (this.moduleFileOutputsReplaced.length > 0 && process.platform !== "win32") {
+                        // Another window's generation replaced module
+                        // interface files this window's language server may
+                        // have read (see moduleFileMappedOutputsReplaced):
+                        // its mappings outlive the files, so it is stopped
+                        // once to read the new ones -- through the restart
+                        // that an output in use requests, and one that a
+                        // later generation finding nothing in use keeps.
+                        DefaultClient.moduleFileMappedOutputsReplaced = [...this.moduleFileOutputsReplaced];
+                        getOutputChannelLogger().appendLine(`module interface files were replaced by another generation while the language server may have read them: ${this.moduleFileOutputsReplaced.map((file: string): string => path.basename(file)).join(", ")}. The language server is stopped to read the new files if no further change arrives within ${Math.round(DefaultClient.moduleFileServerRestartQuietPeriodMs / 1000)} seconds.`);
+                    }
                     if (generationResult.outputsInUse !== undefined) {
                         this.handleModuleFileOutputsInUse(generationResult.outputsInUse);
+                    } else if (DefaultClient.moduleFileMappedOutputsReplaced.length > 0) {
+                        // The run did not examine the outputs (another
+                        // process owned the lock), but module interface
+                        // files were replaced meanwhile: the stop that reads
+                        // the new ones is requested all the same, without
+                        // touching what is remembered about outputs in use.
+                        this.moduleFileOutputsInUse = [...DefaultClient.moduleFileMappedOutputsReplaced];
+                        this.armModuleFileServerRestart(DefaultClient.moduleFileMappedOutputsReplaced);
                     }
                     // Detect an EXTERNALLY completed generation: another
                     // window may have generated the modules while this run
@@ -3469,6 +3520,12 @@ export class DefaultClient implements Client {
                 },
                 interfaceFiles, generationSettings.targetDir, (message: string) => out.appendLine(message));
             touchedOutputs = result.touchedOutputs ?? [];
+            // What changed in the output directory besides this run (see
+            // moduleFilesReplacedSinceLastLook). A run with the language
+            // server stopped has released every mapping already: nothing it
+            // finds replaced asks for a stop.
+            const replacedSinceLastLook: string[] = await this.moduleFilesReplacedSinceLastLook(generationSettings.targetDir, result.touchedOutputs);
+            this.moduleFileOutputsReplaced = languageServerStopped ? [] : replacedSinceLastLook;
             if (result.outputsInUse !== undefined && result.outputsInUse.length > 0) {
                 // The IntelliSense engine keeps a module interface file it
                 // has read memory-mapped for the lifetime of its process, so
@@ -3632,8 +3689,10 @@ export class DefaultClient implements Client {
      * language server reads the regenerated files).
      */
     private handleModuleFileOutputsInUse(outputsInUse: readonly string[]): void {
-        if (outputsInUse.length === 0) {
-            // No output is in use, so none is held by another process either.
+        const outputs: readonly string[] = outputsInUse.length > 0 ? outputsInUse : DefaultClient.moduleFileMappedOutputsReplaced;
+        if (outputs.length === 0) {
+            // No output is in use, and none was replaced from under the
+            // server: no output is held by another process either.
             DefaultClient.moduleFileOutputsLockedExternally.clear();
             DefaultClient.moduleFileFutileOutputStops = 0;
             this.disarmModuleFileServerRestart();
@@ -3641,8 +3700,48 @@ export class DefaultClient implements Client {
             this.updateModuleFilePollTimer();
             return;
         }
-        this.moduleFileOutputsInUse = [...outputsInUse];
-        this.armModuleFileServerRestart(outputsInUse);
+        // An output in use, or a module interface file replaced from
+        // outside while the server may have had it read (see
+        // moduleFileMappedOutputsReplaced): the stop requested for it
+        // stands, whatever a generation that finds nothing in use thinks.
+        this.moduleFileOutputsInUse = [...outputs];
+        this.armModuleFileServerRestart(outputs);
+    }
+
+    /**
+     * The module interface files of the output directory that were REPLACED
+     * since this client's last generation by anything but its own run: one
+     * that existed after that generation and has other contents now, which
+     * the run did not touch (see ModuleFileGenerationResult.touchedOutputs).
+     * Another window's generation does that. Every file's state is taken
+     * here, for the next look: the first generation of a client has nothing
+     * to compare with, and a run that did not track what it touched (it
+     * failed) neither.
+     */
+    private async moduleFilesReplacedSinceLastLook(targetDir: string, touchedOutputs: readonly string[] | undefined): Promise<string[]> {
+        const seen: Map<string, FileStamp | undefined> = new Map<string, FileStamp | undefined>();
+        for (const name of await fs.promises.readdir(targetDir).catch((): string[] => [])) {
+            if (name.toLowerCase().endsWith(".eifc")) {
+                const file: string = path.join(targetDir, name);
+                seen.set(file, statFileStamp(file));
+            }
+        }
+        const previous: Map<string, FileStamp | undefined> | undefined = this.moduleFileOutputsSeen;
+        this.moduleFileOutputsSeen = seen;
+        if (previous === undefined || touchedOutputs === undefined) {
+            return [];
+        }
+        const touched: Set<string> = new Set<string>(touchedOutputs.map(moduleOutputEventKey));
+        const replaced: string[] = [];
+        for (const [file, stamp] of seen) {
+            const before: FileStamp | undefined = previous.get(file);
+            if (before !== undefined && stamp !== undefined
+                && (before.mtimeMs !== stamp.mtimeMs || before.size !== stamp.size || before.linkTarget !== stamp.linkTarget)
+                && !touched.has(moduleOutputEventKey(file))) {
+                replaced.push(file);
+            }
+        }
+        return replaced;
     }
 
     /**
@@ -3722,6 +3821,10 @@ export class DefaultClient implements Client {
                 // The client was disposed while the restart was pending.
                 return;
             }
+            // The language server is stopped for this generation: whatever
+            // it had read is released with it, and no replaced module
+            // interface file asks for a stop any more.
+            DefaultClient.moduleFileMappedOutputsReplaced = [];
             const out: Logger = getOutputChannelLogger();
             out.appendLine("regenerating the module interface files that are in use: stopping the language server to release them");
             const polledStampsBeforeStoppedGeneration: Map<string, FileStamp | undefined> =
@@ -3998,18 +4101,28 @@ export class DefaultClient implements Client {
                 polledInputs.add(retainedUnit);
             }
         }
-        const stampsBeforeCompilation: Map<string, FileStamp | undefined> = recordedImplicitHeaderStamps === undefined
-            ? this.updateModuleFilePolledInputs(polledInputs)
-            : this.retainModuleFilePolledInputs(polledInputs, recordedImplicitHeaderStamps);
         if (dependencyScanFailed) {
             // Keep the per-file watchers created by earlier, successful
-            // scans (their paths may no longer be derivable).
+            // scans (their paths may no longer be derivable)...
             for (const [watchedPath, watcher] of this.moduleFileDependencyWatchers) {
                 if (!watcher.isDirectory) {
                     wanted.add(watchedPath);
                 }
             }
+            // ...and the poll of the files no watcher reports: the paths
+            // polled so far stay polled until a scan succeeds again. Their
+            // per-file watchers alone do not cover them -- a path under a
+            // "files.watcherExclude" pattern is reported by no watcher at
+            // all on some VS Code versions, which is why it is polled --
+            // and an edit of such a header must still schedule the
+            // generation that retries the scan.
+            for (const polled of this.moduleFilePolledInputs.keys()) {
+                polledInputs.add(polled);
+            }
         }
+        const stampsBeforeCompilation: Map<string, FileStamp | undefined> = recordedImplicitHeaderStamps === undefined
+            ? this.updateModuleFilePolledInputs(polledInputs)
+            : this.retainModuleFilePolledInputs(polledInputs, recordedImplicitHeaderStamps);
         if (hasUnknownDependencies || dependencyScanFailed) {
             // Some units have dependencies whose actual identity is
             // unknowable (a macro include, an #include_next, or a
@@ -4484,6 +4597,12 @@ export class DefaultClient implements Client {
         // before the restart -- otherwise an unchanged importer keeps
         // showing the old signature after its module changed.
         this.hoverProvider?.invalidateCachedContent();
+        // The Copilot summary of that hover is cached the same way, and for
+        // the same reason: when a generation resolves a missing import
+        // without recreating the clients, the importer document and the
+        // position are unchanged, and the next hover there would be shown
+        // the summary made before the import resolved.
+        this.copilotHoverProvider?.reset();
         // Explicitly restart IntelliSense for the open C++ documents served
         // by the language server: re-sending unchanged configurations does
         // not reliably re-parse an already-open document, so importers

@@ -351,22 +351,90 @@ const cppIdentifierPattern: string = `(?:[_\\p{ID_Start}]|${universalCharacterNa
  */
 const moduleNamePattern: string = `${cppIdentifierPattern}(?:\\s*[.:]\\s*${cppIdentifierPattern})*`;
 
+/** Whether a character may begin a C++ identifier (a letter or "_", also one outside ASCII). */
+const identifierStartPattern: RegExp = /^[_\p{ID_Start}]$/u;
+
+/** Whether a character may continue a C++ identifier (letters, digits, "_"). */
+const identifierContinuePattern: RegExp = /^[_\p{ID_Continue}]$/u;
+
 /**
- * Normalize a module name: whitespace between the name's tokens (around
- * the "." and ":" separators) is removed, and the universal-character-name
- * spellings are decoded into the characters they denote -- both spellings
- * of one identifier are one module name, for its declaration, for its
- * imports, and for the module interface file it is looked up under.
+ * The module name a declaration or an import spells, as the pattern
+ * matched it: whitespace between the name's tokens (around the "." and ":"
+ * separators) is removed, and the universal-character-name spellings are
+ * decoded into the characters they denote -- both spellings of one
+ * identifier are one module name, for its declaration, for its imports,
+ * and for the module interface file it is looked up under.
+ *
+ * undefined when the spelling is not a valid name (see
+ * isValidModuleNameSpelling): no file is ever named after it.
  */
-function normalizeModuleName(name: string): string {
-    return decodeUniversalCharacterNames(name.replace(/\s*([.:])\s*/g, "$1"));
+function normalizedModuleName(matched: string): string | undefined {
+    return isValidModuleNameSpelling(matched) ? decodeUniversalCharacterNames(matched.replace(/\s*([.:])\s*/g, "$1")) : undefined;
 }
 
-/** Decode the universal-character-name spellings in the given text: each denotes the character itself. */
+/**
+ * Whether a module name, as the pattern matched it, is one the front end
+ * would accept: every identifier in it is spelled of characters an
+ * identifier may hold there. The pattern takes any universal-character-name
+ * for such a character, and one may denote anything: "\u002e" is a period,
+ * with which "..\u002fvictim" spells a path rather than a name, and
+ * "\U00110000" denotes no character at all. The compiler rejects such a
+ * declaration -- but only after the generator named files after it (the
+ * output it stages, the module interface file it predicts outside the
+ * output directory). An invalid spelling is no module declaration as far
+ * as the generator is concerned: nothing is predicted, staged, moved, or
+ * watched for it, and it does not stop the other units.
+ */
+function isValidModuleNameSpelling(matched: string): boolean {
+    // The name's identifiers, between the "." and ":" separators.
+    return matched.split(/\s*[.:]\s*/).every((identifier: string): boolean => isValidIdentifierSpelling(identifier));
+}
+
+/** Whether an identifier, as the pattern matched it, is spelled of characters valid at their positions. */
+function isValidIdentifierSpelling(identifier: string): boolean {
+    if (identifier === "") {
+        return false;
+    }
+    let first: boolean = true;
+    // Each character on its own, and each universal-character-name as the one character it denotes.
+    for (const token of identifier.matchAll(/\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})|[\s\S]/gu)) {
+        const character: string | undefined = token[0].startsWith("\\") ? decodedUniversalCharacterName(token[0]) : token[0];
+        if (character === undefined || !(character === "_" || (first ? identifierStartPattern : identifierContinuePattern).test(character))) {
+            return false;
+        }
+        first = false;
+    }
+    return true;
+}
+
+/**
+ * The character a universal-character-name denotes, or undefined when it
+ * denotes none: a value beyond the Unicode range, or a surrogate.
+ */
+function decodedUniversalCharacterName(spelling: string): string | undefined {
+    const codePoint: number = parseInt(spelling.substring(spelling.charAt(1) === "u" ? 2 : 3), 16);
+    return codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF) ? undefined : String.fromCodePoint(codePoint);
+}
+
+/**
+ * Decode the universal-character-name spellings in the given text: each
+ * denotes the character itself. One that denotes none is left as spelled
+ * (the text is only ever a name that was validated).
+ */
 function decodeUniversalCharacterNames(text: string): string {
-    return text.replace(/\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
-        (matched: string, hexadecimal4: string, hexadecimal8: string): string =>
-            String.fromCodePoint(parseInt(hexadecimal8 !== undefined ? hexadecimal8 : hexadecimal4, 16)));
+    return text.replace(/\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})/g,
+        (matched: string): string => decodedUniversalCharacterName(matched) ?? matched);
+}
+
+/**
+ * The file-name spelling of a module name (see moduleFileSpelling), when
+ * that is a PLAIN file name -- not empty, ".", or "..", and holding no path
+ * separator --; else undefined. A module name of valid identifiers always
+ * yields one; this is the guard before anything is named after it.
+ */
+function moduleFileNameOf(fullName: string): string | undefined {
+    const spelling: string = moduleFileSpelling(fullName);
+    return spelling !== "" && spelling !== "." && spelling !== ".." && !/[/\\\0]/.test(spelling) ? spelling : undefined;
 }
 
 /**
@@ -403,8 +471,15 @@ function stripPreprocessorLogicalLines(source: string): string {
 export function parseModuleName(source: string): string | undefined {
     const code: string = stripPreprocessorLogicalLines(
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
-    const match: RegExpMatchArray | null = code.match(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "u"));
-    return match ? normalizeModuleName(match[1]) : undefined;
+    for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "gu"))) {
+        const name: string | undefined = normalizedModuleName(match[1]);
+        if (name !== undefined) {
+            return name;
+        }
+        // Not a valid name: no module declaration (see
+        // isValidModuleNameSpelling). A later one counts.
+    }
+    return undefined;
 }
 
 /**
@@ -424,8 +499,10 @@ export function parseModuleFileCandidates(source: string): string[] {
         stripInactivePreprocessorRegions(stripStringLiterals(stripComments(spliceLines(source)))));
     const candidates: string[] = [];
     for (const match of code.matchAll(new RegExp(`export\\s+module\\s+(${moduleNamePattern})\\s*;`, "gu"))) {
-        const fileName: string = moduleFileSpelling(normalizeModuleName(match[1]));
-        if (!candidates.includes(fileName)) {
+        // An invalid spelling names no file (see isValidModuleNameSpelling).
+        const name: string | undefined = normalizedModuleName(match[1]);
+        const fileName: string | undefined = name === undefined ? undefined : moduleFileNameOf(name);
+        if (fileName !== undefined && !candidates.includes(fileName)) {
             candidates.push(fileName);
         }
     }
@@ -452,10 +529,7 @@ function moduleFileSpelling(fullName: string): string {
  */
 export function parseModuleFileName(source: string): string | undefined {
     const fullName: string | undefined = parseModuleName(source);
-    if (!fullName) {
-        return undefined;
-    }
-    return moduleFileSpelling(fullName);
+    return fullName === undefined ? undefined : moduleFileNameOf(fullName);
 }
 
 /**
@@ -644,7 +718,12 @@ export async function collectTrackedDependencies(interfaceFilePaths: string[], t
     // unrelated edit.
     for (const interfaceFilePath of interfaceFilePaths) {
         const record: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
-        for (const implicitHeader of [...record?.implicitHeaders ?? [], ...record?.missingImplicitHeaders ?? []]) {
+        // A unit whose last compilation FAILED keeps the record of its last
+        // successful one; the implicit headers that attempt found are in the
+        // failed record (see FailedUnitRecord.implicitHeaders), and are
+        // inputs to watch all the same.
+        const failedRecord: FailedUnitRecord | undefined = metadata?.failedUnitRecords?.[interfaceFilePath];
+        for (const implicitHeader of [...record?.implicitHeaders ?? [], ...record?.missingImplicitHeaders ?? [], ...failedRecord?.implicitHeaders ?? [], ...failedRecord?.missingImplicitHeaders ?? []]) {
             dependencies.add(implicitHeader);
         }
     }
@@ -761,21 +840,54 @@ function moduleFileNameKey(fileName: string, caseInsensitive: boolean): string {
  * Whether the file system that holds the given directory treats file names
  * case-insensitively (Windows file systems and macOS's default HFS+/APFS
  * volumes do; Linux file systems and case-sensitive APFS volumes do not).
- * Determined by stat'ing the directory through a case-variant spelling of
- * its own path: on a case-insensitive file system both spellings resolve to
- * the same file (the same device and inode), while on a case-sensitive one
- * the variant either does not exist or denotes a different file. When the
- * directory itself cannot be stat'ed, the platform's default is assumed.
+ *
+ * Determined through an ENTRY of the directory, with the directory's own
+ * path kept as it is: the entry is stat'ed again through a case-variant
+ * spelling of its name, and on a case-insensitive file system both
+ * spellings resolve to the same file (the same device and inode), while on
+ * a case-sensitive one the variant either does not exist or denotes a
+ * different file. Only the names INSIDE the directory are compared this
+ * way, which is what matters for the module interface files: the case
+ * sensitivity of the volume holding them. (The directory's whole path was
+ * case-varied before, which tests every ancestor instead: a
+ * case-insensitive volume mounted at "/mnt/modules" was reported as
+ * case-sensitive because "/MNT" does not exist on the case-sensitive root
+ * around it, and "Math.eifc" and "math.eifc" overwrote each other.)
+ *
+ * A directory that does not exist yet lies on the volume of its nearest
+ * existing ancestor, which is asked instead. A directory (or ancestry)
+ * with no entry whose name holds a letter to vary has nothing to compare:
+ * the platform's default is assumed, as when nothing can be read.
  */
 export async function isCaseInsensitiveDirectory(directory: string): Promise<boolean> {
-    const resolved: string = path.resolve(directory);
-    const variant: string = resolved.toUpperCase() !== resolved ? resolved.toUpperCase() : resolved.toLowerCase();
-    const dirStat: fs.Stats | undefined = await fs.promises.stat(resolved).catch(() => undefined);
-    if (dirStat === undefined) {
-        return process.platform === "win32" || process.platform === "darwin";
+    const platformDefault: boolean = process.platform === "win32" || process.platform === "darwin";
+    let existing: string = path.resolve(directory);
+    for (;;) {
+        if (await fs.promises.stat(existing).then((stat: fs.Stats): boolean => stat.isDirectory()).catch((): boolean => false)) {
+            break;
+        }
+        const parent: string = path.dirname(existing);
+        if (parent === existing) {
+            return platformDefault;
+        }
+        existing = parent;
     }
-    const variantStat: fs.Stats | undefined = await fs.promises.stat(variant).catch(() => undefined);
-    return variantStat !== undefined && dirStat.dev === variantStat.dev && dirStat.ino === variantStat.ino;
+    const entries: string[] = await fs.promises.readdir(existing).catch((): string[] => []);
+    for (const entry of entries) {
+        const variant: string = entry === entry.toUpperCase() ? entry.toLowerCase() : entry.toUpperCase();
+        if (variant === entry) {
+            // No letter to vary.
+            continue;
+        }
+        const entryStat: fs.Stats | undefined = await fs.promises.stat(path.join(existing, entry)).catch(() => undefined);
+        const variantStat: fs.Stats | undefined = entryStat === undefined ? undefined : await fs.promises.stat(path.join(existing, variant)).catch(() => undefined);
+        if (entryStat === undefined) {
+            // Gone by now: another entry.
+            continue;
+        }
+        return variantStat !== undefined && entryStat.dev === variantStat.dev && entryStat.ino === variantStat.ino;
+    }
+    return platformDefault;
 }
 
 /**
@@ -1127,8 +1239,9 @@ function decodeFileNameEscapes(spelled: string): string {
 }
 
 /**
- * Longer than any line marker: no file system supports a path of that
- * length. A partial line exceeding it is not waited for (see
+ * Longer than any line one of the searched patterns begins (a line marker,
+ * a module declaration): no path is that long, and no declaration either. A
+ * partial line exceeding it is not waited for (see
  * invokeResolvedCompiler).
  */
 const maxLineMarkerLength: number = 65536;
@@ -1145,6 +1258,11 @@ function isRegularFile(filePath: string): boolean {
 /** The given list when it has entries, undefined otherwise: an empty one is left out of the metadata. */
 function nonEmpty(list: readonly string[] | undefined): string[] | undefined {
     return list !== undefined && list.length > 0 ? [...list] : undefined;
+}
+
+/** The strings of a metadata field that is to be a list; undefined when it is no list. */
+function stringList(value: unknown): string[] | undefined {
+    return Array.isArray(value) ? (value as unknown[]).filter((item: unknown): boolean => typeof item === "string") as string[] : undefined;
 }
 
 /**
@@ -1829,12 +1947,20 @@ async function collectLocalDependencies(sourcePath: string, targetDir: string, i
         // and ":") is allowed and normalized.
         const literalFree: string = stripPreprocessorLogicalLines(stripStringLiterals(commentFree));
         for (const match of literalFree.matchAll(new RegExp(`(?:^|[;{}])\\s*(?:export\\s+)?import\\s+(:?\\s*${moduleNamePattern})\\s*(?=;)`, "gmu"))) {
-            const rawName: string = normalizeModuleName(match[1]);
+            // A partition import names no module before its ":".
+            const partitionImport: boolean = match[1].startsWith(':');
+            const rawName: string | undefined = normalizedModuleName(partitionImport ? match[1].substring(1).replace(/^\s+/, "") : match[1]);
+            if (rawName === undefined) {
+                // Not a valid name (see isValidModuleNameSpelling): no
+                // import, and nothing outside the searched directories is
+                // named by it.
+                continue;
+            }
             const resolvedModuleNames: string[] = [];
-            if (rawName.startsWith(':')) {
+            if (partitionImport) {
                 // A partition import: relative to the owning module's primary
                 // name(s) (see owningModulePrimaries).
-                const partition: string = rawName.substring(1);
+                const partition: string = rawName;
                 for (const primary of owningModulePrimaries) {
                     resolvedModuleNames.push(`${primary}-${partition}`);
                 }
@@ -2293,6 +2419,21 @@ export interface ModuleFileGenerationResult {
 const metadataFileName: string = ".cpptools-module-generation.json";
 
 /**
+ * Whether a compiler writes the module interface file where it is asked to
+ * ("--create_module_interface"), as an earlier run learned it. Keyed by the
+ * compiler's revision (its real path, size, modification time, and content
+ * hash): the same executable behaves the same, and another one is not
+ * mistaken for it. A later run knows it from its first unit on, which
+ * matters for a unit with an existing output (see the comparison with an
+ * existing output in the generation): only a compiler KNOWN to honor the
+ * request has its staged rebuild compared with the existing file before
+ * anything is deferred -- one that might ignore the request and write in
+ * place could truncate a mapped file, so for it the deferral stays ahead of
+ * the compilation.
+ */
+const honorsOutputRequestByCompilerRevision: Map<string, boolean> = new Map<string, boolean>();
+
+/**
  * Prefix of temporary backup files created on POSIX when moving a
  * pre-existing module interface file aside before invoking the compiler (so
  * the compiler's binary write mode creates a new inode instead of truncating
@@ -2433,6 +2574,20 @@ interface FailedUnitRecord {
     dependencies: string[];
     fingerprint: string;
     unresolvedIncludes: string[];
+    /**
+     * The implicit headers the attempt's preprocess-only pass found (see
+     * ModuleUnitGenerationRecord.implicitHeaders and missingImplicitHeaders):
+     * the files the compiler read outside the workspace and every configured
+     * include directory. A failed unit is retried when one of them is
+     * edited -- that may be where the error is --, which needs its path
+     * watched, and the failed attempt is the only record that knows it.
+     * undefined when the attempt recorded none (nothing was asked, or the
+     * record is from before they were kept).
+     */
+    implicitHeaders?: string[] | null;
+    missingImplicitHeaders?: string[];
+    /** The fingerprint of those headers (see implicitHeadersFingerprint) at the attempt: one that changed since makes the attempt not "unchanged". */
+    implicitFingerprint?: string;
 }
 
 /** Metadata tracking the state of the last generation, per interface source. */
@@ -2561,7 +2716,10 @@ function sanitizeGenerationMetadata(parsed: unknown): ModuleGenerationMetadata |
                 fingerprint: rawRecord.fingerprint,
                 unresolvedIncludes: Array.isArray(rawRecord.unresolvedIncludes)
                     ? (rawRecord.unresolvedIncludes as unknown[]).filter((includeName: unknown): boolean => typeof includeName === "string") as string[]
-                    : []
+                    : [],
+                implicitHeaders: rawRecord.implicitHeaders === null ? null : stringList(rawRecord.implicitHeaders),
+                missingImplicitHeaders: stringList(rawRecord.missingImplicitHeaders),
+                implicitFingerprint: typeof rawRecord.implicitFingerprint === "string" ? rawRecord.implicitFingerprint : undefined
             };
         }
     }
@@ -3054,6 +3212,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // with the configuration that output was built in (see the metadata
     // written at the end of the run).
     const deferredUnits: Set<string> = new Set<string>();
+    // Units whose staged rebuild this run compared with their existing
+    // output (see below): once. A rebuild that differed deferred the unit,
+    // and compiling it again in a later pass would only find the same.
+    const comparedWithExistingOutput: Set<string> = new Set<string>();
+    // Units whose staged rebuild turned out IDENTICAL to their existing
+    // output: the output stayed as it was (nothing to publish, nothing to
+    // defer), and the unit is not reported as generated -- nothing changed
+    // for the language server.
+    const rebuiltUnchangedUnits: Set<string> = new Set<string>();
     const metadata: ModuleGenerationMetadata | undefined = await readGenerationMetadata(targetDir);
     // Units whose compilation failed in the last generation: they are
     // invalid until they compile successfully, because a failed
@@ -3194,6 +3361,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // The scanned inputs of each unit's latest compilation attempt, so a
     // failed unit's exact input state can be recorded in failedUnitRecords.
     const lastAttemptedInputs: Map<string, InputSnapshot> = new Map<string, InputSnapshot>();
+    // The implicit headers each unit's latest compilation attempt found (its
+    // preprocess-only pass's answer, null: none), and whether it was asked
+    // for them: what a FAILED attempt records (see
+    // FailedUnitRecord.implicitHeaders), so that its headers stay watched.
+    const lastAttemptedImplicitHeaders: Map<string, { answer: string[] | null; asks: boolean }> = new Map<string, { answer: string[] | null; asks: boolean }>();
     // Units that failed in the preceding stopped-server generation and whose
     // inputs and configuration are still identical on disk during a startup
     // run with assumeUnknownDependenciesUnchanged: skipped without deferring
@@ -3332,8 +3504,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
     // existing outputs need no longer be moved aside for protection before
     // a staged compilation (see moveCandidateOutputsAside) -- the output is
     // not touched before it is replaced by a single rename. Unknown
-    // (undefined) until a compilation answered it.
-    let compilerHonorsOutputRequest: boolean | undefined;
+    // (undefined) until a compilation answered it -- in this run, or in an
+    // earlier one with the very same compiler (see
+    // honorsOutputRequestByCompilerRevision).
+    let compilerHonorsOutputRequest: boolean | undefined = compilerRevision === undefined
+        ? undefined : honorsOutputRequestByCompilerRevision.get(compilerRevision);
     // Whether the preprocess-only pass (see the ambiguous declarations) was
     // answered as such by this run's compiler: until it was, the probe may
     // compile instead, and the existing outputs are protected like before
@@ -3401,7 +3576,13 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     const fingerprintMatches: boolean = inputFingerprint(interfaceFilePath, currentScan) === failedRecord.fingerprint;
                     const unresolvedMatches: boolean = unresolvedIncludeSetKey(currentScan.unresolvedIncludes)
                         === unresolvedIncludeSetKey(failedRecord.unresolvedIncludes);
-                    if (depsMatch && fingerprintMatches && unresolvedMatches) {
+                    // The implicit headers of the attempt (see
+                    // FailedUnitRecord.implicitHeaders): one that changed or
+                    // came back since may be where the error was fixed.
+                    const implicitHeadersUnchanged: boolean = failedRecord.implicitFingerprint === undefined
+                        || await implicitHeadersFingerprint(failedRecord.implicitHeaders ?? [], scanOptions.hashCache ?? new Map<string, string>()) === failedRecord.implicitFingerprint;
+                    const noneCameBack: boolean = (failedRecord.missingImplicitHeaders ?? []).every((header: string): boolean => !isRegularFile(header));
+                    if (depsMatch && fingerprintMatches && unresolvedMatches && implicitHeadersUnchanged && noneCameBack) {
                         unchangedFailedUnits.add(interfaceFilePath);
                         pending.delete(interfaceFilePath);
                         result.skipped.push(interfaceFilePath);
@@ -3497,6 +3678,24 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             const predictedModuleFileName: string | undefined = moduleFileNames.get(interfaceFilePath);
             const candidateNames: string[] = candidates.length > 0 ? candidates
                 : predictedModuleFileName !== undefined ? [predictedModuleFileName] : [];
+            // The unit's existing output that a STAGED rebuild can be
+            // compared with before it is replaced (see below): the front end
+            // proved in this run that it writes where it is asked to, the
+            // module's name is known (so the output is staged), and exactly
+            // one existing candidate output is the unit's. Such an output is
+            // not deferred up front: with a unit stale on the first check of
+            // every run (unknowable dependencies), every header edit of the
+            // workspace deferred it, and the language server was stopped for
+            // a rebuild that changed nothing. The rebuild is made, and only
+            // one that differs from the existing file defers the unit.
+            const existingOutputToCompare: string | undefined = options.deferExistingOutputs === true
+                && compilerHonorsOutputRequest === true
+                && !ambiguousModuleUnits.has(interfaceFilePath)
+                && !compilerIgnoresOutputRequest
+                && candidateNames.length === 1
+                ? path.join(targetDir, `${candidateNames[0]}.eifc`) : undefined;
+            const compareBeforeReplacing: boolean = existingOutputToCompare !== undefined
+                && (comparedWithExistingOutput.has(interfaceFilePath) || fs.existsSync(existingOutputToCompare));
             const inUseOutputsForUnit: string[] = [];
             if (candidateNames.length > 0 && (process.platform === "win32" || options.deferExistingOutputs === true)) {
                 for (const candidateName of candidateNames) {
@@ -3509,7 +3708,8 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                 }
             }
-            if (inUseOutputsForUnit.length > 0) {
+            // (A unit already compared in this run is deferred right here: its rebuild differed, and another would only find the same.)
+            if (inUseOutputsForUnit.length > 0 && !(compareBeforeReplacing && !comparedWithExistingOutput.has(interfaceFilePath))) {
                 for (const inUseOutput of inUseOutputsForUnit) {
                     if (!outputsInUse.includes(inUseOutput)) {
                         outputsInUse.push(inUseOutput);
@@ -3698,8 +3898,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     }
                 }
                 if (ambiguousModuleUnits.has(interfaceFilePath) && preprocessed.error === undefined && preprocessed.extracted !== undefined) {
-                    const preprocessedName: string = moduleFileSpelling(normalizeModuleName(preprocessed.extracted));
-                    if (candidates.includes(preprocessedName)) {
+                    const name: string | undefined = normalizedModuleName(preprocessed.extracted);
+                    const preprocessedName: string | undefined = name === undefined ? undefined : moduleFileNameOf(name);
+                    if (preprocessedName !== undefined && candidates.includes(preprocessedName)) {
                         publishAs = preprocessedName;
                         preprocessPassHonored = true;
                     }
@@ -3728,6 +3929,10 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 inputSnapshot.revisions.push({ path: implicitHeader, mtimeMs: stamp === undefined ? -1 : stamp.mtimeMs });
             }
             lastAttemptedInputs.set(interfaceFilePath, inputSnapshot);
+            lastAttemptedImplicitHeaders.set(interfaceFilePath, {
+                answer: unitImplicitHeaders,
+                asks: unitScan.unresolvedNamedIncludes.length > 0 || unitScan.hasUnknownDependencies
+            });
             inputsChanged.delete(interfaceFilePath);
             outputOverwritten.delete(interfaceFilePath);
             // The candidate outputs the unit imports itself: inputs of its
@@ -3774,6 +3979,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             // The staged output could not be published: the file it replaces
             // turned out to be in use (see outputsInUse).
             let outputInUseAfterCompile: boolean = false;
+            // The staged rebuild was identical to the existing output, which
+            // stayed as it was (see existingOutputToCompare).
+            let rebuiltUnchanged: boolean = false;
             // While a compiler runs, the generation lock ownership is
             // re-checked (and the heartbeat refreshed) periodically: a
             // takeover mid-invocation kills the compiler instead of letting
@@ -3799,8 +4007,37 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     const stagedFileWritten: boolean = spawned.error === undefined && fs.existsSync(stagedOutput);
                     if (stagedFileWritten) {
                         compilerHonorsOutputRequest = true;
+                        if (compilerRevision !== undefined) {
+                            honorsOutputRequestByCompilerRevision.set(compilerRevision, true);
+                        }
                     }
-                    if (stagedFileWritten) {
+                    if (stagedFileWritten && existingOutputToCompare !== undefined && !comparedWithExistingOutput.has(interfaceFilePath)) {
+                        // The existing output may be mapped by the running
+                        // language server. The rebuild is compared with it
+                        // before anything is replaced: an IDENTICAL one
+                        // leaves the file as it is -- the server's mapping
+                        // is current, and nothing is deferred --, and one
+                        // that differs defers the unit like an output in use
+                        // (the replacement is made with the server stopped).
+                        comparedWithExistingOutput.add(interfaceFilePath);
+                        const existing: OutputIdentity | undefined = await statOutputIdentity(existingOutputToCompare);
+                        const staged: OutputIdentity | undefined = await statOutputIdentity(stagedOutput);
+                        await fs.promises.unlink(stagedOutput).catch((): undefined => undefined);
+                        if (existing !== undefined && staged !== undefined && existing.size === staged.size && existing.digest === staged.digest) {
+                            rebuiltUnchanged = true;
+                            rebuiltUnchangedUnits.add(interfaceFilePath);
+                            log(`the rebuild of ${path.basename(interfaceFilePath)} is identical to its module interface file: nothing to replace`);
+                        } else {
+                            if (!outputsInUse.includes(existingOutputToCompare)) {
+                                outputsInUse.push(existingOutputToCompare);
+                            }
+                            deferredUnits.add(interfaceFilePath);
+                            pending.delete(interfaceFilePath);
+                            log(`deferring replacement of the module interface file of ${path.basename(interfaceFilePath)}: its rebuild differs from the existing file, which may be mapped by the running language server`);
+                            continue;
+                        }
+                    }
+                    if (stagedFileWritten && !rebuiltUnchanged) {
                         // The compilation succeeded and wrote the staged
                         // file: publish the completed file. A rename within
                         // the output directory's file system is atomic; on
@@ -3820,13 +4057,14 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                             changedCandidateFiles.push(expectedOutput);
                             touchedOutputs.push(expectedOutput);
                         }
-                    } else {
+                    } else if (!stagedFileWritten) {
                         // The compilation failed (a partial staged file is
                         // discarded -- nothing reached the output directory),
                         // or the compiler ignored the output request and
                         // wrote into the output directory itself: the
                         // candidate files are examined as after an in-place
-                        // compilation.
+                        // compilation. (A staged rebuild identical to the
+                        // existing output, which stayed, changed nothing.)
                         await fs.promises.unlink(stagedOutput).catch(() => undefined);
                         for (const [candidateFile, identityBefore] of candidateOutputsBefore) {
                             // A moved-aside candidate counts as written
@@ -3843,6 +4081,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                     await settleMovedAsideOutputs(movedAsideBackups, changedCandidateFiles, touchedOutputs);
                     if (!stagedFileWritten && spawned.error === undefined && changedCandidateFiles.length > 0) {
                         compilerIgnoresOutputRequest = true;
+                        if (compilerRevision !== undefined) {
+                            honorsOutputRequestByCompilerRevision.set(compilerRevision, false);
+                        }
                     }
                 } else {
                     for (const [candidateFile, backupFile] of await moveCandidateOutputsAside(candidateOutputsBefore, importedCandidates)) {
@@ -3939,7 +4180,9 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                 // which would satisfy a naive "mtime >= invocation start"
                 // check -- is not this invocation's output.
                 let producedByThisInvocation: boolean = expectedOutput !== ""
-                    && changedCandidateFiles.includes(expectedOutput);
+                    && (changedCandidateFiles.includes(expectedOutput)
+                        // Or its rebuild was identical to the existing output, which stayed: the unit is as compiled.
+                        || rebuiltUnchanged);
                 if (!producedByThisInvocation && ambiguousModuleUnits.has(interfaceFilePath)) {
                     // The unit's module declaration is conditionally
                     // ambiguous, it was compiled in place (its module could
@@ -4210,7 +4453,15 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             }
         }
     }
-    result.generated = Array.from(everCompiled);
+    result.generated = Array.from(everCompiled).filter((unit: string): boolean => !rebuiltUnchangedUnits.has(unit));
+    // A unit whose rebuild was identical to its existing output: nothing
+    // changed for the language server, so it is reported like an up-to-date
+    // unit (its record is current all the same).
+    for (const unchanged of rebuiltUnchangedUnits) {
+        if (!result.skipped.includes(unchanged)) {
+            result.skipped.push(unchanged);
+        }
+    }
     for (const interfaceFilePath of pending) {
         if (lastError.has(interfaceFilePath)) {
             // The latest compilation attempt failed (even if an earlier
@@ -4323,6 +4574,17 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
             } else if (failed && !inputsChanged.has(interfaceFilePath) && !outputOverwritten.has(interfaceFilePath)) {
                 const attempted: InputSnapshot | undefined = lastAttemptedInputs.get(interfaceFilePath);
                 if (attempted !== undefined) {
+                    // The implicit headers of the attempt (see
+                    // FailedUnitRecord.implicitHeaders): what its pass found,
+                    // and the earlier recorded ones that are missing now,
+                    // like a successful compilation records them.
+                    const previousRecord: ModuleUnitGenerationRecord | undefined = metadata?.units?.[interfaceFilePath];
+                    const attempt: { answer: string[] | null; asks: boolean } | undefined = lastAttemptedImplicitHeaders.get(interfaceFilePath);
+                    const asked: boolean = attempt !== undefined && attempt.asks;
+                    const attemptedHeaders: { implicitHeaders: string[] | null; missingImplicitHeaders: string[] } = recordedImplicitHeaders(
+                        attempt?.answer ?? null,
+                        asked ? previousRecord?.implicitHeaders : undefined,
+                        asked ? previousRecord?.missingImplicitHeaders : undefined);
                     failedUnitRecords[interfaceFilePath] = {
                         compilerPath: options.compilerPath,
                         compilerRevision,
@@ -4330,7 +4592,11 @@ async function runGeneration(options: ModuleCompilerOptions, interfaceFilePaths:
                         cppStandard: options.cppStandard,
                         dependencies: attempted.dependencies,
                         fingerprint: attempted.fingerprint,
-                        unresolvedIncludes: attempted.unresolvedIncludes
+                        unresolvedIncludes: attempted.unresolvedIncludes,
+                        implicitHeaders: attempt === undefined ? undefined : attemptedHeaders.implicitHeaders,
+                        missingImplicitHeaders: nonEmpty(attemptedHeaders.missingImplicitHeaders),
+                        implicitFingerprint: attempt === undefined ? undefined
+                            : await implicitHeadersFingerprint(attemptedHeaders.implicitHeaders ?? [], scanOptions.hashCache ?? new Map<string, string>()) ?? ""
                     };
                 }
             }
@@ -4631,7 +4897,9 @@ async function invokeCompiler(compilerPath: string, args: string[], cwd: string,
  * reported as `extracted` -- unless the output matches a second time, in
  * which case nothing is. With `collect`, every match's first group is
  * reported as `collected` as well (the line markers of a preprocessed unit,
- * say); with either, the output is not captured as a whole.
+ * say); with either, the output is not captured as a whole. The patterns
+ * are searched in the standard output only; the standard error is captured
+ * for the failure message.
  */
 function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: string,
     lockLost?: () => Promise<boolean>, extract?: RegExp, collect?: RegExp): Promise<CompilerInvocationResult> {
@@ -4658,10 +4926,17 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
         // and decoding each chunk on its own turns its halves into
         // replacement characters -- the file a line marker names would not
         // be recognized, and neither tracked nor fingerprinted.
+        // The two streams are kept APART. The standard output is where the
+        // preprocessed unit and its line markers are, and only it is
+        // searched; the standard error holds the diagnostics, and is kept
+        // for the failure message. Fed to the same search, a warning on the
+        // error stream between two halves of a line marker on the output
+        // stream got between them, and the marker -- with the header it
+        // names -- was lost.
         const stdoutDecoder: StringDecoder = new StringDecoder("utf8");
         const stderrDecoder: StringDecoder = new StringDecoder("utf8");
-        const appendOutput: (chunk: Buffer | string, decoder?: StringDecoder) => void = (chunk: Buffer | string, decoder?: StringDecoder): void => {
-            const chunkText: string = typeof chunk === "string" ? chunk : (decoder ?? stdoutDecoder).write(chunk);
+        const appendOutput = (chunk: Buffer | string): void => {
+            const chunkText: string = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
             if (collector !== undefined && collected.length < 10000) {
                 collector.lastIndex = 0;
                 // The retained tail included: a match the chunk boundary
@@ -4733,6 +5008,22 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
             }
             const unmatched: string = text.substring(searchFrom);
             extractionTail = unmatched.substring(unmatched.lastIndexOf("\n") + 1);
+            // Bounded like the collector's tail: a partial line longer than
+            // any declaration is not waited for (it would be carried along
+            // and searched again with every chunk), and one character stays
+            // that can neither start a match nor be the whitespace before
+            // one.
+            if (extractionTail.length > maxLineMarkerLength) {
+                extractionTail = "\0";
+            }
+        };
+        // The diagnostics: captured for the failure message, bounded, and
+        // searched for nothing.
+        const appendDiagnostics = (chunk: Buffer | string): void => {
+            output += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+            if (output.length > 16384) {
+                output = output.substring(0, 16384);
+            }
         };
 
         let child: ChildProcess;
@@ -5008,8 +5299,8 @@ function invokeResolvedCompiler(compilerPath: string, args: string[], cwd: strin
             void expire();
         }, compilerInvocationTimeouts.timeoutMs);
 
-        child.stdout?.on('data', (chunk: Buffer): void => appendOutput(chunk, stdoutDecoder));
-        child.stderr?.on('data', (chunk: Buffer): void => appendOutput(chunk, stderrDecoder));
+        child.stdout?.on('data', (chunk: Buffer): void => appendOutput(chunk));
+        child.stderr?.on('data', (chunk: Buffer): void => appendDiagnostics(chunk));
         child.on('error', (err: Error) => {
             stopObserving();
             if (terminating !== undefined) {

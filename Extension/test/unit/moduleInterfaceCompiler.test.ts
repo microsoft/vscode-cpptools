@@ -209,6 +209,25 @@ describe('module name parsing', () => {
         strictEqual(parseModuleName("export module g\\x00e9om\u00e9trie;\n"), undefined);
     });
 
+    it('takes no name spelled of universal-character-names that denote no identifier characters', () => {
+        // The pattern takes any universal-character-name for an identifier
+        // character, and one may denote anything. "\u002e" is a period: with it,
+        // the "name" spells a path out of the output directory, and a file
+        // was named after it -- staged and published -- before the compiler
+        // rejected the source.
+        strictEqual(parseModuleName('export module \\u002e\\u002e\\u002fvictim;\n'), undefined);
+        deepStrictEqual(parseModuleFileCandidates('export module \\u002e\\u002e\\u002fvictim;\n'), []);
+        // One that denotes nothing at all (beyond the Unicode range) is no
+        // name either, and throws nothing.
+        strictEqual(parseModuleName('export module g\\U00110000;\n'), undefined);
+        // Nor a character that may not begin an identifier.
+        strictEqual(parseModuleName('export module \\u0031d;\n'), undefined);
+        // An invalid declaration is no declaration: it does not hide a
+        // valid one.
+        strictEqual(parseModuleName('export module \\u002e\\u002e\\u002fvictim;\nexport module real;\n'), "real");
+        deepStrictEqual(parseModuleFileCandidates('#ifdef A\nexport module \\u002e\\u002e\\u002fvictim;\n#else\nexport module real;\n#endif\n'), ["real"]);
+    });
+
     it('collects all candidates of a conditionally ambiguous module declaration', () => {
         // The scanner cannot know which branch the compiler's preprocessing
         // configuration selects, so both candidates are reported (the
@@ -224,6 +243,47 @@ describe('module name parsing', () => {
         // Candidates use the file-name spelling: partitions map to the
         // "m-p" form, like parseModuleFileName.
         strictEqual(parseModuleFileCandidates("export module math:parts;\n")[0], "math-parts");
+    });
+});
+
+describe('the case sensitivity of a directory', () => {
+    // The platform's default when nothing can be compared: Windows file systems and macOS's default volumes are case-insensitive, Linux file systems are case-sensitive.
+    const platformDefault: boolean = process.platform === "win32" || process.platform === "darwin";
+
+    it('is told from an entry of the directory, with the directory\'s own path left as it is', async () => {
+        // The whole path used to be case-varied, which needs every ANCESTOR to resolve under the variant spelling too. An entry of the directory is compared with its case variant instead.
+        const dir: string = makeTempDir();
+        fs.writeFileSync(path.join(dir, "MixedCase.eifc"), "");
+        strictEqual(await isCaseInsensitiveDirectory(dir), platformDefault);
+        // A directory that does not exist yet lies on the volume of its nearest existing ancestor: the same answer.
+        strictEqual(await isCaseInsensitiveDirectory(path.join(dir, "not", "there", "yet")), platformDefault);
+    });
+
+    it('is the platform\'s default for a directory with no entry whose name holds a letter', async () => {
+        // Nothing to compare the case of.
+        const dir: string = makeTempDir();
+        fs.mkdirSync(path.join(dir, "empty"));
+        fs.writeFileSync(path.join(dir, "123"), "");
+        strictEqual(await isCaseInsensitiveDirectory(path.join(dir, "empty")), platformDefault);
+    });
+
+    // A Windows drive mounted on a case-sensitive root, as WSL mounts them: "/mnt/c" exists, "/MNT" does not. Nothing to test on without one.
+    const mountedDrive: string | undefined = process.platform === "linux"
+        ? ["/mnt/c", "/mnt/d"].find((candidate: string): boolean => fs.existsSync(candidate) && fs.statSync(candidate).isDirectory())
+        : undefined;
+
+    (mountedDrive !== undefined ? it : it.skip)('is that of a case-insensitive volume mounted under a case-sensitive directory', async (): Promise<void> => {
+        // WSL mounts Windows drives, which are case-insensitive, at
+        // /mnt/c -- on a case-sensitive root, where "/MNT" does not exist.
+        // The case variant of a directory's whole path resolved to nothing
+        // there, and the volume was reported case-sensitive: "Math.eifc"
+        // and "math.eifc" overwrote each other.
+        const mount: string = mountedDrive ?? "";
+        strictEqual(await isCaseInsensitiveDirectory(mount), true);
+        // A directory on the volume that does not exist yet.
+        strictEqual(await isCaseInsensitiveDirectory(path.join(mount, `cpptools-not-there-${process.pid}`, "sub")), true);
+        // The case-sensitive root around it is still reported as such.
+        strictEqual(await isCaseInsensitiveDirectory("/mnt"), false);
     });
 });
 
@@ -894,9 +954,10 @@ describe('module file generation configuration invalidation', () => {
      * `preprocessChunks`: the pass writes these pieces in separate writes, a
      * pause between them, so that each reaches the generator as a chunk of
      * its own (a number array is written as raw bytes: a multi-byte
-     * character can be cut in two).
+     * character can be cut in two; an object with `stderr` is written to
+     * the standard error, like a diagnostic the front end prints).
      */
-    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; requires?: string[]; preprocessExitCode?: number; preprocessChunks?: (string | number[])[] }): string {
+    function writeStagedCompiler(dir: string, behavior?: { partialMs?: number; fail?: boolean; preprocess?: string; logArgs?: string; inPlace?: boolean; markers?: string[]; requires?: string[]; preprocessExitCode?: number; preprocessChunks?: (string | number[] | { stderr: string })[] }): string {
         const scriptPath: string = path.join(dir, "stagedCompiler.js");
         fs.writeFileSync(scriptPath, [
             "const fs = require('fs');",
@@ -913,7 +974,7 @@ describe('module file generation configuration invalidation', () => {
             "if (args.includes('--preprocess') && behavior.preprocessChunks !== undefined) {",
             "  (async () => {",
             "    for (const chunk of behavior.preprocessChunks) {",
-            "      process.stdout.write(typeof chunk === 'string' ? chunk : Buffer.from(chunk));",
+            "      if (chunk && chunk.stderr !== undefined) { process.stderr.write(chunk.stderr); } else { process.stdout.write(typeof chunk === 'string' ? chunk : Buffer.from(chunk)); }",
             "      await new Promise(resolve => setTimeout(resolve, 100));",
             "    }",
             "  })();",
@@ -2076,6 +2137,163 @@ describe('module file generation configuration invalidation', () => {
         strictEqual(finalContent === firstContent, false, "the source changed: the record should");
         ok(JSON.parse(finalContent).units[source] !== undefined, "the metadata should be complete JSON");
         deepStrictEqual(fs.readdirSync(dir).filter((name: string): boolean => name.startsWith(".cpptools-module")), [".cpptools-module-generation.json"], "no temporary file should be left behind");
+    });
+
+    it('names no file after a module declaration spelled with universal-character-names that denote no identifier characters', async () => {
+        // "\u002e" is a period: the declaration spells "../victim". The
+        // compiler rejects the source -- but a file was named after it
+        // before that: staged as "victim.eifc" and published to the output
+        // directory's parent. An invalid name is no module declaration as
+        // far as the generator is concerned.
+        const outer: string = makeTempDir();
+        const dir: string = path.join(outer, "out");
+        fs.mkdirSync(dir);
+        const source: string = path.join(dir, "victim.cppm");
+        const good: string = path.join(dir, "good.cppm");
+        const fileOutside: string = path.join(outer, "victim.eifc");
+        fs.writeFileSync(source, 'export module \\u002e\\u002e\\u002fvictim;\n');
+        fs.writeFileSync(good, "export module good;\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, {}), extraArgs: [], cppStandard: undefined };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source, good], dir, () => {});
+        strictEqual(fs.existsSync(fileOutside), false, "a file was named after an invalid module name, outside the output directory");
+        // The other unit is generated all the same: an invalid declaration
+        // does not stop the generation.
+        ok(result.generated.includes(good), JSON.stringify(result));
+    });
+
+    it('resolves no import spelled with universal-character-names that denote no identifier characters', async () => {
+        const outer: string = makeTempDir();
+        const dir: string = path.join(outer, "out");
+        fs.mkdirSync(dir);
+        const source: string = path.join(dir, "importer.cppm");
+        const fileOutside: string = path.join(outer, "victim.eifc");
+        fs.writeFileSync(source, 'export module importer;\nimport \\u002e\\u002e\\u002fvictim;\n');
+        fs.writeFileSync(fileOutside, "");
+        const tracked: TrackedDependencies = await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] });
+        ok(!tracked.dependencies.includes(fileOutside), `an invalid import named a file outside the searched directories: ${JSON.stringify(tracked.dependencies)}`);
+    });
+
+    it('keeps a line marker whole across a diagnostic the compiler prints between its halves', async () => {
+        // The standard error carries the diagnostics, the standard output
+        // the preprocessed unit with its line markers. Fed to the same
+        // search, a warning on the error stream between two halves of a
+        // marker on the output stream got between them -- and the marker,
+        // with the header it names, was lost.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "api.h");
+        fs.writeFileSync(source, 'export module math;\n#include "api.h"\n');
+        fs.writeFileSync(sdkHeader, "#define API 1\n");
+        const marker: string = lineMarker(sdkHeader);
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { preprocessChunks: [
+                lineMarker(source), marker.substring(0, marker.length - 4), { stderr: "warning: something\n" }, marker.substring(marker.length - 4)] }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(recordedUnit(dir, source).implicitHeaders, [sdkHeader], "the header of a line marker with a diagnostic between its halves should be recorded");
+    });
+
+    it('finds a module declaration after a line longer than any declaration in the preprocessed output', async () => {
+        // The tail the extraction keeps for the next chunk is bounded: a
+        // partial line too long for a declaration is dropped, and what
+        // follows on a line of its own is found all the same.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "amb.cppm");
+        fs.writeFileSync(source, '#ifdef USE_ALT\nexport module alt;\n#else\nexport module real;\n#endif\n');
+        const options: ModuleCompilerOptions = {
+            compilerPath: writeStagedCompiler(dir, { preprocessChunks: ["x".repeat(70000), "\nexport module real;\n"] }),
+            extraArgs: [], cppStandard: undefined
+        };
+        const result: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        deepStrictEqual(result.failed, []);
+        deepStrictEqual(result.generated, [source]);
+        strictEqual(recordedUnit(dir, source).file, "real.eifc");
+    });
+
+    it('does not defer an existing output for a staged rebuild identical to it when deferExistingOutputs is set', async () => {
+        // A unit stale on the first check of every run (unknowable
+        // dependencies) was deferred before anything was compiled whenever
+        // its output existed -- on Linux and macOS, where an existing output
+        // may be mapped by the running language server. Every header edit of
+        // the workspace then restarted the language server, for a rebuild
+        // that changed nothing. A compiler known to write where it is asked
+        // to has its staged rebuild compared with the existing file first:
+        // an identical one leaves the file, and nothing is deferred.
+        const dir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const moduleFile: string = path.join(dir, "math.eifc");
+        fs.writeFileSync(source, "export module math;\n");
+        const compiler: string = writeStagedCompiler(dir, {});
+        // The first generation proves the compiler honors the output request.
+        strictEqual((await generateModuleFiles({ compilerPath: compiler, extraArgs: [], cppStandard: undefined }, [source], dir, () => {})).generated.length, 1);
+        const contentBefore: string = fs.readFileSync(moduleFile, "utf8");
+        const mtimeBefore: number = fs.statSync(moduleFile).mtimeMs;
+        // The configuration changes, the output does not depend on it: the
+        // rebuild is identical to the existing file.
+        const rebuiltIdentically: ModuleCompilerOptions = { compilerPath: compiler, extraArgs: ["-DNOTED=1"], cppStandard: undefined, deferExistingOutputs: true };
+        const same: ModuleFileGenerationResult = await generateModuleFiles(rebuiltIdentically, [source], dir, () => {});
+        deepStrictEqual(same.failed, []);
+        deepStrictEqual(same.outputsInUse, [], "an identical rebuild should not defer the output");
+        deepStrictEqual(same.generated, [], "an identical rebuild changes nothing");
+        ok(same.skipped.includes(source));
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), contentBefore, "the existing file should stay as it is");
+        strictEqual(fs.statSync(moduleFile).mtimeMs, mtimeBefore, "the existing file should stay as it is");
+        // The record is current for the new configuration: nothing is rebuilt again.
+        const current: ModuleFileGenerationResult = await generateModuleFiles(rebuiltIdentically, [source], dir, () => {});
+        deepStrictEqual(current.generated, []);
+        deepStrictEqual(current.outputsInUse, []);
+        // A rebuild that DIFFERS (the output records whether a file named
+        // relatively exists in the working directory) defers the unit like
+        // an output in use: the existing file is not touched.
+        await new Promise(r => setTimeout(r, 15));
+        fs.writeFileSync(path.join(dir, "relative_probe.inc"), "// probe\n");
+        const rebuiltDifferently: ModuleCompilerOptions = { ...rebuiltIdentically, extraArgs: ["-DNOTED=2"] };
+        const deferred: ModuleFileGenerationResult = await generateModuleFiles(rebuiltDifferently, [source], dir, () => {});
+        deepStrictEqual(deferred.failed, []);
+        deepStrictEqual(deferred.outputsInUse, [moduleFile], "a rebuild that differs from the existing file should defer its replacement");
+        ok(deferred.deferredUnits?.includes(source));
+        strictEqual(fs.readFileSync(moduleFile, "utf8"), contentBefore, "the deferred output must not be modified");
+        strictEqual(fs.statSync(moduleFile).mtimeMs, mtimeBefore, "the deferred output must not be modified");
+        // With the language server stopped, the differing rebuild is published.
+        const published: ModuleFileGenerationResult = await generateModuleFiles({ ...rebuiltDifferently, deferExistingOutputs: false }, [source], dir, () => {});
+        deepStrictEqual(published.generated, [source]);
+        ok(fs.readFileSync(moduleFile, "utf8").endsWith("relative:true"), fs.readFileSync(moduleFile, "utf8"));
+    });
+
+    it('keeps the implicit headers of a failed compilation attempt tracked, and retries the unit once one changed', async () => {
+        // The preprocess-only pass found the SDK header; the compilation
+        // that followed failed -- the error may be in that very header,
+        // outside the workspace and every configured include directory. The
+        // failed attempt is the only record that knows the header (the
+        // unit keeps the record of its last successful generation): its
+        // path must be watched, or fixing the header never triggers the
+        // regeneration.
+        const dir: string = makeTempDir();
+        const sdkDir: string = makeTempDir();
+        const source: string = path.join(dir, "math.cppm");
+        const sdkHeader: string = path.join(sdkDir, "sdk.h");
+        fs.writeFileSync(source, 'export module math;\n#include "sdk.h"\n');
+        fs.writeFileSync(sdkHeader, "#define SDK 1\n");
+        const options: ModuleCompilerOptions = { compilerPath: writeStagedCompiler(dir, { markers: [sdkHeader, source], fail: true }), extraArgs: [], cppStandard: undefined };
+        const failed: ModuleFileGenerationResult = await generateModuleFiles(options, [source], dir, () => {});
+        strictEqual(failed.failed.length, 1);
+        ok((await collectTrackedDependencies([source], dir, { includeDirs: [], preincludeFiles: [], moduleDirs: [] })).dependencies.includes(sdkHeader),
+            "the header a failed attempt found should be tracked");
+        const metadata: { failedUnitRecords: Record<string, { implicitHeaders?: string[] | null }> } = JSON.parse(fs.readFileSync(path.join(dir, ".cpptools-module-generation.json"), "utf8"));
+        deepStrictEqual(metadata.failedUnitRecords[source]?.implicitHeaders, [sdkHeader]);
+        // A post-stop startup run takes the failed attempt for unchanged while nothing changed...
+        const postStop: ModuleCompilerOptions = { ...options, assumeUnknownDependenciesUnchanged: true };
+        const unchanged: ModuleFileGenerationResult = await generateModuleFiles(postStop, [source], dir, () => {});
+        deepStrictEqual(unchanged.failed, []);
+        ok(unchanged.skipped.includes(source));
+        // ...but not once that header was edited: the unit is compiled again.
+        await new Promise(r => setTimeout(r, 15));
+        fs.writeFileSync(sdkHeader, "#define SDK 2\n");
+        const retried: ModuleFileGenerationResult = await generateModuleFiles(postStop, [source], dir, () => {});
+        strictEqual(retried.failed.length, 1, "the failed unit should be compiled again after a header of its attempt changed");
     });
 
     it('recompiles a unit with a macro include on every run', async () => {

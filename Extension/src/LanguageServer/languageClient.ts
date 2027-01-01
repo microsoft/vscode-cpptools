@@ -119,15 +119,22 @@ export class LanguageClient {
                     serverProcess.once('close', finish);
                 })
                 : undefined;
-        await this.stop();
-        if (exited !== undefined) {
-            await new Promise<void>((resolve: () => void) => {
-                const timer: NodeJS.Timeout = setTimeout(resolve, timeoutMs);
-                void exited.then(() => {
-                    clearTimeout(timer);
-                    resolve();
+        // The exit is waited for even when the shutdown fails: the server
+        // process may still be running then, and may still hold what must
+        // be released before the caller proceeds (module interface files it
+        // keeps memory-mapped). The shutdown's error is the one reported.
+        try {
+            await this.stop();
+        } finally {
+            if (exited !== undefined) {
+                await new Promise<void>((resolve: () => void) => {
+                    const timer: NodeJS.Timeout = setTimeout(resolve, timeoutMs);
+                    void exited.then(() => {
+                        clearTimeout(timer);
+                        resolve();
+                    });
                 });
-            });
+            }
         }
     }
 }

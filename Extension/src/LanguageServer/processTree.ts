@@ -132,8 +132,13 @@ export const processTreeTimeouts: { startMs: number; requestMs: number; firstSta
  * first time is reported as "gone <pid>"; the running ones as
  * "<pid> <created>" (the compiler's own process included).
  * The helper exits when its input ends, so it never outlives this process.
+ *
+ * The script reaches the helper through its standard input (see
+ * WindowsProcessTree.ensureStarted), so its size is not bound by the
+ * command line; it must be plain ASCII, though: that is the encoding the
+ * input is read with.
  */
-const helperScript: string = `
+export const helperScript: string = `
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -250,6 +255,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $result = New-Object 'System.Collections.Generic.List[string]'
     try {
         if ($parts[0] -eq 'q' -or $parts[0] -eq 'k') {
+            # Taken BEFORE the snapshot. A process created after this moment is not in the parent
+            # relationships the snapshot records -- if it is listed all the same (it began while the
+            # snapshot was taken), what the snapshot says about its parent is not its own.
+            $snapshotAt = [DateTime]::UtcNow.Ticks
             $children = [CpptoolsProcessTree]::Children()
             $now = [DateTime]::UtcNow.Ticks
             $forever = [long]::MaxValue
@@ -310,6 +319,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                         # whose holder's beginning is unknown may be an earlier holder's. Then what it started is still looked for, until now.
                         if (-not $knownCreated.ContainsKey([int]$kid)) { continue }
                         $frontier.Add(@([uint32]$kid, $now, $knownCreated[[int]$kid]))
+                        continue
+                    }
+                    if ([long]$kidCreated -gt $snapshotAt) {
+                        # Began after the snapshot was started: the id was the snapshot's child's, and is this process's now.
+                        # Not the child the snapshot recorded, and nothing below it is followed. (A child that began while the
+                        # snapshot was taken is caught by the next look.)
                         continue
                     }
                     if ([long]$kidCreated -lt $since -or [long]$kidCreated -gt $limit) {
@@ -413,17 +428,52 @@ export class WindowsProcessTree {
      * or from the recorded ones (see the protocol above: what is found below
      * an ended process is validated by creation times). Nothing is known
      * when the helper is unavailable.
+     *
+     * A root whose creation time is not known yet ("") is told from a later
+     * process with the same id by nothing but its being running. When its
+     * process ends while the request is on its way -- queued behind another,
+     * or being answered --, its id may be another process's by the time the
+     * helper looks, and what the helper found may be that process's tree:
+     * recorded as the compiler's, a later timeout would terminate it. The
+     * answer is taken only if the helper saw the very process that was
+     * started: the root, running, with a creation time BEFORE the request
+     * was made -- nothing that got the id afterwards can have one. Any
+     * other answer to a root that ended meanwhile is discarded (nothing is
+     * known then, as when the helper is unavailable); the next look asks
+     * with what is known by then, that the process ended and when.
      */
     public async liveDescendants(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): Promise<TreeQuery> {
-        return this.parse(await this.request(`q ${requestArguments(root, known)}`));
+        const unidentified: boolean = root.created === "";
+        const seenEndedBefore: number | undefined = root.deadBy;
+        const requestedAt: number = Date.now();
+        const query: TreeQuery = this.parse(await this.request(`q ${requestArguments(root, known)}`));
+        if (unidentified && seenEndedBefore === undefined && root.deadBy !== undefined) {
+            const reportedRoot: TrackedProcess | undefined = query.live.find((tracked: TrackedProcess): boolean => tracked.pid === root.pid);
+            // The moment of the request is known to the millisecond, the creation time to 100 ns: a
+            // process created in the millisecond of the request counts as created before it.
+            const sawTheProcessStarted: boolean = reportedRoot !== undefined && Number(reportedRoot.created) <= ticksOf(requestedAt + 1);
+            if (!sawTheProcessStarted) {
+                return { live: [], gone: query.gone };
+            }
+        }
+        return query;
     }
 
     /**
      * Terminates the running descendants of the root and of the recorded
      * processes (see liveDescendants) and returns them. Nothing is known
      * when the helper is unavailable.
+     *
+     * A root whose creation time is not known yet is only terminated as an
+     * ENDED one, from the moment of the request at the latest: by the time
+     * the helper acts on the request the process may have ended and its id
+     * may be another process's, and what began after that moment is not the
+     * compiler's. (The caller terminates only a compiler it ended itself.)
      */
     public async terminate(root: ProcessRoot, known: ReadonlyMap<number, TrackedProcess>): Promise<TrackedProcess[]> {
+        if (root.created === "" && root.deadBy === undefined) {
+            root.deadBy ??= Date.now();
+        }
         return this.parse(await this.request(`k ${requestArguments(root, known)}`)).live;
     }
 
@@ -450,11 +500,24 @@ export class WindowsProcessTree {
             // Whatever a helper that was given up on left in the buffer
             // (half a response) must not be prefixed to this one's greeting.
             this.buffered = "";
-            const script: string = Buffer.from(helperScript, "utf16le").toString("base64");
+            // The script does not travel on the command line. As a base64
+            // "-EncodedCommand" it grew with the helper until it passed what
+            // CreateProcess accepts on a command line (32,767 characters),
+            // and the helper could not be started any more -- silently, since
+            // the helper fails open: nothing was known about any process tree
+            // from then on. The command line holds a bootstrap only. It reads
+            // the script from the helper's standard input, where the requests
+            // go too: a first line announcing a token, the script, and the
+            // token again to end it (a line of the script cannot end it by
+            // accident, and a partial script is never run).
+            const token: string = `cpptools-process-tree-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+            const bootstrap: string = "$line = [Console]::In.ReadLine(); if ($null -eq $line -or -not $line.StartsWith('script ')) { exit 1 }; "
+                + "$token = $line.Substring(7); $script = ''; while ($null -ne ($line = [Console]::In.ReadLine()) -and $line -ne $token) { $script += $line + [char]10 }; "
+                + "if ($line -eq $token) { Invoke-Expression $script }";
             let child: ChildProcess;
             try {
-                child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script],
-                    { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+                child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+                    Buffer.from(bootstrap, "utf16le").toString("base64")], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
             } catch (error) {
                 reject(error instanceof Error ? error : new Error(String(error)));
                 return;
@@ -548,6 +611,10 @@ export class WindowsProcessTree {
                     this.rejectPending(new Error("the process tree helper exited"));
                 }
             });
+            // The script, ahead of every request (see the bootstrap above).
+            // Its write is reported on the stream, whose error handler
+            // rejects the start in flight (registered above).
+            child.stdin?.write(`script ${token}\n${helperScript}\n${token}\n`);
         });
         return this.ready;
     }
@@ -667,6 +734,16 @@ function requestArguments(root: ProcessRoot, known: ReadonlyMap<number, TrackedP
         arguments_.push(`${pid}:${tracked.created}:${tracked.deadBy ?? 0}`);
     }
     return arguments_.join(" ");
+}
+
+/**
+ * A moment in milliseconds since the epoch, in the ticks the helper reports
+ * creation times in: 100 nanoseconds since the year 1. (The number is
+ * beyond what a double holds exactly; the loss is a fraction of a
+ * millisecond, and moments are compared from milliseconds away.)
+ */
+function ticksOf(millisecondsSinceEpoch: number): number {
+    return millisecondsSinceEpoch * 10000 + 621355968000000000;
 }
 
 /** Takes a stream out of this process's liveness accounting (see ensureStarted). */
