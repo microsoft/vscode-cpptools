@@ -80,3 +80,22 @@ it('offers only matching launches in the active file pickers with both Windows d
         ['cppdbg:Build', 'cppdbg:Workspace', 'cppdbg:User', 'cppvsdbg:Build']
     ]);
 });
+
+it('keeps both Windows launch templates in the active file pickers when only attachments are saved', async () => {
+    const menus: string[][] = [];
+    const { createProvider, editor, DebuggerType } = setup(() => ({
+        workspaceFolderValue: [
+            { name: 'Attach with GDB', type: DebuggerType.cppdbg, request: 'attach' },
+            { name: 'Attach with Windows debugger', type: DebuggerType.cppvsdbg, request: 'attach' }
+        ]
+    }), items => {
+        menus.push(items.map(({ configuration }) => `${configuration.type}:${configuration.request}:${configuration.name}`));
+        return undefined;
+    });
+    const provider = createProvider(DebuggerType.cppdbg);
+    await provider.addDebugConfiguration(editor);
+    await provider.buildAndDebug(editor);
+
+    const templates = ['cppdbg:launch:(gdb) Launch', 'cppvsdbg:launch:(Windows) Launch'];
+    deepStrictEqual(menus, [templates, templates]);
+});
