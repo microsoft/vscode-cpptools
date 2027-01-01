@@ -199,6 +199,10 @@ export class SettingsTracker {
                         || key === "codeAnalysis.clangTidy.headerFilter" || key === "codeAnalysis.clangTidy.args"
                         || key === "codeAnalysis.clangTidy.config" || key === "codeAnalysis.clangTidy.fallbackConfig"
                         || key === "codeAnalysis.clangTidy.includeCleanerMappings"
+                        // The module interface compiler settings: local paths,
+                        // and compiler arguments that may carry sensitive defines.
+                        || key === "intelliSenseModuleSearchPath" || key === "intelliSenseModuleCompilerPath"
+                        || key === "intelliSenseModuleCompilerArgs"
 
                         // Note: An existing bug prevents these settings of type "object" from getting processed here,
                         // so these checks are here just in case that bug gets fixed later on.

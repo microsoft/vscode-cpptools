@@ -1,3 +1,4 @@
 # Generated at runtime by the scenario tests.
 .vscode/
 build/
+generatedModules/
