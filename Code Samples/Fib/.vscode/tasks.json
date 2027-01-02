@@ -28,7 +28,7 @@
                 "args": [
                     "-g",
                     "*.cpp",
-                    "-lpthread",
+                    "-pthread",
                     "--std=c++11",
                     "-o",
                     "fib.out"
@@ -39,7 +39,6 @@
                 "args": [
                     "-g",
                     "*.cpp",
-                    "-lpthread",
                     "--std=c++11",
                     "-o",
                     "fib.out"
